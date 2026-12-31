@@ -1,122 +1,36 @@
 import "dart:async";
-import "dart:io";
 
 import "package:ente_components/ente_components.dart";
-import "package:ente_strings/ente_strings.dart";
 import "package:flutter/material.dart";
 import "package:media_extension/media_extension_action_types.dart";
-import "package:photo_manager/photo_manager.dart";
-import "package:photos/core/constants.dart";
 import "package:photos/core/event_bus.dart";
 import "package:photos/events/details_sheet_event.dart";
-import "package:photos/models/file/extensions/file_props.dart";
 import 'package:photos/models/file/file.dart';
-import 'package:photos/module/metadata/panorama.dart';
-import "package:photos/service_locator.dart";
+import "package:photos/models/selected_files.dart";
 import "package:photos/services/app_lifecycle_service.dart";
-import "package:photos/ui/notification/toast.dart";
+import "package:photos/ui/viewer/file/details_sheet_pager.dart";
 import 'package:photos/ui/viewer/file/file_details_widget.dart';
 import "package:photos/utils/delete_file_util.dart";
-import "package:photos/utils/device_info.dart";
 
 Future<void> showSingleFileDeleteSheet(
   BuildContext context,
   EnteFile file, {
   Function(EnteFile)? onFileRemoved,
-  bool isLocalOnlyContext = false,
-}) async {
-  final l10n = context.strings;
-  final bool isLocal = file.localID != null;
-  final bool isRemote = file.uploadedFileID != null;
-  if (isLocalGalleryMode) {
-    if (!isLocal) {
-      showShortToast(context, l10n.noDeviceThatCanBeDeleted);
-      return;
-    }
-    if (Platform.isAndroid &&
-        (await isAndroidSDKVersionLowerThan(android11SDKINT) ||
-            await PhotoManager.canManageMedia())) {
-      if (!context.mounted) return;
-      await showDeleteConfirmationSheet(
-        context,
-        files: [file],
-        count: 1,
-        isLocal: isLocal,
-        isRemote: false,
-        onDeleteFromLocal: () async {
-          final deletedFiles = await deleteFilesOnDeviceOnly(context, [file]);
-          final didDelete = deletedFiles.isNotEmpty;
-          if (didDelete && ((isLocal && !isRemote) || isLocalOnlyContext)) {
-            onFileRemoved?.call(file);
-          }
-          return didDelete;
-        },
-        onDeleteFromRemote: () async {
-          throw AssertionError("delete from remote in local gallery mode");
-        },
-        onDeleteFromBoth: () async {
-          throw AssertionError("delete from both in local gallery mode");
-        },
-      );
-    } else {
-      if (!context.mounted) return;
-      final deletedFiles = await deleteFilesOnDeviceOnly(context, [file]);
-      if (deletedFiles.isNotEmpty &&
-          ((isLocal && !isRemote) || isLocalOnlyContext)) {
-        onFileRemoved?.call(file);
-      }
-    }
-    return;
-  }
-  if (!isLocal && !isRemote) {
-    throw AssertionError("Unexpected state");
-  }
-  final didDelete = await showDeleteConfirmationSheet(
-    context,
-    files: [file],
-    isLocal: isLocal,
-    isRemote: isRemote,
-    count: 1,
-    onDeleteFromLocal: () async {
-      final deletedFiles = await deleteFilesOnDeviceOnly(context, [file]);
-      final didDelete = deletedFiles.isNotEmpty;
-      if (didDelete && ((isLocal && !isRemote) || isLocalOnlyContext)) {
-        onFileRemoved?.call(file);
-      }
-      return didDelete;
-    },
-    onDeleteFromRemote: () async {
-      await deleteFilesFromRemoteOnly(context, [file]);
-      if (!context.mounted) return false;
-      showShortToast(context, l10n.movedToTrash);
-      if (((isRemote && !isLocal) || !isLocalOnlyContext)) {
-        onFileRemoved?.call(file);
-      }
-      return true;
-    },
-    onDeleteFromBoth: () async {
-      final deletedFiles = await deleteFilesFromEverywhere(context, [file]);
-      final didDelete = deletedFiles.isNotEmpty;
-      if (didDelete) {
-        onFileRemoved?.call(file);
-      }
-      return didDelete;
-    },
-  );
-  if (didDelete == true && isLocal) {
-    if (!context.mounted) return;
-    await showMediaManagementHintSheet(context);
-  }
-}
+}) => showDeleteSheet(
+  context,
+  [file],
+  identities: DetailsSheetPager.maybeOf(context)?.identities,
+  onDeleted: (_) => onFileRemoved?.call(file),
+);
 
 Future<void> showDetailsSheet(BuildContext context, EnteFile file) async {
   if (AppLifecycleService.instance.mediaExtensionAction.action ==
       IntentAction.pick) {
     return;
   }
-  if (file.canEditMetaInfo && file.isPanorama() == null) {
-    guardedCheckPanorama(file).ignore();
-  }
+  final pager = DetailsSheetPager.maybeOf(context);
+  final viewerFiles = List.of(pager?.files ?? const <EnteFile>[]);
+  final viewerIndex = viewerFiles.indexWhere((f) => identical(f, file));
   Bus.instance.fire(
     DetailsSheetEvent(
       localID: file.localID,
@@ -124,24 +38,35 @@ Future<void> showDetailsSheet(BuildContext context, EnteFile file) async {
       opened: true,
     ),
   );
-  await showModalBottomSheet(
+  final identities = viewerIndex < 0
+      ? SelectionIdentities.capture([file])
+      : pager?.identities;
+  final movedFile = await showModalBottomSheet<EnteFile>(
     context: context,
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
-    builder: (_) => _DraggableDetailsSheet(file: file),
+    builder: (_) => DetailsSheetPager(
+      files: viewerIndex < 0 ? [file] : viewerFiles,
+      identities: identities,
+      onFileChanged: viewerIndex < 0 ? null : pager?.onFileChanged,
+      child: _DraggableDetailsSheet(viewerIndex < 0 ? 0 : viewerIndex),
+    ),
   );
+  final closedFile = movedFile ?? file;
   Bus.instance.fire(
     DetailsSheetEvent(
-      localID: file.localID,
-      uploadedFileID: file.uploadedFileID,
+      localID: closedFile.localID,
+      uploadedFileID: closedFile.uploadedFileID,
       opened: false,
+      moved: movedFile != null,
     ),
   );
 }
 
 class _DraggableDetailsSheet extends StatefulWidget {
-  final EnteFile file;
-  const _DraggableDetailsSheet({required this.file});
+  final int initialIndex;
+
+  const _DraggableDetailsSheet(this.initialIndex);
 
   @override
   State<_DraggableDetailsSheet> createState() => _DraggableDetailsSheetState();
@@ -149,6 +74,7 @@ class _DraggableDetailsSheet extends StatefulWidget {
 
 class _DraggableDetailsSheetState extends State<_DraggableDetailsSheet> {
   final _sheetController = DraggableScrollableController();
+  late final _pageController = PageController(initialPage: widget.initialIndex);
   bool _isExpanded = false;
 
   @override
@@ -161,6 +87,7 @@ class _DraggableDetailsSheetState extends State<_DraggableDetailsSheet> {
   void dispose() {
     _sheetController.removeListener(_onSheetSizeChanged);
     _sheetController.dispose();
+    _pageController.dispose();
     super.dispose();
   }
 
@@ -177,6 +104,8 @@ class _DraggableDetailsSheetState extends State<_DraggableDetailsSheet> {
   Widget build(BuildContext context) {
     final isKeyboardOpen = MediaQuery.of(context).viewInsets.bottom > 60;
     final disableSnap = isKeyboardOpen || _isExpanded;
+    final pager = DetailsSheetPager.maybeOf(context)!;
+    final canSwipe = pager.files.length > 1 && !isKeyboardOpen;
     return DraggableScrollableSheet(
       controller: _sheetController,
       initialChildSize: disableSnap ? 0.95 : 0.75,
@@ -193,9 +122,19 @@ class _DraggableDetailsSheetState extends State<_DraggableDetailsSheet> {
             top: Radius.circular(Radii.bottomSheet),
           ),
         ),
-        child: FileDetailsWidget(
-          widget.file,
-          scrollController: scrollController,
+        child: PageView.builder(
+          controller: _pageController,
+          physics: canSwipe ? null : const NeverScrollableScrollPhysics(),
+          itemCount: pager.files.length,
+          onPageChanged: (index) {
+            final file = pager.files[index];
+            pager.identities?.add([file]);
+            pager.onFileChanged?.call(file);
+          },
+          itemBuilder: (context, index) => FileDetailsWidget(
+            pager.files[index],
+            scrollController: scrollController,
+          ),
         ),
       ),
     );

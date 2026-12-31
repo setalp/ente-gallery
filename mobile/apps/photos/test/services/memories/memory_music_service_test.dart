@@ -300,6 +300,7 @@ MemoryMusicService _service(
 }) {
   return MemoryMusicService(
     preferences: preferences,
+    allowDownloads: () => true,
     fetchManifest: fetchManifest,
     hasAsset: hasAsset ?? (_) async => true,
     cacheAsset: cacheAsset ?? (_) async {},

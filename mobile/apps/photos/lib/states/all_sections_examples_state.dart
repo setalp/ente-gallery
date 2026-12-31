@@ -1,17 +1,19 @@
 import "dart:async";
 
 import "package:ente_pure_utils/ente_pure_utils.dart";
-import "package:flutter/foundation.dart";
 import "package:flutter/material.dart";
 import "package:logging/logging.dart";
 import "package:photos/core/event_bus.dart";
 import "package:photos/events/files_updated_event.dart";
+import "package:photos/events/location_tag_updated_event.dart";
+import "package:photos/events/magic_cache_updated_event.dart";
+import "package:photos/events/ml_consent_changed_event.dart";
 import "package:photos/events/people_changed_event.dart";
 import "package:photos/events/people_sort_order_change_event.dart";
-import "package:photos/events/tab_changed_event.dart";
-import "package:photos/models/home_tab.dart";
+import "package:photos/models/search/generic_search_result.dart";
 import "package:photos/models/search/search_result.dart";
 import "package:photos/models/search/search_types.dart";
+import "package:photos/service_locator.dart";
 import "package:photos/services/search_service.dart";
 import "package:photos/ui/viewer/search_tab/search_tab_preview_limits.dart";
 
@@ -27,12 +29,14 @@ class AllSectionsExamplesData {
 
 class AllSectionsExamplesProvider extends StatefulWidget {
   final Widget child;
+  final bool isActive;
   final SearchTabPreviewLimits previewLimits;
 
   const AllSectionsExamplesProvider({
     super.key,
     required this.child,
     required this.previewLimits,
+    required this.isActive,
   });
 
   @override
@@ -42,8 +46,6 @@ class AllSectionsExamplesProvider extends StatefulWidget {
 
 class _AllSectionsExamplesProviderState
     extends State<AllSectionsExamplesProvider> {
-  // Sections refresh independently, so their displayed results can be newer
-  // than this aggregate until reloadAllSections runs.
   Future<AllSectionsExamplesData> allSectionsExamplesFuture = Future.value(
     const AllSectionsExamplesData(
       sectionResults: [],
@@ -51,16 +53,9 @@ class _AllSectionsExamplesProviderState
     ),
   );
 
-  late StreamSubscription<FilesUpdatedEvent> _filesUpdatedEvent;
-  late StreamSubscription<PeopleChangedEvent> _onPeopleChangedEvent;
-  late StreamSubscription<PeopleSortOrderChangeEvent> _peopleSortChangedEvent;
-  late StreamSubscription<TabChangedEvent> _tabChangeEvent;
-  bool hasPendingUpdate = false;
-  bool isOnSearchTab = false;
-  bool _firstLoadInProgressOrComplete = false;
+  final _subscriptions = <StreamSubscription>[];
+  bool hasPendingUpdate = true;
   final _logger = Logger("AllSectionsExamplesProvider");
-  static const _initialLoadDelay = Duration(seconds: 30);
-  Timer? _initialLoadTimer;
 
   final _debouncer = Debouncer(
     const Duration(seconds: 3),
@@ -71,71 +66,56 @@ class _AllSectionsExamplesProviderState
   @override
   void initState() {
     super.initState();
-    // Reload the aggregate for events shared by every search section.
-    _filesUpdatedEvent = Bus.instance.on<FilesUpdatedEvent>().listen((event) {
-      onDataUpdate();
-    });
-    _onPeopleChangedEvent = Bus.instance.on<PeopleChangedEvent>().listen((
-      event,
-    ) {
-      onDataUpdate();
-    });
-    _peopleSortChangedEvent = Bus.instance
-        .on<PeopleSortOrderChangeEvent>()
-        .listen((event) {
-          onDataUpdate();
-        });
-    _tabChangeEvent = Bus.instance.on<TabChangedEvent>().listen((event) {
-      final entersSearch =
-          event.source == TabChangedEventSource.pageView ||
-          event.source == TabChangedEventSource.mlConsent;
-      if (entersSearch && event.selectedIndex == searchTabIndex) {
-        isOnSearchTab = true;
-        _cancelInitialLoadTimer();
-        if (hasPendingUpdate || !_firstLoadInProgressOrComplete) {
-          hasPendingUpdate = false;
-          reloadAllSections();
-        }
-      } else {
-        isOnSearchTab = false;
-      }
-    });
-
-    _initialLoadTimer = Timer(_initialLoadDelay, () {
-      if (!_firstLoadInProgressOrComplete) {
-        reloadAllSections();
-      }
-    });
+    for (final stream in [
+      Bus.instance.on<FilesUpdatedEvent>(),
+      Bus.instance.on<PeopleChangedEvent>(),
+      Bus.instance.on<PeopleSortOrderChangeEvent>(),
+      Bus.instance.on<LocationTagUpdatedEvent>(),
+      Bus.instance.on<MagicCacheUpdatedEvent>(),
+      Bus.instance.on<MLConsentChangedEvent>(),
+    ]) {
+      _subscriptions.add(stream.listen((_) => onDataUpdate()));
+    }
+    if (widget.isActive) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.isActive && hasPendingUpdate) reloadAllSections();
+      });
+    }
   }
 
-  void onDataUpdate() {
-    if (!isOnSearchTab) {
-      if (kDebugMode) {
-        _logger.info('Skip reload till user clicks on search tab');
-      }
-      hasPendingUpdate = true;
-    } else {
-      hasPendingUpdate = false;
+  @override
+  void didUpdateWidget(AllSectionsExamplesProvider oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isActive && !oldWidget.isActive && hasPendingUpdate) {
       reloadAllSections();
     }
   }
 
+  void onDataUpdate() {
+    hasPendingUpdate = true;
+    if (widget.isActive) reloadAllSections();
+  }
+
   void reloadAllSections() {
-    _firstLoadInProgressOrComplete = true;
     _logger.info('queue reload all sections');
     _debouncer.run(() async {
+      if (!mounted || !widget.isActive) return;
+      hasPendingUpdate = false;
       setState(() {
         _logger.info("'_debounceTimer: reloading all sections in search tab");
         final allSectionsExamples = <Future<List<SearchResult>>>[];
         final hasAnySearchableFilesFuture = SearchService.instance
             .hasAnyFilesForSearch();
         for (SectionType sectionType in SectionType.values) {
-          // Albums moved to the Albums tab. Contacts and file types render as
-          // lazy sections in Search so they do not block the section preload.
-          if (sectionType == SectionType.contacts ||
-              sectionType == SectionType.album ||
-              sectionType == SectionType.fileTypesAndExtension) {
+          // File types render lazily so they do not block the section preload.
+          if (sectionType == SectionType.fileTypesAndExtension) {
             allSectionsExamples.add(Future.value([]));
+          } else if (!hasGrantedMLConsent &&
+              (sectionType == SectionType.face ||
+                  sectionType == SectionType.magic)) {
+            allSectionsExamples.add(
+              Future.value(const <GenericSearchResult>[]),
+            );
           } else {
             allSectionsExamples.add(
               sectionType.getData(context, limit: _fetchLimitFor(sectionType)),
@@ -161,11 +141,6 @@ class _AllSectionsExamplesProviderState
     });
   }
 
-  void _cancelInitialLoadTimer() {
-    _initialLoadTimer?.cancel();
-    _initialLoadTimer = null;
-  }
-
   int _fetchLimitFor(SectionType sectionType) {
     return switch (sectionType) {
       SectionType.face => widget.previewLimits.faceFetchLimit,
@@ -177,11 +152,9 @@ class _AllSectionsExamplesProviderState
 
   @override
   void dispose() {
-    _onPeopleChangedEvent.cancel();
-    _filesUpdatedEvent.cancel();
-    _peopleSortChangedEvent.cancel();
-    _tabChangeEvent.cancel();
-    _cancelInitialLoadTimer();
+    for (final sub in _subscriptions) {
+      sub.cancel();
+    }
     _debouncer.cancelDebounceTimer();
     super.dispose();
   }

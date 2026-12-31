@@ -34,19 +34,6 @@ class RadiusPickerWidget extends StatefulWidget {
 class _RadiusPickerWidgetState extends State<RadiusPickerWidget> {
   final _logger = Logger("RadiusPickerWidget");
   @override
-  void initState() {
-    super.initState();
-  }
-
-  @override
-  void didChangeDependencies() {
-    widget.selectedRadiusNotifier.value = InheritedLocationTagData.of(
-      context,
-    ).selectedRadius;
-    super.didChangeDependencies();
-  }
-
-  @override
   Widget build(BuildContext context) {
     final radiusValues = InheritedLocationTagData.of(context).radiusValues;
     final selectedRadius = widget.selectedRadiusNotifier.value;
@@ -176,16 +163,14 @@ class _RadiusPickerWidgetState extends State<RadiusPickerWidget> {
       title: context.strings.setRadius,
       onSubmit: (customRadius) async {
         final radius = double.tryParse(customRadius);
-        if (radius != null) {
+        if (radius != null && radius > 0 && mounted) {
           final locationTagState = InheritedLocationTagData.of(context);
           locationTagState.updateRadiusValues([radius]);
-          if (mounted) {
-            setState(() {
-              widget.selectedRadiusNotifier.value = radius;
-            });
-          }
+          setState(() {
+            widget.selectedRadiusNotifier.value = radius;
+          });
         } else {
-          throw Exception("Radius is null");
+          throw ArgumentError.value(radius, "radius");
         }
       },
       submitButtonLabel: context.strings.setLabel,

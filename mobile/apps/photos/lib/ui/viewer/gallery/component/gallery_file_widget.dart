@@ -7,17 +7,12 @@ import "package:logging/logging.dart";
 import "package:media_extension/media_extension.dart";
 import "package:media_extension/media_extension_action_types.dart";
 import "package:photos/core/constants.dart";
-import "package:photos/core/event_bus.dart";
-import "package:photos/events/file_uploaded_event.dart";
 import 'package:photos/models/file/file.dart';
 import "package:photos/models/file/file_type.dart";
-import "package:photos/models/gallery_type.dart";
 import "package:photos/models/selected_files.dart";
 import "package:photos/module/share/picker_result_uri.dart";
 import "package:photos/services/app_lifecycle_service.dart";
-import "package:photos/services/collections_service.dart";
 import "package:photos/ui/common/touch_cross_detector.dart";
-import "package:photos/ui/sharing/user_avatar_widget.dart";
 import "package:photos/ui/viewer/actions/select_all_status_icon.dart";
 import "package:photos/ui/viewer/file/detail_page.dart";
 import "package:photos/ui/viewer/file/gallery_photo_page_route.dart";
@@ -31,23 +26,6 @@ import "package:photos/ui/viewer/gallery/state/gallery_files_inherited_widget.da
 import "package:photos/ui/viewer/gallery/state/gallery_swipe_helper.dart";
 import "package:photos/ui/viewer/gallery/state/selection_state.dart";
 
-Color galleryFileSelectionColor(
-  BuildContext context,
-  EnteFile file,
-  int? currentUserID,
-) {
-  if (file.isUploaded &&
-      file.ownerID != null &&
-      file.ownerID != currentUserID) {
-    final owner = CollectionsService.instance.resolveUserIdentity(
-      file.ownerID!,
-      file.collectionID,
-    );
-    return getUserAvatarColor(context, owner);
-  }
-  return Colors.white;
-}
-
 class GalleryFileWidget extends StatefulWidget {
   final EnteFile file;
   final SelectedFiles? selectedFiles;
@@ -55,7 +33,6 @@ class GalleryFileWidget extends StatefulWidget {
   final String tag;
   final int photoGridSize;
   final int? thumbnailSize;
-  final int? currentUserID;
   const GalleryFileWidget({
     required this.file,
     required this.selectedFiles,
@@ -63,7 +40,6 @@ class GalleryFileWidget extends StatefulWidget {
     required this.tag,
     required this.photoGridSize,
     this.thumbnailSize,
-    required this.currentUserID,
     super.key,
   });
 
@@ -78,7 +54,6 @@ class _GalleryFileWidgetState extends State<GalleryFileWidget> {
   late final _heroThumbnailKey = GlobalKey();
   int? _currentPointerId;
   bool _isPointerInside = false;
-  late final StreamSubscription<FileUploadedEvent> _fileUploadedSubscription;
   GalleryThumbnailSnapshots? _snapshots;
 
   @override
@@ -107,21 +82,11 @@ class _GalleryFileWidgetState extends State<GalleryFileWidget> {
     _isFileSelected =
         widget.selectedFiles?.isFileSelected(widget.file) ?? false;
     widget.selectedFiles?.addListener(_selectedFilesListener);
-    _fileUploadedSubscription = Bus.instance.on<FileUploadedEvent>().listen((
-      event,
-    ) {
-      if (event.file.generatedID != null &&
-          event.file.generatedID == widget.file.generatedID &&
-          mounted) {
-        setState(() {});
-      }
-    });
   }
 
   @override
   void dispose() {
     _snapshots?.unregister(widget.file, context);
-    _fileUploadedSubscription.cancel();
     widget.selectedFiles?.removeListener(_selectedFilesListener);
     super.dispose();
   }
@@ -161,27 +126,20 @@ class _GalleryFileWidgetState extends State<GalleryFileWidget> {
     final Widget thumbnailWidget = ThumbnailWidget(
       widget.file,
       diskLoadDeferDuration: galleryThumbnailDiskLoadDeferDuration,
-      serverLoadDeferDuration: galleryThumbnailServerLoadDeferDuration,
       shouldShowLivePhotoOverlay: true,
-      // Recreate the loader when the effective tier changes, such as when
-      // switching between Grid and Justified layouts.
-      key: ValueKey((heroTag, effectiveThumbnailSize)),
+      key: ValueKey((
+        widget.tag,
+        effectiveThumbnailSize,
+        widget.file.cacheKey(),
+      )),
       thumbnailSize: effectiveThumbnailSize,
       useRequestedThumbnailSizeForLocalCache: widget.thumbnailSize != null,
       gaplessPlayback: isPhoto,
-      shouldShowOwnerAvatar: !_isFileSelected,
-      ownerAvatarType: widget.photoGridSize < photoGridSizeMax
-          ? AvatarType.small
-          : AvatarType.xs,
       shouldShowVideoDuration: true,
     );
-    final thumbnail = ClipRRect(
-      borderRadius: borderRadius,
-      child: thumbnailWidget,
-    );
     final heroChild = isPhoto
-        ? KeyedSubtree(key: _heroThumbnailKey, child: thumbnail)
-        : thumbnail;
+        ? KeyedSubtree(key: _heroThumbnailKey, child: thumbnailWidget)
+        : thumbnailWidget;
     return GestureDetector(
       onTap: disableSelection
           ? null
@@ -227,17 +185,13 @@ class _GalleryFileWidgetState extends State<GalleryFileWidget> {
                     borderRadius: borderRadius,
                   ),
                 ),
-                Positioned(
+                const Positioned(
                   right: 4,
                   top: 4,
                   child: SelectAllStatusIcon(
                     isSelected: true,
                     size: 16,
-                    selectedFillColor: galleryFileSelectionColor(
-                      context,
-                      widget.file,
-                      widget.currentUserID,
-                    ),
+                    selectedFillColor: Colors.white,
                     selectedTickCutsOut: true,
                   ),
                 ),
@@ -372,10 +326,7 @@ class _GalleryFileWidgetState extends State<GalleryFileWidget> {
       );
       return;
     }
-    // Device folders (local-only contexts) should keep files visible
-    // even after deleting from Ente (remote) since they still exist locally
     final galleryType = GalleryContextState.of(context)?.galleryType;
-    final isLocalOnlyContext = galleryType == GalleryType.localFolder;
     Widget page = DetailPage(
       DetailPageConfiguration(
         galleryFiles,
@@ -387,7 +338,6 @@ class _GalleryFileWidgetState extends State<GalleryFileWidget> {
                 (GalleryContextState.of(context)?.inSelectionMode ?? false)
             ? DetailPageMode.minimalistic
             : DetailPageMode.full,
-        isLocalOnlyContext: isLocalOnlyContext,
         showGalleryFilmstrip: true,
         galleryType: galleryType,
         onDismissed: context

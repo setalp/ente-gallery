@@ -19,13 +19,7 @@ class FilesUpdatedEvent extends Event {
 enum EventType {
   addedOrUpdated,
   deletedFromDevice,
-  deletedFromRemote,
-  deletedFromEverywhere,
-  archived,
-  unarchived,
-  hide,
-  unhide,
-  coverChanged,
-  peopleChanged,
-  peopleClusterChanged,
+  metadataUpdated,
+  captureTimeChanged,
+  backgroundSync,
 }

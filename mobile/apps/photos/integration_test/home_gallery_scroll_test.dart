@@ -1,126 +1,57 @@
-import "dart:async";
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:integration_test/integration_test.dart';
+import 'package:photos/services/sync/local_sync_service.dart';
+import 'package:photos/ui/home/home_gallery_widget.dart';
 
-import "package:flutter/material.dart";
-import "package:flutter_test/flutter_test.dart";
-import "package:integration_test/integration_test.dart";
-import "package:logging/logging.dart";
-import "package:photos/main.dart" as app;
-import "package:scrollable_positioned_list/scrollable_positioned_list.dart";
+import 'gallery_perf.dart';
 
 void main() {
-  group("Home gallery scroll test", () {
-    final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
-    binding.framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
-    testWidgets("Home gallery scroll test", semanticsEnabled: false, (
+  final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized()
+    ..framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
+
+  testWidgets('Scroll the local home gallery in both directions', (
+    tester,
+  ) async {
+    await prepareGallery(binding);
+    // Connect to the VM service before Gallery restricts HTTP clients.
+    await binding.enableTimeline();
+    await launchGallery(tester, binding);
+    await pumpUntil(
       tester,
-    ) async {
-      // https://github.com/flutter/flutter/issues/89749#issuecomment-1029965407
-      tester.testTextInput.register();
+      LocalSyncService.instance.hasCompletedFirstImport,
+      'the first gallery import',
+    );
+    final grid = find.descendant(
+      of: find.byType(HomeGalleryWidget),
+      matching: find.byType(CustomScrollView),
+    );
+    final position = tester.widget<CustomScrollView>(grid).controller!.position;
+    expect(
+      position.maxScrollExtent,
+      greaterThan(0),
+      reason: 'Add enough photos or videos to scroll the home grid.',
+    );
 
-      await runZonedGuarded(
-        () async {
-          // Ignore exceptions thrown by the app for the test to pass.
-          WidgetsFlutterBinding.ensureInitialized();
-          FlutterError.onError = (FlutterErrorDetails errorDetails) {
-            FlutterError.dumpErrorToConsole(errorDetails);
-          };
-
-          app.main();
-
-          await tester.pumpAndSettle(const Duration(seconds: 1));
-
-          await dismissUpdateAppDialog(tester);
-
-          final signInButton = find.byKey(const ValueKey("signInButton"));
-          await tester.tap(signInButton);
-          await tester.pumpAndSettle();
-
-          final emailInputField = find.byType(TextFormField);
-          final logInButton = find.byKey(const ValueKey("logInButton"));
-          await tester.enterText(emailInputField, "enter email here");
-          await tester.pumpAndSettle(const Duration(seconds: 1));
-          await tester.tap(logInButton);
-          await tester.pumpAndSettle(const Duration(seconds: 3));
-
-          final passwordInputField = find.byKey(
-            const ValueKey("passwordInputField"),
-          );
-          final verifyPasswordButton = find.byKey(
-            const ValueKey("verifyPasswordButton"),
-          );
-          await tester.enterText(passwordInputField, "enter password here");
-          await tester.pumpAndSettle(const Duration(seconds: 1));
-          await tester.tap(verifyPasswordButton);
-          await tester.pumpAndSettle();
-
-          await tester.pumpAndSettle(const Duration(seconds: 1));
-          await dismissUpdateAppDialog(tester);
-
-          //Grant permission to access photos. Must manually click the system dialog.
-          final grantPermissionButton = find.byKey(
-            const ValueKey("grantPermissionButton"),
-          );
-          await tester.tap(grantPermissionButton);
-          await tester.pumpAndSettle(const Duration(seconds: 1));
-          await tester.pumpAndSettle(const Duration(seconds: 3));
-
-          final skipBackupButton = find.byKey(
-            const ValueKey("skipBackupButton"),
-          );
-          await tester.tap(skipBackupButton);
-          await tester.pumpAndSettle(const Duration(seconds: 2));
-
-          await binding.traceAction(() async {
-            final scrollablePositionedList = find.byType(
-              ScrollablePositionedList,
-            );
-            await tester.fling(
-              scrollablePositionedList,
-              const Offset(0, -5000),
-              4500,
-            );
-            await tester.pumpAndSettle();
-            await tester.fling(
-              scrollablePositionedList,
-              const Offset(0, 5000),
-              4500,
-            );
-
-            await tester.fling(
-              scrollablePositionedList,
-              const Offset(0, -7000),
-              4500,
-            );
-            await tester.pumpAndSettle();
-            await tester.fling(
-              scrollablePositionedList,
-              const Offset(0, 7000),
-              4500,
-            );
-
-            await tester.fling(
-              scrollablePositionedList,
-              const Offset(0, -9000),
-              4500,
-            );
-            await tester.pumpAndSettle();
-            await tester.fling(
-              scrollablePositionedList,
-              const Offset(0, 9000),
-              4500,
-            );
-            await tester.pumpAndSettle();
-          }, reportKey: 'home_gallery_scrolling_summary');
-        },
-        (error, stack) {
-          Logger("gallery_scroll_test").info(error, stack);
-        },
+    Future<void> fling(double distance) async {
+      final before = position.pixels;
+      await tester.fling(grid, Offset(0, distance), 4500);
+      await pumpUntil(
+        tester,
+        () => !position.isScrollingNotifier.value,
+        'the gallery fling to finish',
       );
-    });
-  });
-}
+      expect(
+        position.pixels,
+        distance < 0 ? greaterThan(before) : lessThan(before),
+      );
+    }
 
-Future<void> dismissUpdateAppDialog(WidgetTester tester) async {
-  await tester.tapAt(const Offset(0, 0));
-  await tester.pumpAndSettle();
+    await binding.traceAction(() async {
+      for (final distance in [5000.0, 7000.0, 9000.0]) {
+        await fling(-distance);
+        await fling(distance);
+      }
+    }, reportKey: 'home_gallery_scrolling_summary');
+  }, semanticsEnabled: false);
 }

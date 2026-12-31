@@ -1,381 +1,112 @@
-import "dart:convert" show jsonDecode, utf8;
-import "dart:io" show File, Platform;
-import "dart:math" as math show min;
-import "dart:typed_data" show Uint8List;
+import "dart:io" show File;
 
-import "package:ente_pure_utils/ente_pure_utils.dart";
 import "package:flutter/services.dart" show PlatformException;
 import "package:logging/logging.dart";
-import "package:photos/core/event_bus.dart";
 import "package:photos/db/files_db.dart";
-import "package:photos/db/ml/base.dart";
 import "package:photos/db/ml/db.dart";
 import "package:photos/db/offline_files_db.dart";
-import "package:photos/events/files_updated_event.dart";
-import "package:photos/events/local_photos_updated_event.dart";
-import "package:photos/models/file/extensions/file_props.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/file/file_type.dart";
-import "package:photos/models/ml/face/dimension.dart";
-import "package:photos/models/ml/ml_typedefs.dart";
 import "package:photos/models/ml/ml_versions.dart";
 import "package:photos/module/download/file.dart";
 import "package:photos/module/download/thumbnail.dart";
 import "package:photos/service_locator.dart";
-import "package:photos/services/collections_service.dart";
-import "package:photos/services/filedata/model/file_data.dart";
-import "package:photos/services/machine_learning/face_ml/face_alignment/alignment_result.dart";
-import "package:photos/services/machine_learning/face_ml/face_detection/detection.dart";
-import "package:photos/services/machine_learning/local_gallery_ml_carry_over.dart";
 import "package:photos/services/machine_learning/ml_exceptions.dart";
-import "package:photos/services/machine_learning/ml_file_retrieval.dart";
 import "package:photos/services/machine_learning/ml_result.dart";
-import "package:photos/services/machine_learning/ml_run_control.dart";
 import "package:photos/services/search_service.dart";
-import "package:photos/services/sync/origin_fetch_tracker.dart";
-import "package:photos/src/rust/api/ml_db_api.dart" as rust_db;
 import "package:photos/src/rust/api/ml_indexing_api.dart" as rust_ml;
-import "package:photos/utils/file_key.dart";
-import "package:photos/utils/network_util.dart";
 
 final _logger = Logger("MlUtil");
-const _kMlStaleCleanupMaxIds = 5;
-
-enum FileDataForML { thumbnailData, fileData }
-
-enum MLMode { enteGallery, localGallery }
 
 class IndexStatus {
   final int indexedItems, pendingItems;
-  final bool? hasWifiEnabled;
 
-  IndexStatus(this.indexedItems, this.pendingItems, [this.hasWifiEnabled]);
+  IndexStatus(this.indexedItems, this.pendingItems);
 }
 
 class FileMLInstruction {
   final EnteFile file;
-  final MLMode mode;
-  final int? localGalleryFileKey;
-  bool shouldRunFaces;
-  bool shouldRunClip;
-  bool shouldRunPets;
-  FileDataEntity? existingRemoteFileML;
-  bool remoteMLStateKnown = false;
+  final int fileKey;
+  final bool shouldRunFaces;
+  final bool shouldRunClip;
+  final bool replacesFaces;
+  final int? pendingEditID;
 
   FileMLInstruction({
     required this.file,
-    required this.mode,
-    this.localGalleryFileKey,
+    required this.fileKey,
     required this.shouldRunFaces,
     required this.shouldRunClip,
-    this.shouldRunPets = false,
-  });
-  bool get pendingML => shouldRunFaces || shouldRunClip || shouldRunPets;
-  bool get isLocalGallery => mode == MLMode.localGallery;
-  int get fileKey =>
-      isLocalGallery ? localGalleryFileKey! : file.uploadedFileID!;
-}
-
-class RemoteMLHydrationSummary {
-  final int candidateFiles;
-  final int hydratedFaces;
-  final int hydratedClips;
-  final int remainingLocalMl;
-  final bool skippedDueToCandidateThreshold;
-
-  const RemoteMLHydrationSummary({
-    this.candidateFiles = 0,
-    this.hydratedFaces = 0,
-    this.hydratedClips = 0,
-    this.remainingLocalMl = 0,
-    this.skippedDueToCandidateThreshold = false,
+    required this.replacesFaces,
+    this.pendingEditID,
   });
 }
 
-class _OnlineMLIndexingCandidates {
-  final List<FileMLInstruction> matched;
-  final List<FileMLInstruction> unmatched;
-
-  const _OnlineMLIndexingCandidates({
-    required this.matched,
-    required this.unmatched,
-  });
+Future<List<EnteFile>> _localFilesForML() async {
+  final files = await SearchService.instance.getAllFilesForSearch();
+  return files
+      .where(
+        (file) =>
+            file.fileType != FileType.other &&
+            (file.localID ?? '').isNotEmpty &&
+            (file.uploadedFileID == null || file.uploadedFileID == -1),
+      )
+      .toList();
 }
 
-// Keep these eligibility rules in sync with candidate enumeration below.
 Future<IndexStatus> getIndexStatus() async {
   try {
-    final bool localGallery = isLocalGalleryMode;
-    final mlDataDB = localGallery
-        ? MLDataDB.localGalleryInstance
-        : MLDataDB.instance;
-    final bool petActive =
-        flagService.petEnabled &&
-        localSettings.petRecognitionEnabled &&
-        (localGallery || localSettings.isMLLocalIndexingEnabled);
-    final Set<int> indexedFileKeys = await mlDataDB.getFullyIndexedFileIds(
-      includePets: petActive,
+    final indexedFileKeys = await MLDataDB.localGalleryInstance
+        .getFullyIndexedFileIds();
+    final files = await _localFilesForML();
+    final localIds = await OfflineFilesDB.instance.ensureLocalIntIds(
+      files.map((file) => file.localID!),
     );
-    final enteFiles = await SearchService.instance.getAllFilesForSearch();
-    final Set<int> seenKeys = {};
-    int total = 0;
-    int indexed = 0;
-    if (localGallery) {
-      final localIds = <String>[];
-      for (final EnteFile enteFile in enteFiles) {
-        if (enteFile.fileType == FileType.other) {
-          continue;
-        }
-        if ((enteFile.localID ?? '').isEmpty ||
-            (enteFile.uploadedFileID != null &&
-                enteFile.uploadedFileID != -1)) {
-          continue;
-        }
-        localIds.add(enteFile.localID!);
-      }
-      final localIdToIntId = await OfflineFilesDB.instance.ensureLocalIntIds(
-        localIds,
-      );
-      for (final localId in localIds) {
-        final localIntId = localIdToIntId[localId];
-        if (localIntId == null || !seenKeys.add(localIntId)) {
-          continue;
-        }
-        total++;
-        if (indexedFileKeys.contains(localIntId)) {
-          indexed++;
-        }
-      }
-    } else {
-      final hiddenFiles = await SearchService.instance.getHiddenFiles();
-      for (final EnteFile enteFile in enteFiles.followedBy(hiddenFiles)) {
-        if (enteFile.skipIndex) {
-          continue;
-        }
-        final id = enteFile.uploadedFileID;
-        if (id == null || id == -1 || !seenKeys.add(id)) {
-          continue;
-        }
-        total++;
-        if (indexedFileKeys.contains(id)) {
-          indexed++;
-        }
-      }
-    }
-    final hasWifiEnabled = await canUseHighBandwidth();
-    _logger.info(
-      "IndexStatus: $indexed indexed of $total total (localGallery: $localGallery, petActive: $petActive, hasWifiEnabled: $hasWifiEnabled)",
-    );
-    return IndexStatus(indexed, total - indexed, hasWifiEnabled);
+    final indexed = localIds.values.where(indexedFileKeys.contains).length;
+    _logger.info("IndexStatus: $indexed indexed of ${localIds.length} total");
+    return IndexStatus(indexed, localIds.length - indexed);
   } catch (e, s) {
     _logger.severe('Error getting ML status', e, s);
     rethrow;
   }
 }
 
-// Throttles remote embedding checks for files owned by others when local
-// indexing is disabled.
-int _lastFetchTimeForOthersIndexed = 0;
-
-Future<_OnlineMLIndexingCandidates>
-_getOnlineFilesForMlIndexingCandidates() async {
-  final mlDataDB = MLDataDB.instance;
-  final time = DateTime.now();
-  final Map<int, int> faceIndexedFileIDs = await mlDataDB.faceIndexedFileIds();
-  final Map<int, int> clipIndexedFileIDs = await mlDataDB
-      .clipIndexedFileWithVersion();
-  final bool petEnabled =
-      flagService.petEnabled &&
-      localSettings.petRecognitionEnabled &&
-      localSettings.isMLLocalIndexingEnabled;
-  final Map<int, int> petIndexedFileIDs = petEnabled
-      ? await mlDataDB.petIndexedFileIds()
-      : const {};
-  final Set<int> queuedFiledIDs = {};
-
-  final Set<int> filesWithFDStatus = await mlDataDB.getFileIDsWithFDData(
-    type: DataType.mlData,
-  );
-
-  final enteFiles = await SearchService.instance.getAllFilesForSearch();
-  final hiddenFiles = await SearchService.instance.getHiddenFiles();
-
-  final List<FileMLInstruction> filesWithLocalID = [];
-  final List<FileMLInstruction> filesWithoutLocalID = [];
-  final List<FileMLInstruction> hiddenFilesToIndex = [];
-  for (final EnteFile enteFile in enteFiles) {
-    if (enteFile.skipIndex) {
-      continue;
-    }
-    if (enteFile.uploadedFileID == null || enteFile.uploadedFileID == -1) {
-      continue;
-    }
-    if (queuedFiledIDs.contains(enteFile.uploadedFileID)) {
-      continue;
-    }
-    queuedFiledIDs.add(enteFile.uploadedFileID!);
-
-    final shouldRunFaces = _shouldRunIndexing(
-      enteFile,
-      faceIndexedFileIDs,
-      faceMlVersion,
-    );
-    final shouldRunClip = _shouldRunIndexing(
-      enteFile,
-      clipIndexedFileIDs,
-      clipMlVersion,
-    );
-    final shouldRunPets =
-        petEnabled &&
-        _shouldRunIndexing(enteFile, petIndexedFileIDs, petMlVersion);
-    if (!shouldRunFaces && !shouldRunClip && !shouldRunPets) {
-      continue;
-    }
-    final instruction = FileMLInstruction(
-      file: enteFile,
-      mode: MLMode.enteGallery,
-      shouldRunFaces: shouldRunFaces,
-      shouldRunClip: shouldRunClip,
-      shouldRunPets: shouldRunPets,
-    );
-    if ((enteFile.localID ?? '').isEmpty) {
-      filesWithoutLocalID.add(instruction);
-    } else {
-      filesWithLocalID.add(instruction);
-    }
-  }
-  for (final EnteFile enteFile in hiddenFiles) {
-    if (enteFile.skipIndex) {
-      continue;
-    }
-    if (enteFile.uploadedFileID == null || enteFile.uploadedFileID == -1) {
-      continue;
-    }
-    if (queuedFiledIDs.contains(enteFile.uploadedFileID)) {
-      continue;
-    }
-    queuedFiledIDs.add(enteFile.uploadedFileID!);
-    final shouldRunFaces = _shouldRunIndexing(
-      enteFile,
-      faceIndexedFileIDs,
-      faceMlVersion,
-    );
-    final shouldRunClip = _shouldRunIndexing(
-      enteFile,
-      clipIndexedFileIDs,
-      clipMlVersion,
-    );
-    final shouldRunPets =
-        petEnabled &&
-        _shouldRunIndexing(enteFile, petIndexedFileIDs, petMlVersion);
-    if (!shouldRunFaces && !shouldRunClip && !shouldRunPets) {
-      continue;
-    }
-    hiddenFilesToIndex.add(
-      FileMLInstruction(
-        file: enteFile,
-        mode: MLMode.enteGallery,
-        shouldRunFaces: shouldRunFaces,
-        shouldRunClip: shouldRunClip,
-        shouldRunPets: shouldRunPets,
-      ),
-    );
-  }
-  final sortedBylocalID = <FileMLInstruction>[
-    ...filesWithLocalID,
-    ...filesWithoutLocalID,
-    ...hiddenFilesToIndex,
-  ];
-  final splitResult = sortedBylocalID.splitMatch(
-    (i) => filesWithFDStatus.contains(i.file.uploadedFileID!),
-  );
-
-  _logger.info(
-    "Getting list of  ${sortedBylocalID.length} files to index for ML took ${DateTime.now().difference(time).inMilliseconds} ms",
-  );
-  return _OnlineMLIndexingCandidates(
-    matched: splitResult.matched,
-    unmatched: splitResult.unmatched,
-  );
-}
-
-Future<List<FileMLInstruction>> getFilesForMlIndexing() async {
-  _logger.info('getFilesForMlIndexing called');
-  final candidateSplit = await _getOnlineFilesForMlIndexingCandidates();
-  if (!localSettings.isMLLocalIndexingEnabled) {
-    final carryOverCandidates = await getLocalGalleryCarryOverCandidates(
-      candidateSplit.unmatched,
-    );
-    final time = DateTime.now().millisecondsSinceEpoch;
-    if ((time - _lastFetchTimeForOthersIndexed) > 1000 * 60 * 60 * 24) {
-      final filesOwnedByOthers = [];
-      for (final instruction in candidateSplit.unmatched) {
-        if (instruction.file.isUploaded && !instruction.file.isOwner) {
-          filesOwnedByOthers.add(instruction);
-        }
-      }
-      if (filesOwnedByOthers.isNotEmpty) {
-        _lastFetchTimeForOthersIndexed = time;
-      }
-      _logger.info(
-        'Checking index for ${filesOwnedByOthers.length} owned by others',
-      );
-      return [
-        ...candidateSplit.matched,
-        ...filesOwnedByOthers,
-        ...carryOverCandidates,
-      ];
-    }
-    return [...candidateSplit.matched, ...carryOverCandidates];
-  }
-  return [...candidateSplit.matched, ...candidateSplit.unmatched];
-}
-
 Future<List<FileMLInstruction>> getLocalGalleryFilesForMlIndexing() async {
   _logger.info('getLocalGalleryFilesForMlIndexing called');
   final mlDataDB = MLDataDB.localGalleryInstance;
-  final Map<int, int> faceIndexedFileIDs = await mlDataDB.faceIndexedFileIds();
+  // The indexing run already holds the ML lock. A missing CLIP result queues
+  // both models while preserving face assignments until reindexing succeeds.
+  final faceIndexedFileIDs = await mlDataDB.faceIndexedFileIds(
+    minimumMlVersion: 0,
+  );
+  final pending = await FilesDB.instance.invalidatePendingEdits((ids) async {
+    await mlDataDB.deleteClipEmbeddings(ids);
+    await magicCacheService.removeEditedFiles(ids);
+    await memoriesCacheService.removeEditedFiles(ids);
+    SearchService.instance.invalidateFileCaches();
+  }, retainUntilIndexed: faceIndexedFileIDs.containsKey);
   final Map<int, int> clipIndexedFileIDs = await mlDataDB
       .clipIndexedFileWithVersion();
-  final bool petEnabled =
-      flagService.petEnabled && localSettings.petRecognitionEnabled;
-  final Map<int, int> petIndexedFileIDs = petEnabled
-      ? await mlDataDB.petIndexedFileIds()
-      : const {};
   final Set<int> queuedFileIDs = {};
 
-  final enteFiles = await SearchService.instance.getAllFilesForSearch();
-  final candidateFiles = <EnteFile>[];
-  final localIds = <String>[];
-  final List<FileMLInstruction> instructions = [];
-
-  for (final EnteFile enteFile in enteFiles) {
-    if (enteFile.fileType == FileType.other) {
-      continue;
-    }
-    if ((enteFile.localID ?? '').isEmpty ||
-        (enteFile.uploadedFileID != null && enteFile.uploadedFileID != -1)) {
-      continue;
-    }
-    final localID = enteFile.localID!;
-    candidateFiles.add(enteFile);
-    localIds.add(localID);
-  }
-
+  final candidateFiles = await _localFilesForML();
+  candidateFiles.sort((first, second) {
+    final result = (second.creationTime ?? 0).compareTo(
+      first.creationTime ?? 0,
+    );
+    if (result != 0) return result;
+    return (second.generatedID ?? 0).compareTo(first.generatedID ?? 0);
+  });
   final localIdToIntId = await OfflineFilesDB.instance.ensureLocalIntIds(
-    localIds,
+    candidateFiles.map((file) => file.localID!),
   );
-
+  final List<FileMLInstruction> instructions = [];
   for (final enteFile in candidateFiles) {
     final localID = enteFile.localID!;
     final localIntId = localIdToIntId[localID];
-    if (localIntId == null) {
+    if (localIntId == null || !queuedFileIDs.add(localIntId)) {
       continue;
     }
-    if (queuedFileIDs.contains(localIntId)) {
-      continue;
-    }
-    queuedFileIDs.add(localIntId);
     final shouldRunFaces = _shouldRunIndexingWithFileId(
       localIntId,
       faceIndexedFileIDs,
@@ -386,312 +117,36 @@ Future<List<FileMLInstruction>> getLocalGalleryFilesForMlIndexing() async {
       clipIndexedFileIDs,
       clipMlVersion,
     );
-    final shouldRunPets =
-        petEnabled &&
-        _shouldRunIndexingWithFileId(
-          localIntId,
-          petIndexedFileIDs,
-          petMlVersion,
-        );
-    if (!shouldRunFaces && !shouldRunClip && !shouldRunPets) {
+    if (!shouldRunFaces && !shouldRunClip) {
       continue;
     }
+    final missingClip = !clipIndexedFileIDs.containsKey(localIntId);
     instructions.add(
       FileMLInstruction(
         file: enteFile,
-        mode: MLMode.localGallery,
-        localGalleryFileKey: localIntId,
-        shouldRunFaces: shouldRunFaces,
+        fileKey: localIntId,
+        shouldRunFaces: shouldRunFaces || missingClip,
         shouldRunClip: shouldRunClip,
-        shouldRunPets: shouldRunPets,
+        pendingEditID: pending.remove(localIntId),
+        replacesFaces:
+            missingClip && faceIndexedFileIDs.containsKey(localIntId),
       ),
     );
+  }
+  // Unmounted files keep their keys. A replaced MediaStore ID never can.
+  if (pending.isNotEmpty) {
+    final mapped = await OfflineFilesDB.instance.getLocalIdsForIntIds(
+      pending.keys,
+    );
+    await FilesDB.instance.completeMlEdits([
+      for (final edit in pending.entries)
+        if (!mapped.containsKey(edit.key)) edit.value,
+    ]);
   }
   _logger.info(
     "Getting list of ${instructions.length} files to index for offline ML",
   );
   return instructions;
-}
-
-Stream<List<FileMLInstruction>> fetchEmbeddingsAndInstructions(
-  int yieldSize, {
-  required MLMode mode,
-  required String client,
-  MlRunControl? control,
-  Future<void> Function()? afterRemoteBatch,
-}) async* {
-  if (control?.stopRequested ?? false) return;
-  if (mode == MLMode.localGallery) {
-    final List<FileMLInstruction> filesToIndex =
-        await getLocalGalleryFilesForMlIndexing();
-    final List<List<FileMLInstruction>> chunks = filesToIndex.chunks(yieldSize);
-    for (final batch in chunks) {
-      if (control?.stopRequested ?? false) return;
-      yield batch;
-    }
-    return;
-  }
-  final mlDataDB = MLDataDB.instance;
-  final List<FileMLInstruction> filesToIndex = await getFilesForMlIndexing();
-  final List<List<FileMLInstruction>> chunks = filesToIndex.chunks(
-    embeddingFetchLimit,
-  );
-  List<FileMLInstruction> batchToYield = [];
-
-  for (final chunk in chunks) {
-    if (control?.stopRequested ?? false) return;
-    if (!localSettings.remoteFetchEnabled) {
-      _logger.warning("remoteFetchEnabled is false, skiping embedding fetch");
-      final batches = chunk.chunks(yieldSize);
-      for (final batch in batches) {
-        if (control?.stopRequested ?? false) return;
-        yield batch;
-      }
-      continue;
-    }
-    final hydratedInstructions = await hydrateRemoteMLDataForInstructions(
-      chunk,
-      mlDataDB: mlDataDB,
-    );
-    if (control?.stopRequested ?? false) return;
-    final pendingInstructions = await carryOverLocalGalleryMLData(
-      hydratedInstructions,
-      client: client,
-      control: control,
-    );
-    await afterRemoteBatch?.call();
-    if (control?.stopRequested ?? false) return;
-    for (final instruction in pendingInstructions) {
-      if (instruction.pendingML) {
-        batchToYield.add(instruction);
-        if (batchToYield.length == yieldSize) {
-          _logger.info("queueing indexing for  $yieldSize");
-          yield batchToYield;
-          batchToYield = [];
-        }
-      }
-    }
-  }
-  if (batchToYield.isNotEmpty && !(control?.stopRequested ?? false)) {
-    _logger.info("queueing indexing for  ${batchToYield.length}");
-    yield batchToYield;
-  }
-}
-
-Future<RemoteMLHydrationSummary> hydrateOwnedRemoteMLData({
-  required IMLDataDB<int> mlDataDB,
-  MlRunControl? control,
-  int? skipHydrationIfCandidateFileCountAtMost,
-}) async {
-  final candidateSplit = await _getOnlineFilesForMlIndexingCandidates();
-  final ownedCandidates = candidateSplit.matched.where((instruction) {
-    return instruction.file.isOwner &&
-        (instruction.shouldRunFaces || instruction.shouldRunClip);
-  }).toList();
-  if (ownedCandidates.isEmpty) {
-    return const RemoteMLHydrationSummary();
-  }
-  if (skipHydrationIfCandidateFileCountAtMost != null &&
-      ownedCandidates.length <= skipHydrationIfCandidateFileCountAtMost) {
-    return RemoteMLHydrationSummary(
-      candidateFiles: ownedCandidates.length,
-      remainingLocalMl: ownedCandidates.length,
-      skippedDueToCandidateThreshold: true,
-    );
-  }
-
-  int hydratedFaces = 0;
-  int hydratedClips = 0;
-  int remainingLocalMl = 0;
-  for (
-    int start = 0;
-    start < ownedCandidates.length;
-    start += embeddingFetchLimit
-  ) {
-    if (control?.stopRequested ?? false) {
-      break;
-    }
-    final end = math.min(start + embeddingFetchLimit, ownedCandidates.length);
-    final chunk = ownedCandidates.sublist(start, end);
-    final facePendingBefore = chunk.where((i) => i.shouldRunFaces).length;
-    final clipPendingBefore = chunk.where((i) => i.shouldRunClip).length;
-    final pendingAfterHydration = await hydrateRemoteMLDataForInstructions(
-      chunk,
-      mlDataDB: mlDataDB,
-    );
-    hydratedFaces +=
-        facePendingBefore - chunk.where((i) => i.shouldRunFaces).length;
-    hydratedClips +=
-        clipPendingBefore - chunk.where((i) => i.shouldRunClip).length;
-    remainingLocalMl += pendingAfterHydration.length;
-  }
-
-  return RemoteMLHydrationSummary(
-    candidateFiles: ownedCandidates.length,
-    hydratedFaces: hydratedFaces,
-    hydratedClips: hydratedClips,
-    remainingLocalMl: remainingLocalMl,
-  );
-}
-
-bool _isRecoverableMlFetchForbidden(Object error) =>
-    error is rust_db.MlDbError_Forbidden;
-
-Future<List<rust_db.HydratedFile>> _hydrate(
-  Iterable<FileMLInstruction> instructions,
-  IMLDataDB<int> mlDataDB,
-) => mlDataDB.hydrate([
-  for (final instruction in instructions)
-    rust_db.HydrationRequest(
-      fileId: instruction.file.uploadedFileID!,
-      key: _fileKeyOrNull(instruction.file),
-      faces: instruction.shouldRunFaces,
-      clip: instruction.shouldRunClip,
-    ),
-]);
-
-Uint8List? _fileKeyOrNull(EnteFile file) {
-  try {
-    return getFileKey(file);
-  } catch (e) {
-    _logger.warning(
-      "No file key for ML hydration of ${file.uploadedFileID}",
-      e,
-    );
-    return null;
-  }
-}
-
-Future<List<rust_db.HydratedFile>> _hydrateWithStaleFileRecovery(
-  Map<int, FileMLInstruction> pendingIndex,
-  IMLDataDB<int> mlDataDB,
-) async {
-  final batchIds = pendingIndex.keys.toSet();
-  try {
-    return await _hydrate(pendingIndex.values, mlDataDB);
-  } catch (e) {
-    if (!_isRecoverableMlFetchForbidden(e)) rethrow;
-
-    await CollectionsService.instance.sync();
-    final suspects = <int>{};
-    for (final id in batchIds) {
-      final collectionIds = await FilesDB.instance.getAllCollectionIDsOfFile(
-        id,
-      );
-      final hasAccess = collectionIds.any((cid) {
-        final c = CollectionsService.instance.getCollectionByID(cid);
-        return c != null && !c.isDeleted;
-      });
-      if (!hasAccess) suspects.add(id);
-    }
-    _logger.info(
-      "ML stale recovery: ${suspects.length}/${batchIds.length} suspects",
-    );
-    if (suspects.isEmpty) rethrow;
-    if (suspects.length > _kMlStaleCleanupMaxIds) {
-      _logger.severe(
-        "ML stale recovery aborted: ${suspects.length} suspects exceeds cap $_kMlStaleCleanupMaxIds",
-      );
-      rethrow;
-    }
-
-    final confirmed = <int>{};
-    for (final id in suspects) {
-      try {
-        await _hydrate([pendingIndex[id]!], mlDataDB);
-      } catch (e) {
-        if (!_isRecoverableMlFetchForbidden(e)) rethrow;
-        confirmed.add(id);
-      }
-    }
-    if (confirmed.isEmpty) rethrow;
-
-    final staleFiles = confirmed
-        .map((id) => pendingIndex.remove(id)?.file)
-        .whereType<EnteFile>()
-        .toList();
-    await FilesDB.instance.deleteMultipleUploadedFiles(confirmed.toList());
-    Bus.instance.fire(
-      LocalPhotosUpdatedEvent(
-        staleFiles,
-        type: EventType.deletedFromRemote,
-        source: "mlStaleFileCleanup",
-      ),
-    );
-    _logger.info(
-      "Pruned ${confirmed.length} stale ML IDs, retrying ${pendingIndex.length}",
-    );
-    if (pendingIndex.isEmpty) return [];
-    return _hydrate(pendingIndex.values, mlDataDB);
-  }
-}
-
-Future<List<FileMLInstruction>> hydrateRemoteMLDataForInstructions(
-  List<FileMLInstruction> instructions, {
-  required IMLDataDB<int> mlDataDB,
-}) async {
-  if (instructions.isEmpty) {
-    return <FileMLInstruction>[];
-  }
-  final Map<int, FileMLInstruction> pendingIndex = {};
-  for (final instruction in instructions) {
-    if (instruction.isLocalGallery) {
-      continue;
-    }
-    pendingIndex[instruction.file.uploadedFileID!] = instruction;
-  }
-  if (pendingIndex.isEmpty) {
-    return instructions.where((instruction) => instruction.pendingML).toList();
-  }
-  _logger.info("fetching embeddings for ${pendingIndex.length} files");
-  final hydrated = flagService.mLHydrationStaleFileRecovery
-      ? await _hydrateWithStaleFileRecovery(pendingIndex, mlDataDB)
-      : await _hydrate(pendingIndex.values, mlDataDB);
-  int found = 0;
-  int absent = 0;
-  int unavailable = 0;
-  int unreadable = 0;
-  for (final file in hydrated) {
-    final instruction = pendingIndex[file.fileId];
-    if (instruction == null) {
-      continue;
-    }
-    switch (file.hydration) {
-      case rust_db.Hydration_Found(
-        :final storedFaces,
-        :final storedClip,
-        :final json,
-      ):
-        found++;
-        instruction.remoteMLStateKnown = true;
-        if (storedFaces) instruction.shouldRunFaces = false;
-        if (storedClip) instruction.shouldRunClip = false;
-        if (json != null) {
-          instruction.existingRemoteFileML = FileDataEntity(
-            file.fileId,
-            jsonDecode(utf8.decode(json)) as Map<String, dynamic>,
-            DataType.mlData,
-          );
-        }
-      case rust_db.Hydration_Absent():
-        absent++;
-        instruction.remoteMLStateKnown = true;
-      case rust_db.Hydration_Unavailable():
-        unavailable++;
-        pendingIndex.remove(file.fileId);
-      case rust_db.Hydration_Unreadable(:final message):
-        unreadable++;
-        _logger.warning(
-          "Ignoring unreadable ML data for file id ${file.fileId}: $message",
-        );
-    }
-  }
-  _logger.info(
-    "ML hydration: found $found, absent $absent, unavailable $unavailable, unreadable $unreadable",
-  );
-  return pendingIndex.values
-      .where((instruction) => instruction.pendingML)
-      .toList();
 }
 
 Future<String> getImagePathForML(EnteFile enteFile) async {
@@ -702,7 +157,7 @@ Future<String> getImagePathForML(EnteFile enteFile) async {
   final bool isVideo = enteFile.fileType == FileType.video;
   if (isVideo) {
     try {
-      file = await getThumbnailForUploadedFile(enteFile);
+      file = await getThumbnailFile(enteFile);
     } on PlatformException catch (e, s) {
       _logger.severe(
         "Could not get thumbnail for $enteFile due to PlatformException",
@@ -712,35 +167,24 @@ Future<String> getImagePathForML(EnteFile enteFile) async {
       throw ThumbnailRetrievalException(e.toString(), s);
     }
   } else {
-    if (enteFile.fileSize != null && enteFile.fileSize! > maxFileDownloadSize) {
-      throw FileTooLargeForMLException(enteFile.fileSize!);
-    }
     try {
-      if (Platform.isIOS) {
-        originFetchTracker.record(
-          localID: enteFile.localID,
-          modificationTime: enteFile.modificationTime,
-        );
-      }
-      file = await downloadAndLoadFileForMlWithDecryptionRetry(
-        () => getFile(enteFile, isOrigin: true, throwOnDecryptionFailure: true),
-      );
-    } on RepeatedFileDecryptionError {
-      rethrow;
+      file = await getFile(enteFile, isOrigin: true);
     } catch (e, s) {
       _logger.severe("Could not get file for $enteFile", e, s);
+    }
+    if (file != null) {
+      final size = enteFile.fileSize ?? await file.length();
+      if (size > maxFileDownloadSize) throw FileTooLargeForMLException(size);
     }
   }
   imagePath = file?.path;
   stopwatch.stop();
   _logger.info(
-    "Getting file data for fileID ${enteFile.uploadedFileID} took ${stopwatch.elapsedMilliseconds} ms",
+    "Getting file data for localID ${enteFile.localID} took ${stopwatch.elapsedMilliseconds} ms",
   );
 
   if (imagePath == null) {
-    final fileIdentifier = isLocalGalleryMode
-        ? "localID ${enteFile.localID}"
-        : "uploadedFileID ${enteFile.uploadedFileID}";
+    final fileIdentifier = "localID ${enteFile.localID}";
     _logger.severe(
       "Failed to get any data for enteFile with $fileIdentifier and format ${enteFile.displayName.split('.').last} and size ${enteFile.fileSize} since its file path is null (isVideo: $isVideo)",
     );
@@ -748,15 +192,6 @@ Future<String> getImagePathForML(EnteFile enteFile) async {
   }
 
   return imagePath;
-}
-
-bool _shouldRunIndexing(
-  EnteFile enteFile,
-  Map<int, int> indexedFileIds,
-  int newestVersion,
-) {
-  final id = enteFile.uploadedFileID!;
-  return _shouldRunIndexingWithFileId(id, indexedFileIds, newestVersion);
 }
 
 bool _shouldRunIndexingWithFileId(
@@ -773,7 +208,6 @@ Future<MLResult> analyzeImageRust({
   required String imagePath,
   required bool runFaces,
   required bool runClip,
-  required bool runPets,
   required String assetsDir,
   required bool enableWebGpu,
 }) async {
@@ -781,15 +215,14 @@ Future<MLResult> analyzeImageRust({
     await rust_ml.setMlExecutionConfig(enableWebgpu: enableWebGpu);
 
     final fileFormat = getExtension(imagePath);
-    rust_ml.AnalyzeImageResult rustResult;
+    rust_ml.MlAnalysis analysis;
     try {
-      rustResult = await rust_ml.analyzeImageRust(
+      analysis = await rust_ml.analyzeImageRust(
         req: rust_ml.AnalyzeImageRequest(
           fileId: enteFileID,
           imagePath: imagePath,
           runFaces: runFaces,
           runClip: runClip,
-          runPets: runPets,
           assetsDir: assetsDir,
         ),
       );
@@ -814,110 +247,12 @@ Future<MLResult> analyzeImageRust({
       rethrow;
     }
 
-    final result = MLResult.fromEnteFileID(
-      enteFileID,
-      remoteFlags:
-          mlIndexFlagRuntimeRust |
-          (rustResult.usedCoreml ? mlIndexFlagCoreML : 0) |
-          (rustResult.usedWebgpu ? mlIndexFlagWebGPU : 0),
-    );
-    result.decodedImageSize = Dimensions(
-      width: rustResult.decodedImageSize.width,
-      height: rustResult.decodedImageSize.height,
-    );
-
-    // Null means the pipeline did not run; an empty result would overwrite
-    // remote embeddings.
-    if (!runFaces) result.faces = null;
-
-    if (runFaces) {
-      final rustFaces = rustResult.faces ?? const <rust_ml.RustFaceResult>[];
-      result.faces = rustFaces
-          .map((face) {
-            final detection = FaceDetectionRelative(
-              score: face.detection.score,
-              box: face.detection.boxXyxy.toList(growable: false),
-              allKeypoints: face.detection.allKeypoints
-                  .map((point) => point.toList(growable: false))
-                  .toList(growable: false),
-            );
-            final alignment = AlignmentResult(
-              affineMatrix: face.alignment.affineMatrix
-                  .map((row) => row.toList(growable: false))
-                  .toList(growable: false),
-              center: face.alignment.center.toList(growable: false),
-              size: face.alignment.size,
-              rotation: face.alignment.rotation,
-            );
-            return FaceResult(
-              fileId: enteFileID,
-              faceId: face.faceId,
-              detection: detection,
-              blurValue: face.blurValue,
-              alignment: alignment,
-              embedding: face.embedding,
-            );
-          })
-          .toList(growable: false);
+    try {
+      return _mlResult(analysis, enteFileID: enteFileID);
+    } catch (_) {
+      analysis.dispose();
+      rethrow;
     }
-
-    if (runClip) {
-      final rustClip = rustResult.clip;
-      if (rustClip == null) {
-        throw Exception("RustMLMissingClipOutput: clip output was null");
-      }
-      result.clip = ClipResult(
-        fileID: enteFileID,
-        embedding: rustClip.embedding,
-      );
-    }
-
-    if (runPets) {
-      if (rustResult.petFaces != null) {
-        result.petFaces = rustResult.petFaces!
-            .map((face) {
-              final detection = FaceDetectionRelative(
-                score: face.detection.score,
-                box: face.detection.boxXyxy.toList(growable: false),
-                allKeypoints: face.detection.keypoints
-                    .map((point) => point.toList(growable: false))
-                    .toList(growable: false),
-              );
-              final alignment = AlignmentResult(
-                // Rust already aligned pet faces; no Dart matrix is needed.
-                affineMatrix: const [],
-                center: face.alignment.center.toList(growable: false),
-                size: face.alignment.cropSize,
-                rotation: face.alignment.angle,
-              );
-              return PetFaceResult(
-                fileId: enteFileID,
-                petFaceId: face.petFaceId,
-                detection: detection,
-                alignment: alignment,
-                species: face.species,
-                embedding: Embedding.from(face.faceEmbedding),
-              );
-            })
-            .toList(growable: false);
-      }
-
-      if (rustResult.petBodies != null) {
-        result.petBodies = rustResult.petBodies!
-            .map((body) {
-              return PetBodyResult(
-                boxXyxy: body.boxXyxy.toList(growable: false),
-                score: body.score,
-                cocoClass: body.cocoClass,
-                petBodyId: body.petBodyId,
-                embedding: Embedding.from(body.bodyEmbedding),
-              );
-            })
-            .toList(growable: false);
-      }
-    }
-
-    return result;
   } catch (e, s) {
     if (e is ModelDownloadNetworkException ||
         e is RustCorruptModelException ||
@@ -929,17 +264,26 @@ Future<MLResult> analyzeImageRust({
   }
 }
 
+MLResult _mlResult(rust_ml.MlAnalysis analysis, {required int enteFileID}) =>
+    MLResult(
+      fileId: enteFileID,
+      analysis: analysis,
+      facesRan: analysis.facesRan(),
+      clipRan: analysis.clipRan(),
+      remoteFlags:
+          mlIndexFlagRuntimeRust |
+          (analysis.usedCoreml() ? mlIndexFlagCoreML : 0) |
+          (analysis.usedWebgpu() ? mlIndexFlagWebGPU : 0),
+    );
+
 bool isExpectedMlSkipError(Object error) {
-  return error is RepeatedFileDecryptionError ||
-      error is ThumbnailRetrievalException ||
+  return error is ThumbnailRetrievalException ||
       error is InvalidImageFormatException ||
       error is FileTooLargeForMLException;
 }
 
 String formatExpectedMlSkipReasonForLogs(Object error) {
   return switch (error) {
-    RepeatedFileDecryptionError() =>
-      "origin decryption failed after three retries with identical ciphertext",
     InvalidImageFormatException() => "image decode failed",
     ThumbnailRetrievalException() => "thumbnail retrieval failed",
     FileTooLargeForMLException() => "file is too large for mobile indexing",

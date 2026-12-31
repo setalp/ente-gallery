@@ -7,6 +7,8 @@ const _driverOutputEnvKey = "ML_PARITY_DRIVER_OUTPUT";
 
 Future<void> main() {
   return integrationDriver(
+    timeout: const Duration(minutes: 45),
+    writeResponseOnFailure: true,
     responseDataCallback: (data) async {
       final outputPath = Platform.environment[_driverOutputEnvKey]?.trim();
       if (outputPath == null || outputPath.isEmpty) {

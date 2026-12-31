@@ -3,42 +3,32 @@ import "dart:io";
 import "dart:math";
 import "dart:ui";
 
-import "package:connectivity_plus/connectivity_plus.dart";
 import "package:ente_components/hugeicons.dart";
 import "package:ente_components/theme/text_styles.dart" as component;
 import "package:ente_pure_utils/ente_pure_utils.dart";
 import "package:ente_strings/ente_strings.dart";
-import "package:flutter/foundation.dart" show ValueListenable;
 import "package:flutter/material.dart";
 import "package:flutter/services.dart";
-import "package:photos/core/configuration.dart";
 import "package:photos/core/event_bus.dart";
 import "package:photos/events/details_sheet_event.dart";
-import "package:photos/events/file_caption_updated_event.dart";
 import "package:photos/events/pause_video_event.dart";
 import "package:photos/events/reset_zoom_of_photo_view_event.dart";
 import "package:photos/events/resume_video_event.dart";
-import "package:photos/events/retry_failed_image_load_event.dart";
 import "package:photos/models/file/extensions/file_props.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/file/file_type.dart";
 import "package:photos/models/memories/memory.dart";
-import "package:photos/models/selected_files.dart";
 import "package:photos/module/download/file.dart";
 import "package:photos/module/download/thumbnail.dart";
 import "package:photos/service_locator.dart";
 import "package:photos/services/memories/smart_memories_service.dart";
-import "package:photos/services/memory_share_service.dart";
 import "package:photos/ui/actions/file/file_actions.dart";
-import "package:photos/ui/collections/collection_action_sheet.dart";
 import "package:photos/ui/home/memories/custom_listener.dart";
 import "package:photos/ui/home/memories/memory_music_session.dart";
 import "package:photos/ui/home/memories/memory_progress_indicator.dart";
 import "package:photos/ui/home/memories/memory_share_sheet.dart";
 import "package:photos/ui/home/memories/memory_video_export_sheet.dart";
-import "package:photos/ui/home/memories/memory_video_prefetcher.dart";
 import "package:photos/ui/home/memories/memory_viewer_constants.dart";
-import "package:photos/ui/social/widgets/file_social_overlay.dart";
 import "package:photos/ui/viewer/file/file_widget.dart";
 import "package:photos/ui/viewer/file/thumbnail_widget.dart";
 import "package:photos/ui/viewer/file_details/favorite_widget.dart";
@@ -47,6 +37,9 @@ import "package:photos/utils/dialog_util.dart";
 import "package:photos/utils/share_util.dart";
 import "package:share_plus/share_plus.dart";
 
+// Thumbnails gate the auto-advance timer. Warm fewer full-size originals.
+const _thumbnailLookaheadCap = 20;
+const _fileLookaheadCap = 3;
 const _memoryCaptionHorizontalInset = 16.0;
 const _memoryCaptionActionBarGap = 4.0;
 const _memoryCaptionLineHeight = 16.0;
@@ -84,18 +77,12 @@ class FullScreenMemoryDataUpdater extends StatefulWidget {
 class _FullScreenMemoryDataUpdaterState
     extends State<FullScreenMemoryDataUpdater> {
   late ValueNotifier<int> indexNotifier;
-  StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
-  final _ownedThumbnailRefs = <int, ({EnteFile file, Object token})>{};
-  final _pendingThumbnailRefIDs = <int>{};
-  final _videoPrefetcher = MemoryVideoPrefetcher();
-  // Seeded from checkConnectivity() before the listener attaches, so a real
-  // offline→online recovery (fire retry) is distinguishable from a WiFi↔
-  // cellular handoff where the old requests are still healthy.
-  bool _wasConnected = false;
+  late List<Memory> _frames;
 
   @override
   void initState() {
     super.initState();
+    _frames = widget.memories.toList();
     final initialIndex = _clampedMemoryIndex(
       widget.initialIndex,
       widget.memories.length,
@@ -106,166 +93,27 @@ class _FullScreenMemoryDataUpdaterState
       widget.memories[initialIndex],
       widget.memories.length == initialIndex + 1,
     );
-    _warmThumbnailWindow(initialIndex);
-    _warmVideoWindow(initialIndex + 1);
-    unawaited(_setupConnectivityListener());
   }
 
   @override
   void didUpdateWidget(covariant FullScreenMemoryDataUpdater oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final index = _clampedMemoryIndex(
-      indexNotifier.value,
-      widget.memories.length,
-    );
-    final safeIndex = index ?? 0;
-    if (indexNotifier.value != safeIndex) {
-      indexNotifier.value = safeIndex;
-    }
-  }
-
-  Future<void> _setupConnectivityListener() async {
-    try {
-      final initialResults = await Connectivity().checkConnectivity();
-      _wasConnected = initialResults.any(
-        (result) => result != ConnectivityResult.none,
-      );
-    } catch (_) {
-      // Prefer a spurious retry over a missed one if the check fails.
-      _wasConnected = false;
-    }
-    if (!mounted) return;
-    _connectivitySubscription = Connectivity().onConnectivityChanged.listen((
-      results,
-    ) {
-      final hasConnection = results.any(
-        (result) => result != ConnectivityResult.none,
-      );
-      if (!hasConnection) {
-        _wasConnected = false;
-        return;
-      }
-      if (!_wasConnected) {
-        _wasConnected = true;
-        final currentIndex = indexNotifier.value;
-        _releaseOwnedThumbnailRefs();
-        Bus.instance.fire(RetryFailedImageLoadEvent());
-        // Re-kick on a microtask so the event handler runs first and clears
-        // the stale map entries; a synchronous call would re-bump the
-        // refcounts before the cancellation.
-        scheduleMicrotask(() {
-          if (!mounted) return;
-          _warmThumbnailWindow(currentIndex);
-          _warmVideoWindow(currentIndex + 1);
-        });
-      }
-    });
-  }
-
-  // Wide rolling window; thumbnails are tiny and gate the auto-advance timer.
-  static const _thumbnailLookaheadCap = 20;
-
-  // Narrow; originals are MBs each, this bounds concurrent bandwidth.
-  static const _fileLookaheadCap = 3;
-
-  void _warmThumbnailWindow(int fromIndex) {
-    final start = fromIndex.clamp(0, widget.memories.length).toInt();
-    final end = (start + _thumbnailLookaheadCap).clamp(
-      0,
-      widget.memories.length,
-    );
-    for (var i = start; i < end; i++) {
-      _preloadThumbnailOwned(widget.memories[i].file);
-    }
-  }
-
-  void _warmVideoWindow(int fromIndex) {
-    final start = fromIndex.clamp(0, widget.memories.length).toInt();
-    final end = (start + kMemoryVideoLookaheadCap)
-        .clamp(0, widget.memories.length)
-        .toInt();
-    _videoPrefetcher.prefetchFiles(
-      widget.memories.sublist(start, end).map((memory) => memory.file),
-      replacePending: true,
-    );
-  }
-
-  void _preloadThumbnailOwned(EnteFile file) {
-    if (!file.isRemoteOnlyFile) {
-      preloadThumbnail(file);
-      return;
-    }
-    final uploadedFileID = file.uploadedFileID;
-    if (uploadedFileID == null) {
-      preloadThumbnail(file);
-      return;
-    }
-    if (_ownedThumbnailRefs.containsKey(uploadedFileID) ||
-        _pendingThumbnailRefIDs.contains(uploadedFileID)) {
-      return;
-    }
-    _pendingThumbnailRefIDs.add(uploadedFileID);
-    unawaited(_preloadRemoteThumbnailOwned(file, uploadedFileID));
-  }
-
-  Future<void> _preloadRemoteThumbnailOwned(
-    EnteFile file,
-    int uploadedFileID,
-  ) async {
-    try {
-      final request = await preloadThumbnailWithPendingRequestRef(file);
-      if (!request.acquiredPendingRequestRef) {
-        return;
-      }
-      if (!mounted) {
-        removePendingGetThumbnailRequestIfAny(file);
-        return;
-      }
-      final token = Object();
-      _ownedThumbnailRefs[uploadedFileID] = (file: file, token: token);
-      unawaited(
-        request.pendingRequest.whenComplete(() {
-          final ref = _ownedThumbnailRefs[uploadedFileID];
-          if (ref?.token == token) {
-            _ownedThumbnailRefs.remove(uploadedFileID);
-          }
-        }),
-      );
-    } catch (_) {
-      // Best-effort warmup; visible widgets perform their own load/error path.
-    } finally {
-      _pendingThumbnailRefIDs.remove(uploadedFileID);
-    }
-  }
-
-  void _releaseOwnedThumbnailRefs() {
-    for (final ref in _ownedThumbnailRefs.values) {
-      removePendingGetThumbnailRequestIfAny(ref.file);
-    }
-    _ownedThumbnailRefs.clear();
+    if (_frames.length == widget.memories.length) return;
+    // The shared list was pruned in place. Count surviving frames before the
+    // selection, which may already have advanced since the last paint.
+    final remaining = widget.memories.toSet();
+    final index = _frames
+        .take(indexNotifier.value)
+        .where(remaining.contains)
+        .length;
+    _frames = widget.memories.toList();
+    indexNotifier.value = _clampedMemoryIndex(index, _frames.length) ?? 0;
   }
 
   @override
   void dispose() {
-    _connectivitySubscription?.cancel();
-    _releaseOwnedThumbnailRefs();
-    _videoPrefetcher.dispose();
     indexNotifier.dispose();
     super.dispose();
-  }
-
-  void removeCurrentMemory() {
-    final removeIndex = _clampedMemoryIndex(
-      indexNotifier.value,
-      widget.memories.length,
-    );
-    if (removeIndex == null) return;
-    widget.memories.removeAt(removeIndex);
-    if (!mounted) return;
-    setState(() {
-      indexNotifier.value =
-          _clampedMemoryIndex(removeIndex, widget.memories.length) ?? 0;
-    });
   }
 
   @override
@@ -276,9 +124,6 @@ class _FullScreenMemoryDataUpdaterState
     return FullScreenMemoryData(
       memories: widget.memories,
       indexNotifier: indexNotifier,
-      removeCurrentMemory: removeCurrentMemory,
-      preloadThumbnail: _preloadThumbnailOwned,
-      preloadVideos: _warmVideoWindow,
       child: widget.child,
     );
   }
@@ -287,16 +132,10 @@ class _FullScreenMemoryDataUpdaterState
 class FullScreenMemoryData extends InheritedWidget {
   final List<Memory> memories;
   final ValueNotifier<int> indexNotifier;
-  final VoidCallback removeCurrentMemory;
-  final void Function(EnteFile file) preloadThumbnail;
-  final void Function(int fromIndex) preloadVideos;
 
   const FullScreenMemoryData({
     required this.memories,
     required this.indexNotifier,
-    required this.removeCurrentMemory,
-    required this.preloadThumbnail,
-    required this.preloadVideos,
     required super.child,
     super.key,
   });
@@ -371,7 +210,6 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
   bool get _isMediaPlaybackActive =>
       widget.isActive && _isRouteCurrent && !_isViewerActionPaused;
   bool _isMediaInteractionLocked = false;
-  final _socialControlsVisible = ValueNotifier<bool>(false);
   FullScreenMemoryData? _memoryData;
   ValueNotifier<int>? _itemIndexNotifier;
 
@@ -379,10 +217,10 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
   bool hasFinalFileLoaded = false;
   bool isAtFirstOrLastFile = false;
 
+  EnteFile? _displayedFile;
+  EnteFile? _detailsFile;
   late final StreamSubscription<DetailsSheetEvent>
   _detailSheetEventSubscription;
-  late final StreamSubscription<FileCaptionUpdatedEvent>
-  _captionUpdatedSubscription;
 
   @override
   void initState() {
@@ -395,37 +233,17 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
     _detailSheetEventSubscription = Bus.instance.on<DetailsSheetEvent>().listen(
       (event) {
         if (!mounted || !widget.isActive) return;
-        final inheritedData = FullScreenMemoryData.of(context);
-        if (inheritedData == null) return;
-        final index = inheritedData.indexNotifier.value;
-        if (!_isValidMemoryIndex(index, inheritedData.memories.length)) {
-          return;
-        }
-        final currentFile = inheritedData.memories[index].file;
-
+        final currentFile = _detailsFile ?? _displayedFile;
+        if (currentFile == null) return;
         if (event.isSameFile(
           uploadedFileID: currentFile.uploadedFileID,
           localID: currentFile.localID,
         )) {
+          _detailsFile = event.opened ? currentFile : null;
           event.opened ? _pauseViewer() : _resumeViewer();
         }
       },
     );
-    _captionUpdatedSubscription = Bus.instance
-        .on<FileCaptionUpdatedEvent>()
-        .listen((event) {
-          if (!mounted) return;
-          final inheritedData = FullScreenMemoryData.of(context);
-          if (inheritedData == null) return;
-          final index = inheritedData.indexNotifier.value;
-          if (!_isValidMemoryIndex(index, inheritedData.memories.length)) {
-            return;
-          }
-          if (inheritedData.memories[index].file.generatedID ==
-              event.fileGeneratedID) {
-            setState(() {});
-          }
-        });
   }
 
   @override
@@ -437,6 +255,16 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
       _syncAnimationState();
     }
     final memoryData = FullScreenMemoryData.of(context);
+    if (memoryData != null &&
+        _displayedFile != null &&
+        memoryData.memories
+                .elementAtOrNull(memoryData.indexNotifier.value)
+                ?.file !=
+            _displayedFile) {
+      hasFinalFileLoaded = false;
+      isAtFirstOrLastFile = false;
+      _resetAnimation();
+    }
     _memoryData = memoryData;
     final nextNotifier = memoryData?.indexNotifier;
     if (identical(nextNotifier, _itemIndexNotifier)) {
@@ -452,7 +280,11 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
   @override
   void didUpdateWidget(covariant FullScreenMemory oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.isActive == widget.isActive) return;
+    // A cancelled transition can return to the same loaded frame.
+    if (oldWidget.isActive == widget.isActive &&
+        _progressAnimationController?.isDismissed != true) {
+      return;
+    }
     _syncAnimationState();
     if (widget.isActive) _activateCurrentItemMusic();
   }
@@ -462,8 +294,6 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
     _itemIndexNotifier?.removeListener(_activateCurrentItemMusic);
     hasPointerOnScreenNotifier.removeListener(_hasPointerListener);
     _detailSheetEventSubscription.cancel();
-    _captionUpdatedSubscription.cancel();
-    _socialControlsVisible.dispose();
     super.dispose();
   }
 
@@ -604,7 +434,6 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
     if (!widget.isActive) return;
     if (inheritedData.memories.isEmpty) return;
     _isMediaInteractionLocked = false;
-    hasFinalFileLoaded = false;
     final currentIndex = _clampedMemoryIndex(
       inheritedData.indexNotifier.value,
       inheritedData.memories.length,
@@ -614,7 +443,6 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
       _onPageChange(inheritedData, currentIndex + 1);
     } else if (widget.onNextMemory != null) {
       _resetAnimation();
-      _setSocialControlsVisible(false);
       widget.onNextMemory!();
     } else {
       isAtFirstOrLastFile = true;
@@ -626,7 +454,6 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
     if (!widget.isActive) return;
     if (inheritedData.memories.isEmpty) return;
     _isMediaInteractionLocked = false;
-    hasFinalFileLoaded = false;
     final currentIndex = _clampedMemoryIndex(
       inheritedData.indexNotifier.value,
       inheritedData.memories.length,
@@ -636,7 +463,6 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
       _onPageChange(inheritedData, currentIndex - 1);
     } else if (widget.onPreviousMemory != null) {
       _resetAnimation();
-      _setSocialControlsVisible(false);
       widget.onPreviousMemory!();
     } else {
       isAtFirstOrLastFile = true;
@@ -657,6 +483,7 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
     }
     _isMediaInteractionLocked = false;
     isAtFirstOrLastFile = false;
+    hasFinalFileLoaded = false;
     unawaited(
       memoriesCacheService.markMemoryAsSeen(
         inheritedData.memories[index],
@@ -665,12 +492,6 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
     );
     inheritedData.indexNotifier.value = index;
     _resetAnimation();
-  }
-
-  void _setSocialControlsVisible(bool visible) {
-    if (_socialControlsVisible.value != visible) {
-      _socialControlsVisible.value = visible;
-    }
   }
 
   Future<T?> _runWithViewerPaused<T>(Future<T> Function() action) async {
@@ -730,30 +551,17 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
                   inheritedData.memories.length,
                 );
                 if (safeIndex == null) return const SizedBox.shrink();
-                for (
-                  var i = 1;
-                  i <= _FullScreenMemoryDataUpdaterState._thumbnailLookaheadCap;
-                  i++
-                ) {
+                for (var i = 0; i <= _thumbnailLookaheadCap; i++) {
                   final j = safeIndex + i;
                   if (j >= inheritedData.memories.length) break;
-                  inheritedData.preloadThumbnail(
-                    inheritedData.memories[j].file,
-                  );
+                  final file = inheritedData.memories[j].file;
+                  preloadThumbnail(file);
+                  if (i > 0 && i <= _fileLookaheadCap) preloadFile(file);
                 }
-                for (
-                  var i = 1;
-                  i <= _FullScreenMemoryDataUpdaterState._fileLookaheadCap;
-                  i++
-                ) {
-                  final j = safeIndex + i;
-                  if (j >= inheritedData.memories.length) break;
-                  preloadFile(inheritedData.memories[j].file);
-                }
-                inheritedData.preloadVideos(safeIndex + 1);
                 final currentMemory = inheritedData.memories[safeIndex];
                 final isVideo = currentMemory.file.fileType == FileType.video;
                 final currentFile = currentMemory.file;
+                _displayedFile = currentFile;
 
                 return MemoriesPointerGestureListener(
                   onTap: (PointerEvent event) {
@@ -806,7 +614,6 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
                           itemIndex: safeIndex,
                           activeItemIndexListenable:
                               inheritedData.indexNotifier,
-                          autoPlay: false,
                           tagPrefix: "memories",
                           backgroundDecoration: const BoxDecoration(
                             color: Colors.transparent,
@@ -850,9 +657,7 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
                 );
               },
             ),
-            _MemoryViewerScrimsAndCaption(
-              socialControlsVisible: _socialControlsVisible,
-            ),
+            const _MemoryViewerScrimsAndCaption(),
             ?widget.overlay,
             if (memoryAudio != null)
               Positioned(
@@ -879,29 +684,6 @@ class _FullScreenMemoryState extends State<FullScreenMemory> {
                   },
                 ),
               ),
-            ValueListenableBuilder<int>(
-              valueListenable: inheritedData.indexNotifier,
-              builder: (context, index, _) {
-                final safeIndex = _clampedMemoryIndex(
-                  index,
-                  inheritedData.memories.length,
-                );
-                if (safeIndex == null) return const SizedBox.shrink();
-                final padding = MediaQuery.paddingOf(context);
-                return Positioned(
-                  right: padding.right + kMemoryOverlayHorizontalInset,
-                  bottom: padding.bottom + kMemoryOverlayBottomInset,
-                  child: FileSocialOverlay(
-                    file: inheritedData.memories[safeIndex].file,
-                    currentUserID: Configuration.instance.getUserID(),
-                    openingCollectionID: null,
-                    onInteractionStart: _pauseViewer,
-                    onInteractionEnd: _resumeViewer,
-                    onVisibilityChanged: _setSocialControlsVisible,
-                  ),
-                );
-              },
-            ),
             const BottomIcons(),
             _MemoryTopOverlay(
               title: widget.title,
@@ -960,11 +742,6 @@ class BottomIcons extends StatelessWidget {
 
           final l10n = context.strings;
           final isOwner = currentFile.isOwner;
-          final collection = currentFile.collectionID == null
-              ? null
-              : collectionsService.getCollectionByID(currentFile.collectionID!);
-          final isHidden =
-              currentFile.isUploaded && (collection?.isHidden() ?? false);
           final rowChildren = <Widget>[
             _MemoryActionButton(
               tooltip: l10n.info,
@@ -988,26 +765,6 @@ class BottomIcons extends StatelessWidget {
                 );
               },
             ),
-            if (currentFile.isUploaded && !isHidden)
-              _MemoryActionButton(
-                tooltip: l10n.addToAlbum,
-                icon: const HugeIcon(
-                  icon: HugeIcons.strokeRoundedAddSquare,
-                  color: Colors.white,
-                  size: 24,
-                ),
-                onPressed: () async {
-                  await fullScreenState._runWithViewerPaused(() async {
-                    final selectedFiles = SelectedFiles();
-                    selectedFiles.files.add(currentFile);
-                    await showCollectionActionSheet(
-                      context,
-                      selectedFiles: selectedFiles,
-                      actionType: CollectionActionType.addFiles,
-                    );
-                  });
-                },
-              ),
             if (isOwner)
               _MemoryActionButton(
                 tooltip: l10n.delete,
@@ -1025,21 +782,7 @@ class BottomIcons extends StatelessWidget {
                     if (actionIndex == null) return;
                     final actionFile = inheritedData.memories[actionIndex].file;
                     if (!actionFile.isOwner) return;
-                    var shouldCloseViewer = false;
-                    await showSingleFileDeleteSheet(
-                      context,
-                      actionFile,
-                      onFileRemoved: (file) {
-                        fullScreenState._setSocialControlsVisible(false);
-                        fullScreenState.hasFinalFileLoaded = false;
-                        fullScreenState._resetAnimation();
-                        inheritedData.removeCurrentMemory();
-                        shouldCloseViewer = inheritedData.memories.isEmpty;
-                      },
-                    );
-                    if (shouldCloseViewer && context.mounted) {
-                      Navigator.of(context).pop();
-                    }
+                    await showSingleFileDeleteSheet(context, actionFile);
                   });
                 },
               ),
@@ -1130,7 +873,8 @@ class _MemoryTopOverlay extends StatelessWidget {
           );
           if (safeIndex == null) return const SizedBox.shrink();
           final currentFile = inheritedData.memories[safeIndex].file;
-          final showFavorite = currentFile.isUploaded && !isLocalGalleryMode;
+          final showFavorite =
+              currentFile.localID != null && !currentFile.isTrash;
           return Padding(
             padding: EdgeInsets.only(top: max(safePadding.top, 40)),
             child: Column(
@@ -1212,8 +956,8 @@ class _MemoryTopOverlay extends StatelessWidget {
                                     Flexible(
                                       child: Text(
                                         SmartMemoriesService.getDateFormatted(
-                                          creationTime:
-                                              currentFile.creationTime!,
+                                          localDateTime:
+                                              currentFile.captureWallClock,
                                           context: context,
                                         ),
                                         maxLines: 1,
@@ -1242,9 +986,7 @@ class _MemoryTopOverlay extends StatelessWidget {
                             currentFile,
                             iconSize: 24,
                             tapTargetSize: 48,
-                            key: ValueKey(
-                              currentFile.uploadedFileID ?? currentFile.localID,
-                            ),
+                            key: ValueKey(currentFile.localID),
                           ),
                         ],
                       ],
@@ -1283,9 +1025,7 @@ class _MemoryDateChevronPainter extends CustomPainter {
 }
 
 class _MemoryViewerScrimsAndCaption extends StatelessWidget {
-  final ValueListenable<bool> socialControlsVisible;
-
-  const _MemoryViewerScrimsAndCaption({required this.socialControlsVisible});
+  const _MemoryViewerScrimsAndCaption();
 
   @override
   Widget build(BuildContext context) {
@@ -1334,36 +1074,30 @@ class _MemoryViewerScrimsAndCaption extends StatelessWidget {
             IgnorePointer(
               child: Align(
                 alignment: Alignment.bottomCenter,
-                child: ValueListenableBuilder<bool>(
-                  valueListenable: socialControlsVisible,
-                  builder: (context, socialControlsVisible, _) {
-                    return AnimatedContainer(
-                      duration: const Duration(milliseconds: 200),
-                      curve: Curves.easeOut,
-                      width: double.infinity,
-                      height: socialControlsVisible
-                          ? kMemorySocialScrimHeight
-                          : safePadding.bottom +
-                                kMemoryBottomActionBarHeight +
-                                (captionText == null
-                                    ? 0
-                                    : _memoryCaptionActionBarGap +
-                                          _memoryCaptionLineHeight +
-                                          _memoryCaptionScrimTopPadding),
-                      decoration: const BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.bottomCenter,
-                          end: Alignment.topCenter,
-                          colors: [
-                            Color.fromARGB(97, 0, 0, 0),
-                            Color.fromARGB(42, 0, 0, 0),
-                            Colors.transparent,
-                          ],
-                          stops: [0, 0.5, 1],
-                        ),
-                      ),
-                    );
-                  },
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 200),
+                  curve: Curves.easeOut,
+                  width: double.infinity,
+                  height:
+                      safePadding.bottom +
+                      kMemoryBottomActionBarHeight +
+                      (captionText == null
+                          ? 0
+                          : _memoryCaptionActionBarGap +
+                                _memoryCaptionLineHeight +
+                                _memoryCaptionScrimTopPadding),
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.bottomCenter,
+                      end: Alignment.topCenter,
+                      colors: [
+                        Color.fromARGB(97, 0, 0, 0),
+                        Color.fromARGB(42, 0, 0, 0),
+                        Colors.transparent,
+                      ],
+                      stops: [0, 0.5, 1],
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -1436,7 +1170,6 @@ class _MemoryBlur extends StatelessWidget {
             child: ThumbnailWidget(
               currentFile,
               placeholderColor: Colors.black,
-              shouldShowSyncStatus: false,
               shouldShowFavoriteIcon: false,
               shouldShowVideoOverlayIcon: false,
             ),
@@ -1555,47 +1288,30 @@ Future<void> _shareMemory(
     inheritedData.memories.length,
   );
   if (currentIndex == null) return;
-  final canShowMemoryShareLinkOption =
-      !(isLocalGalleryMode && !Configuration.instance.hasConfiguredAccount());
   final result = await showMemoryShareSelectionSheet(
     context,
     memories: inheritedData.memories,
     initialIndex: currentIndex,
-    canShareMemoryLink: canShowMemoryShareLinkOption,
   );
   if (!context.mounted || result == null) {
     return;
   }
 
   switch (result.action) {
-    case MemoryShareSheetAction.shareMemory:
-      final shareLinkData = await _getOrCreateMemoryLink(
-        context,
-        result.selectedMemories,
-        memoryTitle,
-      );
-      if (!context.mounted || shareLinkData == null) {
-        return;
-      }
-      final title = memoryTitle.trim();
-      await shareText(
-        formatMemoryShareText(
-          title.isNotEmpty ? title : context.strings.memories,
-          shareLinkData.$1,
-        ),
-        context: context,
-      );
-      return;
     case MemoryShareSheetAction.shareVideo:
-      await _shareMemoryVideo(context, result.selectedMemories, memoryTitle);
+      await _shareMemoryVideo(context, result, memoryTitle);
     case MemoryShareSheetAction.shareItems:
-      await share(context, Memory.filesFromMemories(result.selectedMemories));
+      await share(
+        context,
+        Memory.filesFromMemories(result.selectedMemories),
+        identities: result.identities,
+      );
   }
 }
 
 Future<void> _shareMemoryVideo(
   BuildContext context,
-  List<Memory> memories,
+  MemoryShareSheetResult result,
   String memoryTitle,
 ) async {
   final memoryAudio = MemoryAudioScope.maybeOf(context, listen: false);
@@ -1603,22 +1319,27 @@ Future<void> _shareMemoryVideo(
       ? null
       : memoryAudio.controller?.activeTrack;
   final File? video;
+  final files = Memory.filesFromMemories(result.selectedMemories);
   try {
+    await result.identities?.verify(files);
+    if (!context.mounted || !canShareAttachment(context)) return;
     video = await showMemoryVideoExportSheet(
       context,
-      files: Memory.filesFromMemories(memories),
+      files: files,
       musicTrack: musicTrack,
       muteVideos: memoryAudio?.isVideoMuted ?? false,
       title: memoryTitle,
     );
   } catch (e) {
-    if (context.mounted) {
+    if (context.mounted && canShareAttachment(context)) {
       await showGenericErrorBottomSheet(context: context, error: e);
     }
     return;
   }
-  if (video == null || !context.mounted) return;
+  if (video == null) return;
   try {
+    await result.identities?.verify(files);
+    if (!context.mounted || !canShareAttachment(context)) return;
     await SharePlus.instance.share(
       ShareParams(
         files: [XFile(video.path, mimeType: "video/mp4")],
@@ -1626,35 +1347,13 @@ Future<void> _shareMemoryVideo(
       ),
     );
   } catch (e) {
-    if (context.mounted) {
+    if (context.mounted && canShareAttachment(context)) {
       await showGenericErrorBottomSheet(context: context, error: e);
     }
-  }
-}
-
-Future<(String, int)?> _getOrCreateMemoryLink(
-  BuildContext context,
-  List<Memory> memories,
-  String memoryTitle,
-) async {
-  if (memories.isEmpty) return null;
-  final l10n = context.strings;
-  final dialog = createProgressDialog(context, l10n.creatingLink);
-  await dialog.show();
-  try {
-    final normalizedTitle = memoryTitle.trim();
-    final shareLinkData = await MemoryShareService.instance
-        .getOrCreateMemoryLink(
-          memories: memories,
-          title: normalizedTitle.isNotEmpty ? normalizedTitle : l10n.memories,
-        );
-    await dialog.hide();
-    return shareLinkData;
-  } catch (e) {
-    await dialog.hide();
-    if (context.mounted) {
-      await showGenericErrorBottomSheet(context: context, error: e);
+  } finally {
+    if (Platform.isAndroid) {
+      final directory = video.parent;
+      video.delete().then((_) => directory.delete()).ignore();
     }
-    return null;
   }
 }

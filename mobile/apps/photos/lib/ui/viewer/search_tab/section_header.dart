@@ -82,7 +82,7 @@ class SectionHeader extends StatelessWidget {
 
   Widget _sectionAllPage({bool startInSearchMode = false}) {
     if (sectionType == SectionType.face) {
-      return PeopleSectionAllPage(startInSearchMode: startInSearchMode);
+      return const PeopleSectionAllPage();
     }
     return SearchSectionAllPage(
       sectionType: sectionType,

@@ -19,7 +19,7 @@ use flate2::read::GzDecoder;
 use serde::Deserialize;
 use url::Url;
 
-const ASSET_LOCK_PATH: &str = "infra/ml/test/ml_indexing/assets.json";
+const ASSET_LOCK_PATH: &str = "rust/crates/ml/tests/fixtures/assets.json";
 const CLIP_EMBEDDING_DIM: usize = 512;
 const FACE_EMBEDDING_DIM: usize = 192;
 const FLOAT_TOLERANCE: f64 = 1e-8;
@@ -923,7 +923,7 @@ fn normalize_sha256(value: &str) -> String {
 
 fn expect_decode_error(file_id: &str, req: AnalyzeImageRequest, failures: &mut Vec<String>) {
     match analyze_image(req) {
-        Err(MlError::Decode(_)) => {}
+        Err(MlError::Decode(_) | MlError::UnsupportedImage(_) | MlError::ImageTooLarge(_)) => {}
         Err(error) => failures.push(format!(
             "{file_id}: expected decode error, got different ML error: {error}"
         )),

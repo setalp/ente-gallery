@@ -1,25 +1,23 @@
 import "package:photos/events/event.dart";
-import "package:photos/models/file/file.dart";
 import "package:photos/models/ml/face/person.dart";
 
 class PeopleChangedEvent extends Event {
-  final List<EnteFile>? relevantFiles;
-  final List<String>? relevantFaceIDs;
   final PeopleEventType type;
   final String source;
   final PersonEntity? person;
-  final List<PersonEntity>? persons;
-  final Set<String>? newClusterIDs;
+  final bool mayHavePersonJoins;
+  final bool removedCurrentUser;
 
   PeopleChangedEvent({
-    this.relevantFiles,
-    this.relevantFaceIDs,
     this.type = PeopleEventType.defaultType,
     this.source = "",
     this.person,
-    this.persons,
-    this.newClusterIDs,
+    this.mayHavePersonJoins = false,
+    this.removedCurrentUser = false,
   });
+
+  bool get mayChangeMembership =>
+      type == PeopleEventType.regroupedFaces || mayHavePersonJoins;
 
   @override
   String get reason => '$runtimeType{type: ${type.name}, "via": $source}';
@@ -27,11 +25,8 @@ class PeopleChangedEvent extends Event {
 
 enum PeopleEventType {
   defaultType,
-  removedFilesFromCluster,
   removedFaceFromCluster,
-  syncDone,
   saveOrEditPerson,
   addedClusterToPerson,
-  reviewedSuggestion,
-  automaticallyMergedClustersIntoPerson,
+  regroupedFaces,
 }

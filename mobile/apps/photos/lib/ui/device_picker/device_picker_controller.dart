@@ -22,7 +22,7 @@ class DevicePickerController extends ChangeNotifier {
   final bool allowEmptySelection;
   final String? initialAlbumID;
   final selectionChanges = ChangeNotifier();
-  final _mediaIDs = <String>{};
+  final _media = <String, PickerAsset>{};
   List<AssetEntity>? _selectionSnapshot;
   static const batchSize = 96;
   final _log = Logger("DevicePicker");
@@ -50,7 +50,8 @@ class DevicePickerController extends ChangeNotifier {
       albums.where((album) => album.isAll).firstOrNull;
   AssetPathEntity? get browsedFolder =>
       browsingFilenameMatches || album?.isAll == false ? album : null;
-  bool hasLoadedMedia(String id) => _mediaIDs.contains(id);
+  bool hasLoadedMedia(String id) => _media.containsKey(id);
+  int? mediaRevision(String id) => _media[id]?.revision;
   bool get hasAccess => permission.hasAccess;
   bool get canConfirm =>
       !confirming && !refreshing && (allowEmptySelection || _chosen.isNotEmpty);
@@ -98,7 +99,7 @@ class DevicePickerController extends ChangeNotifier {
         album = null;
         browsingFilenameMatches = false;
         media = [];
-        _mediaIDs.clear();
+        _media.clear();
         hasMore = false;
         return;
       }
@@ -116,21 +117,21 @@ class DevicePickerController extends ChangeNotifier {
       final length = nextAlbum?.id == previousID
           ? math.max(batchSize, _nextOffset)
           : batchSize;
-      final items = nextAlbum == null
-          ? <AssetEntity>[]
-          : await library.read(nextAlbum, start: 0, end: length);
+      final (items, offset, more) = nextAlbum == null
+          ? (<String, PickerAsset>{}, 0, false)
+          : await _readPage(nextAlbum, 0, length, revision);
+      if (!_isCurrent(revision)) return;
+      final selected = await _resolveSelection();
       if (!_isCurrent(revision)) return;
       browsingFilenameMatches = keepFilter;
       albums = folders;
       album = nextAlbum;
-      media = _unique(items);
-      _mediaIDs
+      _media
         ..clear()
-        ..addAll(media.map((item) => item.id));
-      _nextOffset = items.length;
-      hasMore = album != null && items.length == length;
-      final selected = await _resolveSelection();
-      if (!_isCurrent(revision)) return;
+        ..addAll(items);
+      media = items.values.map((item) => item.asset).toList();
+      _nextOffset = offset;
+      hasMore = more;
       _replaceSelection(selected.items, selected.checked);
     } catch (exception, stack) {
       if (_isCurrent(revision)) {
@@ -162,7 +163,7 @@ class DevicePickerController extends ChangeNotifier {
     browsingFilenameMatches = filenameMatches;
     album = target;
     media = [];
-    _mediaIDs.clear();
+    _media.clear();
     _nextOffset = 0;
     hasMore = true;
     refreshing = false;
@@ -183,20 +184,44 @@ class DevicePickerController extends ChangeNotifier {
     await _readNext(_revision);
   }
 
+  // Android may filter out missing rows, even an entire page.
+  Future<(Map<String, PickerAsset>, int, bool)> _readPage(
+    AssetPathEntity folder,
+    int start,
+    int size,
+    int revision,
+  ) async {
+    final append = start > 0;
+    final total = await library.count(folder);
+    while (start < total && _isCurrent(revision)) {
+      final end = math.min(start + size, total);
+      final items = await library.read(folder, start: start, end: end);
+      if (!_isCurrent(revision)) break;
+      final page = await pickerAssets(items);
+      if (!_isCurrent(revision)) break;
+      if (append) page.removeWhere((id, _) => _media.containsKey(id));
+      if (page.isNotEmpty) return (page, end, end < total);
+      start = end;
+    }
+    return (<String, PickerAsset>{}, total, false);
+  }
+
   Future<void> _readNext(int revision, {int count = batchSize}) async {
     loadingMore = true;
     error = null;
     if (media.isEmpty) notifyListeners();
     try {
-      final items = await library.read(
+      final (items, offset, more) = await _readPage(
         album!,
-        start: _nextOffset,
-        end: _nextOffset + count,
+        _nextOffset,
+        count,
+        revision,
       );
       if (!_isCurrent(revision)) return;
-      media.addAll(items.where((item) => _mediaIDs.add(item.id)));
-      _nextOffset += items.length;
-      hasMore = items.length == count;
+      _media.addAll(items);
+      media.addAll(items.values.map((item) => item.asset));
+      _nextOffset = offset;
+      hasMore = more;
     } catch (exception, stack) {
       if (_isCurrent(revision)) {
         error = exception;
@@ -268,9 +293,6 @@ class DevicePickerController extends ChangeNotifier {
     }
     _selectionChanged();
   }
-
-  List<AssetEntity> _unique(List<AssetEntity> items) =>
-      {for (final item in items) item.id: item}.values.toList();
 
   bool _isCurrent(int revision) => !_closed && revision == _revision;
 

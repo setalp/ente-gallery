@@ -14,19 +14,19 @@ import "package:photos/service_locator.dart";
 import "package:photos/states/all_sections_examples_state.dart";
 import "package:photos/theme/ente_theme.dart";
 import "package:photos/ui/components/banners/ml_progress_banner.dart";
-import "package:photos/ui/rewind/entry/rewind_search_ticket.dart";
 import "package:photos/ui/rituals/rituals_banner.dart";
 import "package:photos/ui/viewer/search/result/no_result_widget.dart";
 import "package:photos/ui/viewer/search/search_suggestions.dart";
 import "package:photos/ui/viewer/search/search_widget.dart";
 import "package:photos/ui/viewer/search/tab_empty_state.dart";
-import "package:photos/ui/viewer/search_tab/contacts_section.dart";
 import "package:photos/ui/viewer/search_tab/file_type_section.dart";
 import "package:photos/ui/viewer/search_tab/locations_section.dart";
 import "package:photos/ui/viewer/search_tab/magic_section.dart";
 import "package:photos/ui/viewer/search_tab/people_section.dart";
 import "package:photos/ui/viewer/search_tab/search_tab_horizontal_scroll.dart";
 import "package:photos/ui/viewer/search_tab/search_tab_preview_limits.dart";
+import "package:photos/ui/viewer/search_tab/section_header.dart";
+import "package:photos/utils/device_info.dart";
 
 class SearchTab extends StatefulWidget {
   const SearchTab({
@@ -79,6 +79,7 @@ class _SearchTabState extends State<SearchTab> {
 
   @override
   Widget build(BuildContext context) {
+    final isActive = widget.isOnSearchTab?.value ?? true;
     final colorScheme = getEnteColorScheme(context);
     final resultsBackground = EnteTheme.isDark(context)
         ? colorScheme.backgroundColour
@@ -92,6 +93,7 @@ class _SearchTabState extends State<SearchTab> {
           backgroundColor: headerColor,
           isCollapsedListenable: _isSearchHeaderCollapsedNotifier,
           searchField: SearchWidget(
+            isActive: isActive,
             shouldConsumeBackNotifier: widget.shouldConsumeBackNotifier,
             onSearchInputActiveChanged: _setSearchHeaderCollapsed,
           ),
@@ -103,6 +105,7 @@ class _SearchTabState extends State<SearchTab> {
                 constraints.maxWidth,
               );
               return AllSectionsExamplesProvider(
+                isActive: isActive,
                 previewLimits: previewLimits,
                 child: FadeIndexedStack(
                   lazy: false,
@@ -239,13 +242,15 @@ class _AllSearchSectionsState extends State<AllSearchSections> {
         if (snapshot.hasData && snapshot.data!.sectionResults.isNotEmpty) {
           final sectionResults = snapshot.data!.sectionResults;
           final hasAnySearchableFiles = snapshot.data!.hasAnySearchableFiles;
-          final shouldRenderContacts = !isLocalGalleryMode;
           if (!hasAnySearchableFiles &&
-              sectionResults.every((element) => element.isEmpty) &&
-              !shouldRenderContacts) {
-            return const Padding(
-              padding: EdgeInsets.only(bottom: 72),
-              child: SearchTabEmptyState(),
+              sectionResults.every((element) => element.isEmpty)) {
+            return Column(
+              children: [
+                const SizedBox(height: topPadding),
+                const SectionHeader(SectionType.location, hasMore: true),
+                if (supportsDeviceFolders) const RitualsBanner(),
+                const Expanded(child: SearchTabEmptyState()),
+              ],
             );
           }
           if (sectionResults.length != SectionType.values.length) {
@@ -270,7 +275,6 @@ class _AllSearchSectionsState extends State<AllSearchSections> {
           final hasSurfacedFaces =
               resultsBySection[SectionType.face]!.isNotEmpty;
           final sectionWidgets = [
-            const RewindSearchTicket(),
             hasSurfacedFaces
                 ? const SizedBox.shrink()
                 : Padding(
@@ -281,26 +285,21 @@ class _AllSearchSectionsState extends State<AllSearchSections> {
                       isOnSearchTab: widget.isOnSearchTab,
                     ),
                   ),
-            if (hasGrantedMLConsent)
+            if (hasGrantedMLConsent) ...[
               PeopleSection(
                 examples: examplesFor(SectionType.face),
                 resultLimit: widget.previewLimits.faceResults,
               ),
-            MagicSection(
-              examplesFor(SectionType.magic),
-              resultLimit: widget.previewLimits.magicResults,
-            ),
+              MagicSection(
+                examplesFor(SectionType.magic),
+                resultLimit: widget.previewLimits.magicResults,
+              ),
+            ],
             LocationsSection(
               examplesFor(SectionType.location),
               resultLimit: widget.previewLimits.locationResults,
             ),
-            if (!isLocalGalleryMode)
-              _RitualsDiscoverySection(
-                resultLimit: widget.previewLimits.ritualResults,
-              ),
-            ContactsSectionLoader(
-              resultLimit: widget.previewLimits.contactResults,
-            ),
+            if (supportsDeviceFolders) const RitualsBanner(),
             FileTypeSection(hasAnySearchableFiles: hasAnySearchableFiles),
           ];
           return ListView.builder(
@@ -346,23 +345,6 @@ class _AllSearchSectionsState extends State<AllSearchSections> {
           );
         }
       },
-    );
-  }
-}
-
-class _RitualsDiscoverySection extends StatelessWidget {
-  final int resultLimit;
-
-  const _RitualsDiscoverySection({required this.resultLimit});
-
-  @override
-  Widget build(BuildContext context) {
-    if (!flagService.ritualsFlag) {
-      return const SizedBox.shrink();
-    }
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 20),
-      child: RitualsBanner(resultLimit: resultLimit),
     );
   }
 }

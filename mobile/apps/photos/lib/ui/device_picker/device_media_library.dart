@@ -1,16 +1,47 @@
+import "package:ente_photos_platform/ente_photos_platform.dart";
 import "package:photo_manager/photo_manager.dart";
 import "package:photos/db/files_db.dart";
-import "package:photos/models/file/extensions/file_props.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/module/metadata/local_file.dart";
+import "package:photos/utils/device_info.dart";
+
+typedef PickerAsset = ({AssetEntity asset, int? revision});
+
+// Picker-only launches can skip sync. Pin the displayed revision even for
+// unindexed assets, and omit rows that disappeared since PhotoManager read them.
+Future<Map<String, PickerAsset>> pickerAssets(
+  Iterable<AssetEntity> assets,
+) async {
+  if (assets.isEmpty) return {};
+  final revisions = supportsDeviceFolders
+      ? (await LocalMediaClient.instance.assetVersions(
+          assets.map((asset) => asset.id).toList(),
+        )).$2
+      : null;
+  return {
+    for (final asset in assets)
+      if (revisions == null || revisions.containsKey(asset.id))
+        asset.id: (asset: asset, revision: revisions?[asset.id]),
+  };
+}
+
+bool matchesPickerRevision(EnteFile indexed, EnteFile current) =>
+    (current.mediaRevision == null ||
+        current.mediaRevision == indexed.mediaRevision) &&
+    (indexed.modificationTime == null ||
+        indexed.modificationTime == current.modificationTime);
 
 EnteFile devicePickerFileFromAsset(
   String folder,
   AssetEntity asset,
-  EnteFile indexed,
-) {
-  final file = fileFromAsset(folder, asset)..duration = asset.duration;
+  EnteFile? indexed, {
+  int? revision,
+}) {
+  final file = fileFromAsset(folder, asset)..mediaRevision = revision;
+  if (indexed == null || !matchesPickerRevision(indexed, file)) return file;
+  file.mediaRevision ??= indexed.mediaRevision;
   file.creationTime = indexed.creationTime ?? file.creationTime;
+  file.localDateTime = indexed.localDateTime;
   final metadata = indexed.pubMmdEncodedJson;
   if (metadata != null && metadata != '{}') {
     file.pubMmdEncodedJson = metadata;
@@ -85,15 +116,8 @@ class PhotoManagerDeviceLibrary implements DeviceMediaLibrary {
 
   @override
   Future<Map<String, EnteFile>> files(List<String> localIDs) async {
-    if (localIDs.isEmpty) return {};
     final files = await FilesDB.instance.getLocalFiles(localIDs);
-    final byID = <String, EnteFile>{};
-    for (final file in files.where((file) => file.isOwner)) {
-      if (byID[file.localID]?.isUploaded != true) {
-        byID[file.localID!] = file;
-      }
-    }
-    return byID;
+    return {for (final file in files) file.localID!: file};
   }
 
   @override

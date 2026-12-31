@@ -115,7 +115,6 @@ class _Cover extends StatelessWidget {
   Widget build(BuildContext context) {
     return ThumbnailWidget(
       file,
-      shouldShowSyncStatus: false,
       shouldShowFavoriteIcon: false,
       shouldShowVideoOverlayIcon: false,
       thumbnailSize: thumbnailLargeSize,
@@ -346,8 +345,8 @@ class _OneDayCover extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final locale = Localizations.localeOf(context).toLanguageTag();
-    final first = wallClockOf(memory.memories.first.file);
-    final last = wallClockOf(memory.memories.last.file);
+    final first = memory.memories.first.file.captureDateTime;
+    final last = memory.memories.last.file.captureDateTime;
     final clock = DateFormat.jm(locale);
     return Stack(
       fit: StackFit.expand,

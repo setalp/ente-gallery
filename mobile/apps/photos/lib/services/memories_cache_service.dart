@@ -9,16 +9,17 @@ import "package:path_provider/path_provider.dart";
 import "package:photos/core/event_bus.dart";
 import "package:photos/db/files_db.dart";
 import "package:photos/db/memories_db.dart";
+import "package:photos/db/ml/db.dart";
 import "package:photos/db/offline_files_db.dart";
-import "package:photos/events/diff_sync_complete_event.dart";
 import "package:photos/events/files_updated_event.dart";
 import "package:photos/events/local_photos_updated_event.dart";
 import "package:photos/events/memories_changed_event.dart";
 import "package:photos/events/memories_setting_changed.dart";
 import "package:photos/events/memory_seen_event.dart";
+import "package:photos/events/people_changed_event.dart";
 import "package:photos/events/sync_status_update_event.dart";
 import "package:photos/locale.dart";
-import "package:photos/main.dart" show isIOSBackgroundRefresh;
+import "package:photos/main.dart" show isIOSBackgroundRefresh, isProcessBg;
 import "package:photos/models/file/file.dart";
 import "package:photos/models/memories/memories_cache.dart";
 import "package:photos/models/memories/memory.dart";
@@ -29,19 +30,14 @@ import "package:photos/models/memories/smart_memory_constants.dart";
 import "package:photos/models/memories/special_memory.dart";
 import "package:photos/service_locator.dart";
 import "package:photos/services/app_lifecycle_service.dart";
-import "package:photos/services/app_navigation_service.dart";
 import "package:photos/services/language_service.dart";
 import "package:photos/services/machine_learning/face_ml/person/person_service.dart";
 import "package:photos/services/machine_learning/ml_run_control.dart";
+import "package:photos/services/memories/memory_sources.dart"
+    show getVisibleMemoryFiles;
 import "package:photos/services/notification_service.dart";
-import "package:photos/services/search_service.dart";
 import "package:photos/services/sync/local_sync_service.dart";
-import "package:photos/theme/colors.dart";
 import "package:photos/ui/home/memories/all_memories_page.dart";
-import "package:photos/ui/home/memories/full_screen_memory.dart";
-import "package:photos/ui/home/memories/memory_music_session.dart";
-import "package:photos/ui/viewer/file/detail_page.dart";
-import "package:photos/ui/viewer/people/people_page.dart";
 import "package:photos/utils/cache_util.dart";
 import "package:photos/utils/ml_util.dart";
 import "package:shared_preferences/shared_preferences.dart";
@@ -49,6 +45,8 @@ import "package:synchronized/synchronized.dart";
 
 class MemoriesCacheService {
   static const _lastMemoriesCacheUpdateTimeKey = "lastMemoriesCacheUpdateTime";
+  static const _lastBackgroundUpdateKey = "memories.backgroundUpdate_offline";
+  static const _invalidatedAtKey = "memories.invalidatedAt_offline";
   static const _showAnyMemoryKey = "memories.enabled";
   static const _shouldUpdateCacheKey = "memories.shouldUpdateCache";
   static const _unwatchedSessionsKey = "memories.unwatchedSessions";
@@ -57,10 +55,6 @@ class MemoriesCacheService {
   static const _minTimeAwayForNewSession = Duration(minutes: 30);
   static const _minSessionDuration = Duration(seconds: 20);
   static const _tripMemoryCarryForwardLimit = kTripSurfaceSlots;
-  static const _peopleMemoryTypesWithCurrentUser = {
-    PeopleMemoryType.youAndThem,
-    PeopleMemoryType.doingSomethingTogether,
-  };
 
   // Avoid competing with other startup work.
   static const _kCacheUpdateDelay = Duration(seconds: 20);
@@ -68,24 +62,23 @@ class MemoriesCacheService {
   final SharedPreferences _prefs;
   static final Logger _logger = Logger("MemoriesCacheService");
 
-  MemoriesDB get _memoriesDB => isLocalGalleryMode
-      ? MemoriesDB.localGalleryInstance
-      : MemoriesDB.instance;
+  MemoriesDB get _memoriesDB => MemoriesDB.localGalleryInstance;
 
   List<SmartMemory>? _cachedMemories;
   List<SmartMemory>? get currentMemoriesSync => _cachedMemories;
+  bool _reloadPending = false;
   bool _shouldUpdate = false;
   bool _pendingInitialOfflineCacheUpgrade = false;
   bool _isRunningDeferredInitialOfflineCacheUpgrade = false;
-
-  bool _isUpdatingMemories = false;
-  bool get isUpdatingMemories => _isUpdatingMemories;
+  final _localImportDebouncer = Debouncer(
+    const Duration(milliseconds: 250),
+    executionInterval: const Duration(seconds: 4),
+  );
 
   Timer? _sessionCountTimer;
 
   final _memoriesUpdateLock = Lock();
   final _memoriesGetLock = Lock();
-  final List<EnteFile> _pendingRemoteSyncDeletedFiles = [];
 
   MemoriesCacheService(this._prefs) {
     _logger.info("MemoriesCacheService constructor");
@@ -101,38 +94,30 @@ class MemoriesCacheService {
       );
     });
 
-    Bus.instance
-        .on<FilesUpdatedEvent>()
-        .where((event) {
-          return _shouldInvalidateForDeletedFiles(event.type) &&
-              event.source != "moveFrom";
-        })
-        .listen((event) async {
-          if (event.source == "syncDeleteFromRemote") {
-            _pendingRemoteSyncDeletedFiles.addAll(event.updatedFiles);
-            return;
-          }
-          await _invalidateDeletedFiles(event.updatedFiles);
-        });
-
-    Bus.instance.on<DiffSyncCompleteEvent>().listen((_) async {
-      if (_pendingRemoteSyncDeletedFiles.isEmpty) {
-        return;
+    Bus.instance.on<PeopleChangedEvent>().listen((event) {
+      if (event.mayChangeMembership) {
+        _invalidateResidentCards((m) => m is PeopleMemory);
       }
-      final deletedFiles = List<EnteFile>.of(_pendingRemoteSyncDeletedFiles);
-      _pendingRemoteSyncDeletedFiles.clear();
-      await _invalidateDeletedFiles(deletedFiles);
     });
-
     Bus.instance.on<LocalPhotosUpdatedEvent>().listen((event) {
+      if (event.isRemoval) {
+        unawaited(_invalidateDeletedFiles(event.updatedFiles));
+      } else if (event.affectsSemanticResults &&
+          !event.isMetadataUpdate &&
+          event.updatedFiles.isNotEmpty) {
+        _invalidateResidentCards(
+          (m) =>
+              _needsMl(m) &&
+              m.memories.any(
+                (item) => event.affectsContentOf(item.file.localID),
+              ),
+        );
+      }
       if (_pendingInitialOfflineCacheUpgrade &&
-          isLocalGalleryMode &&
-          event.source == "offlineImportMetadata" &&
+          event.isMetadataUpdate &&
           LocalSyncService.instance.hasCompletedFirstImport()) {
         unawaited(
-          _runDeferredInitialOfflineCacheUpgrade(
-            trigger: "offlineImportMetadata",
-          ),
+          _runDeferredInitialOfflineCacheUpgrade(trigger: event.source),
         );
       }
 
@@ -140,7 +125,29 @@ class MemoriesCacheService {
       if (!hasLoadedEmptyMemories) {
         return;
       }
-      queueUpdateCache();
+      if (enableSmartMemories) queueUpdateCache();
+      _localImportDebouncer.run(() async {
+        // The first scan arrives in batches. Show quick memories as soon as
+        // files exist, rather than waiting for the startup timer or an ML run.
+        try {
+          if (!showAnyMemories) return;
+          await _memoriesGetLock.synchronized(() async {
+            if (_cachedMemories?.isNotEmpty ?? false) return;
+            _cachedMemories = null;
+            await _calculateRegularFillers();
+          });
+          if (enableSmartMemories &&
+              LocalSyncService.instance.hasCompletedFirstImport()) {
+            await updateCache();
+          }
+        } catch (e, s) {
+          _logger.warning(
+            'Could not refresh memories during local import',
+            e,
+            s,
+          );
+        }
+      });
     });
 
     Bus.instance.on<SyncStatusUpdate>().listen((event) {
@@ -155,17 +162,18 @@ class MemoriesCacheService {
     });
   }
 
-  String get _lastCacheUpdateKey => isLocalGalleryMode
-      ? "${_lastMemoriesCacheUpdateTimeKey}_offline"
-      : _lastMemoriesCacheUpdateTimeKey;
+  String get _lastCacheUpdateKey =>
+      "${_lastMemoriesCacheUpdateTimeKey}_offline";
 
-  String get _shouldUpdateKey => isLocalGalleryMode
-      ? "${_shouldUpdateCacheKey}_offline"
-      : _shouldUpdateCacheKey;
+  String get _shouldUpdateKey => "${_shouldUpdateCacheKey}_offline";
 
   int get lastMemoriesCacheUpdateTime {
     return _prefs.getInt(_lastCacheUpdateKey) ?? 0;
   }
+
+  int get _invalidatedAt => _prefs.getInt(_invalidatedAtKey) ?? 0;
+
+  bool get _diskCacheInvalid => _invalidatedAt > lastMemoriesCacheUpdateTime;
 
   bool get showAnyMemories {
     return _prefs.getBool(_showAnyMemoryKey) ?? true;
@@ -183,14 +191,12 @@ class MemoriesCacheService {
 
   bool get enableSmartMemories => localSettings.isSmartMemoriesEnabled;
 
-  bool get curatedMemoriesOption => showAnyMemories;
-
   void _checkIfTimeToUpdateCache() {
     if (!enableSmartMemories) {
       return;
     }
     _shouldUpdate = _prefs.getBool(_shouldUpdateKey) ?? _shouldUpdate;
-    if (_timeToUpdateCache()) {
+    if (_diskCacheInvalid || _timeToUpdateCache()) {
       queueUpdateCache();
     }
   }
@@ -239,78 +245,26 @@ class MemoriesCacheService {
         cacheAge < kMemoriesUpdateFrequency;
   }
 
-  bool _shouldInvalidateForDeletedFiles(EventType type) {
-    if (type == EventType.deletedFromEverywhere || type == EventType.hide) {
-      return true;
-    }
-
-    if (isLocalGalleryMode) {
-      return type == EventType.deletedFromDevice;
-    }
-
-    return type == EventType.deletedFromRemote;
-  }
-
   Future markMemoryAsSeen(Memory memory, bool lastInList) async {
     memory.markSeen();
     onMemoriesOpened();
+    final localId = memory.file.localID;
     int? seenTimeKey;
-    if (isLocalGalleryMode) {
-      final localId = memory.file.localID;
-      if (localId != null && localId.isNotEmpty) {
-        seenTimeKey = _localIdToIntIdCache[localId];
-        if (seenTimeKey == null) {
-          seenTimeKey = await OfflineFilesDB.instance.getOrCreateLocalIntId(
-            localId,
-          );
-          _localIdToIntIdCache[localId] = seenTimeKey;
-        }
-      }
+    if (localId != null && localId.isNotEmpty) {
+      seenTimeKey = _localIdToIntIdCache[localId] ??= await OfflineFilesDB
+          .instance
+          .getOrCreateLocalIntId(localId);
     }
     await _memoriesDB.markMemoryAsSeen(
       memory,
       DateTime.now().microsecondsSinceEpoch,
       seenTimeKey: seenTimeKey,
     );
-    if (_cachedMemories != null) {
-      if (isLocalGalleryMode) {
-        final localId = memory.file.localID;
-        if (localId != null && localId.isNotEmpty) {
-          final localIntId =
-              _localIdToIntIdCache[localId] ??
-              await OfflineFilesDB.instance.getOrCreateLocalIntId(localId);
-          _localIdToIntIdCache[localId] = localIntId;
-          final cachedLocalIds = _cachedMemories!
-              .expand((mem) => mem.memories)
-              .map((mem) => mem.file.localID)
-              .whereType<String>()
-              .where((id) => id.isNotEmpty)
-              .toSet();
-          if (cachedLocalIds.isNotEmpty) {
-            final cacheLocalIdToIntId = await OfflineFilesDB.instance
-                .ensureLocalIntIds(cachedLocalIds);
-            _localIdToIntIdCache.addAll(cacheLocalIdToIntId);
-            for (final smartMemory in _cachedMemories!) {
-              for (final mem in smartMemory.memories) {
-                final memLocalId = mem.file.localID;
-                final memLocalIntId = memLocalId != null
-                    ? _localIdToIntIdCache[memLocalId]
-                    : null;
-                if (memLocalIntId == localIntId) {
-                  mem.markSeen();
-                }
-              }
-            }
-          }
-        }
-      } else if (memory.file.generatedID != null) {
-        final generatedID = memory.file.generatedID!;
-        for (final smartMemory in _cachedMemories!) {
-          for (final mem in smartMemory.memories) {
-            if (mem.file.generatedID == generatedID) {
-              mem.markSeen();
-            }
-          }
+    final cached = _cachedMemories;
+    if (cached != null && seenTimeKey != null) {
+      for (final smartMemory in cached) {
+        for (final mem in smartMemory.memories) {
+          if (mem.file.localID == localId) mem.markSeen();
         }
       }
     }
@@ -319,200 +273,105 @@ class MemoriesCacheService {
 
   void queueUpdateCache() {
     _shouldUpdate = true;
-    unawaited(_prefs.setBool(_shouldUpdateKey, true));
+    _prefs.setBool(_shouldUpdateKey, true).ignore();
+  }
+
+  // Recheck membership and pending edits when the displayed cards change.
+  void _invalidateResidentCards(bool Function(SmartMemory) affected) {
+    if (!(_cachedMemories?.any(affected) ?? _memoriesUpdateLock.locked)) {
+      return;
+    }
+    _reloadPending = true;
+    Bus.instance.fire(MemoriesChangedEvent());
   }
 
   Future<void> _invalidateDeletedFiles(List<EnteFile> deletedFiles) async {
-    final deletedMemoryFileIds = await _deletedMemoryFileIds(deletedFiles);
-    if (deletedMemoryFileIds.isEmpty) {
-      return;
-    }
-
+    final localIds = deletedFiles
+        .map((file) => file.localID)
+        .nonNulls
+        .where((id) => id.isNotEmpty)
+        .toSet();
+    if (localIds.isEmpty) return;
+    // The viewer shares these frames and can prune them during the ID lookup.
+    bool deleted(Memory frame) => localIds.contains(frame.file.localID);
+    var changed =
+        _cachedMemories?.any((card) => card.memories.any(deleted)) ?? false;
+    final ids = await OfflineFilesDB.instance.ensureLocalIntIds(localIds);
+    _localIdToIntIdCache.addAll(ids);
     await _memoriesUpdateLock.synchronized(() async {
-      bool cacheChanged = false;
-
-      if (_cachedMemories != null) {
-        final filteredMemories = <SmartMemory>[];
-        for (final memory in _cachedMemories!) {
-          final memoryChanged = _removeDeletedFilesFromSmartMemory(
-            memory,
-            deletedMemoryFileIds,
-          );
-          if (memory.isShowable) {
-            filteredMemories.add(memory);
-          }
-          cacheChanged = cacheChanged || memoryChanged;
+      final current = _cachedMemories;
+      if (current != null) {
+        for (final card in current) {
+          final before = card.memories.length;
+          card.memories.removeWhere(deleted);
+          if (before != card.memories.length) changed = true;
         }
-        if (filteredMemories.length != _cachedMemories!.length) {
-          cacheChanged = true;
+        if (changed) {
+          _cachedMemories = current.where((m) => m.isShowable).toList();
         }
-        _cachedMemories = filteredMemories;
       }
-
-      if (await _removeDeletedFilesFromDiskCache(deletedMemoryFileIds)) {
-        cacheChanged = true;
+      try {
+        if (await _pruneFiles(ids.values.toSet())) changed = true;
+      } catch (e, s) {
+        _logger.warning("Could not remove deleted files from memories", e, s);
+        queueUpdateCache();
       }
-
-      if (cacheChanged) {
-        Bus.instance.fire(MemoriesChangedEvent());
-      }
+      if (changed) await _notifyCacheChanged();
     });
   }
 
-  Future<Set<int>> _deletedMemoryFileIds(List<EnteFile> deletedFiles) async {
-    if (isLocalGalleryMode) {
-      final localIds = deletedFiles
-          .map((file) => file.localID)
-          .whereType<String>()
-          .where((id) => id.isNotEmpty)
-          .toSet();
-      if (localIds.isEmpty) {
-        return {};
-      }
-      final localIdToIntId = await OfflineFilesDB.instance.ensureLocalIntIds(
-        localIds,
-      );
-      _localIdToIntIdCache.addAll(localIdToIntId);
-      return localIdToIntId.values.toSet();
-    }
-
-    final deletedUploadedIDs = deletedFiles
-        .map((file) => file.uploadedFileID)
-        .whereType<int>()
-        .toSet();
-    if (deletedUploadedIDs.isEmpty) {
-      return {};
-    }
-    final remainingFiles = await FilesDB.instance.getFilesFromIDs(
-      deletedUploadedIDs.toList(),
-      collectionsToIgnore: SearchService.instance.ignoreCollections(),
-    );
-    final remainingUploadedIDs = remainingFiles
-        .map((file) => file.uploadedFileID)
-        .whereType<int>()
-        .toSet();
-    return deletedUploadedIDs.difference(remainingUploadedIDs);
-  }
-
-  bool _removeDeletedFilesFromSmartMemory(
-    SmartMemory memory,
-    Set<int> deletedMemoryFileIds,
-  ) {
-    final originalLength = memory.memories.length;
-    memory.memories.removeWhere((mem) {
-      if (isLocalGalleryMode) {
-        final localId = mem.file.localID;
-        if (localId == null || localId.isEmpty) {
-          return false;
+  // Prune before acknowledging the ML queue, even if indexing stops here.
+  Future<void> removeEditedFiles(List<int> ids) =>
+      _memoriesUpdateLock.synchronized(() async {
+        final edited = ids.toSet();
+        final changed = await _pruneFiles(edited, mlOnly: true);
+        bool affected(SmartMemory card) =>
+            _needsMl(card) &&
+            card.memories.any(
+              (m) => edited.contains(_localIdToIntIdCache[m.file.localID]),
+            );
+        if (changed ||
+            isProcessBg ||
+            (_cachedMemories?.any(affected) ?? false)) {
+          _reloadPending = true;
+          await _notifyCacheChanged();
         }
-        final localIntId = _localIdToIntIdCache[localId];
-        return localIntId != null && deletedMemoryFileIds.contains(localIntId);
-      }
+      });
 
-      final uploadedFileId = mem.file.uploadedFileID;
-      return uploadedFileId != null &&
-          deletedMemoryFileIds.contains(uploadedFileId);
-    });
-    return memory.memories.length != originalLength;
-  }
-
-  Future<bool> _removeDeletedFilesFromDiskCache(
-    Set<int> deletedMemoryFileIds,
-  ) async {
+  Future<bool> _pruneFiles(Set<int> ids, {bool mlOnly = false}) async {
     final cache = await _readCacheFromDisk();
-    if (cache == null) {
-      return false;
+    if (cache == null) return false;
+    final emptied = <ToShowMemory>{};
+    var changed = false;
+    for (final card in cache.toShowMemories) {
+      if (mlOnly && !_requiresMl(card)) continue;
+      final before = card.fileLocalIntIDs.length;
+      card.fileLocalIntIDs.removeWhere(ids.contains);
+      if (before == card.fileLocalIntIDs.length) continue;
+      changed = true;
+      if (card.fileLocalIntIDs.isEmpty) emptied.add(card);
     }
-
-    bool cacheChanged = false;
-    final filteredToShowMemories = <ToShowMemory>[];
-    final emptiedMemories = <ToShowMemory>[];
-    for (final memory in cache.toShowMemories) {
-      final memoryChanged = _removeDeletedFilesFromCacheMemory(
-        memory,
-        deletedMemoryFileIds,
-      );
-      if (_cacheMemoryHasFiles(memory)) {
-        filteredToShowMemories.add(memory);
-      } else {
-        emptiedMemories.add(memory);
-      }
-      cacheChanged = cacheChanged || memoryChanged;
-    }
-
-    if (filteredToShowMemories.length != cache.toShowMemories.length) {
-      cacheChanged = true;
-    }
-    if (!cacheChanged) {
-      return false;
-    }
-
-    cache.toShowMemories
-      ..clear()
-      ..addAll(filteredToShowMemories);
-    await writeToJsonFile<MemoriesCache>(
-      await _getCachePath(),
-      cache,
-      MemoriesCache.encodeToJsonString,
-    );
-    for (final memory in emptiedMemories) {
+    if (!changed) return false;
+    cache.toShowMemories.removeWhere(emptied.contains);
+    await _writeCache(cache);
+    for (final card in emptied) {
       await NotificationService.instance.clearAllScheduledNotifications(
-        containingPayload: memory.id,
-        logLines: false,
-      );
-    }
-    final remainingBirthdayPersonIDs = filteredToShowMemories
-        .where((memory) => memory.isBirthday ?? false)
-        .map((memory) => memory.personID)
-        .toSet();
-    final emptiedBirthdayPersonIDs = emptiedMemories
-        .where((memory) => memory.isBirthday ?? false)
-        .map((memory) => memory.personID)
-        .whereType<String>()
-        .toSet()
-        .difference(remainingBirthdayPersonIDs);
-    for (final personID in emptiedBirthdayPersonIDs) {
-      await NotificationService.instance.clearAllScheduledNotifications(
-        containingPayload: "birthday_$personID",
+        containingPayload: card.id,
         logLines: false,
       );
     }
     return true;
   }
 
-  bool _removeDeletedFilesFromCacheMemory(
-    ToShowMemory memory,
-    Set<int> deletedMemoryFileIds,
-  ) {
-    if (isLocalGalleryMode && memory.fileLocalIntIDs != null) {
-      final originalLength = memory.fileLocalIntIDs!.length;
-      memory.fileLocalIntIDs!.removeWhere(deletedMemoryFileIds.contains);
-      return memory.fileLocalIntIDs!.length != originalLength;
-    }
-
-    final originalLength = memory.fileUploadedIDs.length;
-    memory.fileUploadedIDs.removeWhere(deletedMemoryFileIds.contains);
-    return memory.fileUploadedIDs.length != originalLength;
-  }
-
-  bool _cacheMemoryHasFiles(ToShowMemory memory) {
-    if (isLocalGalleryMode && memory.fileLocalIntIDs != null) {
-      return memory.fileLocalIntIDs!.isNotEmpty;
-    }
-    return memory.fileUploadedIDs.isNotEmpty;
-  }
-
   bool _shouldDeferInitialOfflineCacheUpgrade() {
-    return isLocalGalleryMode &&
-        !LocalSyncService.instance.hasCompletedFirstImport();
+    return !LocalSyncService.instance.hasCompletedFirstImport();
   }
 
   Future<void> _runDeferredInitialOfflineCacheUpgrade({
     required String trigger,
   }) async {
     if (!_pendingInitialOfflineCacheUpgrade ||
-        _isRunningDeferredInitialOfflineCacheUpgrade ||
-        !isLocalGalleryMode) {
+        _isRunningDeferredInitialOfflineCacheUpgrade) {
       return;
     }
 
@@ -522,182 +381,275 @@ class MemoriesCacheService {
         "Running deferred initial offline memories cache upgrade after $trigger",
       );
       await updateCache(forced: true);
-      final persistedMemories = await _getMemoriesFromCache();
-      if (persistedMemories != null && persistedMemories.isNotEmpty) {
-        _pendingInitialOfflineCacheUpgrade = false;
-        _logger.info(
-          "Deferred initial offline memories cache upgrade after $trigger completed",
-        );
-      } else {
-        _logger.warning(
-          "Deferred initial offline memories cache upgrade after $trigger still produced an empty disk cache; waiting for the next import signal",
-        );
-      }
+    } catch (e, s) {
+      _logger.warning("Could not read the initial memories cache", e, s);
+      queueUpdateCache();
     } finally {
       _isRunningDeferredInitialOfflineCacheUpgrade = false;
       Bus.instance.fire(MemoriesChangedEvent());
     }
   }
 
-  Future<void> purgeMlOnlyMemoriesFromCache() async {
-    await _memoriesUpdateLock.synchronized(() async {
-      bool cacheChanged = false;
-      final removedPersonIDs = <String>{};
+  static bool _mlType(MemoryType type) =>
+      type == MemoryType.people || type == MemoryType.clip;
 
-      if (_cachedMemories != null && _cachedMemories!.isNotEmpty) {
-        final filtered = <SmartMemory>[];
-        for (final memory in _cachedMemories!) {
-          if (memory.type == MemoryType.people ||
-              memory.type == MemoryType.clip ||
-              (memory is SpecialMemory && memory.needsMl)) {
-            if (memory is PeopleMemory) {
-              removedPersonIDs.add(memory.personID);
-            }
-            continue;
-          }
-          filtered.add(memory);
-        }
-        if (filtered.length != _cachedMemories!.length) {
-          _cachedMemories = filtered;
-          cacheChanged = true;
-        }
+  static bool _needsMl(SmartMemory memory) =>
+      _mlType(memory.type) || (memory is SpecialMemory && memory.needsMl);
+
+  // A worker sends no deleted IDs. Check only the open viewer's files and
+  // keep date-based cards available while face analysis is pending.
+  static Future<Set<String>> refreshViewerCards(
+    List<SmartMemory> cards,
+    LocalPhotosUpdatedEvent event,
+  ) async {
+    final background = event.type == EventType.backgroundSync;
+    final affected = background ? cards : cards.where(_needsMl);
+    try {
+      final ids = await OfflineFilesDB.instance.getLocalIntIdsForLocalIds(
+        affected
+            .expand((m) => m.memories)
+            .map((m) => m.file.localID)
+            .nonNulls
+            .where(event.affectsContentOf),
+      );
+      if (!background && ids.isEmpty) return {};
+      final files = await getVisibleMemoryFiles(
+        ids.values,
+        requireIndexed: false,
+      );
+      final pending = await FilesDB.instance.pendingEditIds(ids.values);
+      bool unavailable(Memory frame) {
+        final file = files[ids[frame.file.localID]];
+        return file == null || file.generatedID != frame.file.generatedID;
       }
 
-      final cache = await _readCacheFromDisk();
-      if (cache != null) {
-        final originalToShowLength = cache.toShowMemories.length;
-        final activeRemovedPeopleLogs = <PeopleShownLog>[];
-        final activeRemovedClipLogs = <ClipShownLog>[];
-        final removedSpecialLogs = <SpecialShownLog>[];
-        final now = DateTime.now().microsecondsSinceEpoch;
+      bool edited(Memory frame) {
+        final id = ids[frame.file.localID];
+        if (id == null) return false;
+        final file = files[id];
+        return pending.contains(id) ||
+            file == null ||
+            !frame.file.hasSameContentRevision(file);
+      }
 
-        for (final memory in cache.toShowMemories) {
-          if (memory.type == MemoryType.people) {
-            if (memory.personID != null) {
-              removedPersonIDs.add(memory.personID!);
-            }
-            if (memory.shouldShowNow()) {
-              activeRemovedPeopleLogs.add(
-                PeopleShownLog.fromOldCacheMemory(memory),
-              );
-            }
-          } else if (memory.type == MemoryType.clip && memory.shouldShowNow()) {
-            activeRemovedClipLogs.add(ClipShownLog.fromOldCacheMemory(memory));
-          } else if (_isMlSpecial(memory)) {
-            if (SpecialShownLog.ofStarted(memory, now: now)
-                case final specialLog?) {
-              removedSpecialLogs.add(specialLog);
-            }
-          }
-        }
-
-        cache.toShowMemories.removeWhere(
-          (memory) =>
-              memory.type == MemoryType.people ||
-              memory.type == MemoryType.clip ||
-              _isMlSpecial(memory),
-        );
-        if (cache.toShowMemories.length != originalToShowLength) {
-          cache.peopleShownLogs.addAll(activeRemovedPeopleLogs);
-          cache.clipShownLogs.addAll(activeRemovedClipLogs);
-          cache.specialShownLogs.addAll(removedSpecialLogs);
-          await writeToJsonFile<MemoriesCache>(
-            await _getCachePath(),
-            cache,
-            MemoriesCache.encodeToJsonString,
-          );
-          cacheChanged = true;
+      final invalid = <String>{};
+      for (final card in affected) {
+        if (background) card.memories.removeWhere(unavailable);
+        if (!card.isShowable || (_needsMl(card) && card.memories.any(edited))) {
+          invalid.add(card.id);
         }
       }
-
-      for (final personID in removedPersonIDs) {
-        await NotificationService.instance.clearAllScheduledNotifications(
-          containingPayload: personID,
-          logLines: false,
-        );
-      }
-
-      if (cacheChanged) {
-        Bus.instance.fire(MemoriesChangedEvent());
-      }
-    });
+      return invalid;
+    } catch (e, s) {
+      _logger.warning("Could not verify open memories", e, s);
+      return {
+        for (final card in affected)
+          if (_needsMl(card)) card.id,
+      };
+    }
   }
 
-  static bool _isMlSpecial(ToShowMemory memory) {
+  Future<void> purgeMlOnlyMemoriesFromCache() => _purgeMemories(
+    remove: _needsMl,
+    prune: (cache) {
+      final now = DateTime.now().microsecondsSinceEpoch;
+      final before = cache.toShowMemories.length;
+      cache.toShowMemories.removeWhere((memory) {
+        if (memory.type == MemoryType.people) {
+          if (memory.shouldShowNow()) {
+            cache.peopleShownLogs.add(
+              PeopleShownLog.fromOldCacheMemory(memory),
+            );
+          }
+        } else if (memory.type == MemoryType.clip) {
+          if (memory.shouldShowNow()) {
+            cache.clipShownLogs.add(ClipShownLog.fromOldCacheMemory(memory));
+          }
+        } else if (_requiresMl(memory)) {
+          if (SpecialShownLog.ofStarted(memory, now: now) case final log?) {
+            cache.specialShownLogs.add(log);
+          }
+        } else {
+          return false;
+        }
+        return true;
+      });
+      return before != cache.toShowMemories.length;
+    },
+  );
+
+  static bool _requiresMl(ToShowMemory memory) {
     final spec = memory.spec;
-    return spec is SpecialMemorySpec && spec.needsMl;
+    return _mlType(memory.type) || (spec is SpecialMemorySpec && spec.needsMl);
   }
 
   Future<void> purgePersonFromMemoriesCache(
-    String personID, {
+    String? personID, {
     required bool isCurrentUser,
+    Iterable<String> clusterIDs = const [],
   }) async {
-    bool shouldPurge(String? memoryPersonID, PeopleMemoryType? memoryType) {
-      return memoryPersonID == personID ||
-          (isCurrentUser &&
-              _peopleMemoryTypesWithCurrentUser.contains(memoryType));
-    }
+    final personIDs = {?personID, for (final id in clusterIDs) 'cluster:$id'};
+    bool shouldPurge(String? id, PeopleMemoryType? type) =>
+        _isExcluded(id, type, personIDs, isCurrentUser);
 
-    await _memoriesUpdateLock.synchronized(() async {
-      final removedMemoryIDs = <String>{};
-      bool cacheChanged = false;
-
-      if (_cachedMemories != null && _cachedMemories!.isNotEmpty) {
-        final filtered = <SmartMemory>[];
-        for (final memory in _cachedMemories!) {
-          if (memory is PeopleMemory &&
-              shouldPurge(memory.personID, memory.peopleMemoryType)) {
-            removedMemoryIDs.add(memory.id);
-            continue;
-          }
-          filtered.add(memory);
-        }
-        if (filtered.length != _cachedMemories!.length) {
-          _cachedMemories = filtered;
-          cacheChanged = true;
-        }
-      }
-
-      final cache = await _readCacheFromDisk();
-      if (cache != null) {
-        final originalToShowLength = cache.toShowMemories.length;
-        final originalLogLength = cache.peopleShownLogs.length;
-        bool shouldPurgeCacheMemory(ToShowMemory memory) {
-          return memory.type == MemoryType.people &&
-              shouldPurge(memory.personID, memory.peopleMemoryType);
-        }
-
-        for (final memory in cache.toShowMemories) {
-          if (shouldPurgeCacheMemory(memory)) {
-            removedMemoryIDs.add(memory.id);
-          }
-        }
-        cache.toShowMemories.removeWhere(shouldPurgeCacheMemory);
-        cache.peopleShownLogs.removeWhere((log) => log.personID == personID);
-        final shouldWriteCache =
-            cache.toShowMemories.length != originalToShowLength ||
-            cache.peopleShownLogs.length != originalLogLength;
-        if (shouldWriteCache) {
-          await writeToJsonFile<MemoriesCache>(
-            await _getCachePath(),
-            cache,
-            MemoriesCache.encodeToJsonString,
-          );
-          cacheChanged = true;
-        }
-      }
-
-      if (removedMemoryIDs.isNotEmpty) {
-        await NotificationService.instance.clearAllScheduledNotifications(
-          containingPayload: personID,
-          logLines: false,
+    await _purgeMemories(
+      remove: (memory) =>
+          memory is PeopleMemory &&
+          shouldPurge(memory.personID, memory.peopleMemoryType),
+      prune: (cache) {
+        final before = cache.toShowMemories.length;
+        final logs = cache.peopleShownLogs.length;
+        cache.toShowMemories.removeWhere(
+          (memory) =>
+              memory.type == MemoryType.people &&
+              shouldPurge(memory.personID, memory.peopleMemoryType),
         );
-      }
+        cache.peopleShownLogs.removeWhere(
+          (log) => personIDs.contains(log.personID),
+        );
+        return before != cache.toShowMemories.length ||
+            logs != cache.peopleShownLogs.length;
+      },
+    );
+  }
 
-      if (cacheChanged) {
-        Bus.instance.fire(MemoriesChangedEvent());
+  Future<void> _purgeMemories({
+    required bool Function(SmartMemory) remove,
+    required bool Function(MemoriesCache) prune,
+  }) => _memoriesUpdateLock.synchronized(() async {
+    final current = _cachedMemories;
+    final filtered = current?.where((memory) => !remove(memory)).toList();
+    final changed = current?.length != filtered?.length;
+    if (changed) _cachedMemories = filtered;
+    try {
+      final cache = await _readCacheFromDisk();
+      if (cache != null && prune(cache)) {
+        await _writeCache(cache);
+        await _notifyCacheChanged();
+        return;
       }
-    });
+    } catch (e, s) {
+      // The person edit or ML setting already committed. Never hydrate the
+      // stale file again, even if the app restarts before the next rebuild.
+      _logger.warning("Could not purge cached memories", e, s);
+      queueUpdateCache();
+      await _notifyCacheChanged(invalidated: true);
+      return;
+    }
+    // A worker may have no disk entry even though the foreground has cards.
+    if (changed || isProcessBg) await _notifyCacheChanged();
+  });
+
+  static bool _isExcluded(
+    String? id,
+    PeopleMemoryType? type,
+    Set<String> hidden,
+    bool hideMe,
+  ) => hidden.contains(id) || (hideMe && (type?.includesCurrentUser ?? false));
+
+  // Never mutate a playing card. Retire it if any frame lost its subject.
+  static Future<Set<String>> invalidPeopleCards(
+    List<PeopleMemory> cards,
+  ) async {
+    final visible = <SmartMemory>[...cards];
+    await _filterVisible(visible, forViewer: true);
+    return {
+      for (final card in cards)
+        if (!visible.contains(card)) card.id,
+    };
+  }
+
+  // A worker can publish a snapshot taken before a person was hidden.
+  // Check the current roster on hydration and on in-memory reads.
+  static Future<bool> _filterVisible(
+    List<SmartMemory> memories, {
+    Map<int, EnteFile>? files,
+    bool forViewer = false,
+  }) async {
+    var complete = true;
+    if (memories.any((m) => m is PeopleMemory) && hasGrantedMLConsent) {
+      final hidden = <String>{};
+      try {
+        final people = await PersonService.instance.getPersonsMap();
+        final me = people.values
+            .where((p) => p.data.isMe && p.data.canShowInMemories)
+            .firstOrNull;
+        for (final person in people.values) {
+          if (person.data.canShowInMemories) continue;
+          hidden.add(person.remoteID);
+          hidden.addAll(person.data.assigned.map((id) => 'cluster:$id'));
+        }
+        memories.removeWhere(
+          (m) =>
+              m is PeopleMemory &&
+              ((!m.personID.startsWith("cluster:") &&
+                      !people.containsKey(m.personID)) ||
+                  _isExcluded(
+                    m.personID,
+                    m.peopleMemoryType,
+                    hidden,
+                    me == null || me.remoteID == m.personID,
+                  )),
+        );
+        // A late worker result can still show a face moved to another group.
+        // Batch the membership lookup for hydration or a regroup.
+        if (files != null || forViewer) {
+          final groups = {
+            for (final card in memories.whereType<PeopleMemory>())
+              card:
+                  people[card.personID]?.data.assigned ??
+                  [card.personID.substring('cluster:'.length)],
+          };
+          if (groups.isNotEmpty) {
+            final membership = await MLDataDB.localGalleryInstance
+                .getFileIdToClusterIDSetForCluster({
+                  ...groups.values.expand((ids) => ids),
+                  if (groups.keys.any(
+                    (m) => m.peopleMemoryType == PeopleMemoryType.youAndThem,
+                  ))
+                    ...?me?.data.assigned,
+                });
+            final keys = files == null
+                ? await OfflineFilesDB.instance.getLocalIntIdsForLocalIds(
+                    groups.keys
+                        .expand((m) => m.memories)
+                        .map((m) => m.file.localID)
+                        .nonNulls,
+                  )
+                : {
+                    for (final entry in files.entries)
+                      entry.value.localID: entry.key,
+                  };
+            for (final entry in groups.entries) {
+              bool missing(Memory item) {
+                final ids = membership[keys[item.file.localID]];
+                return ids == null ||
+                    !entry.value.any(ids.contains) ||
+                    (entry.key.peopleMemoryType ==
+                            PeopleMemoryType.youAndThem &&
+                        !me!.data.assigned.any(ids.contains));
+              }
+
+              final card = entry.key;
+              if (forViewer) {
+                if (card.memories.any(missing)) memories.remove(card);
+              } else {
+                card.memories.removeWhere(missing);
+              }
+            }
+            memories.removeWhere((m) => !m.isShowable);
+          }
+        }
+      } catch (e, s) {
+        _logger.warning("Cannot verify people in memories", e, s);
+        memories.removeWhere((m) => m is PeopleMemory);
+        complete = false;
+      }
+    }
+    if (!hasGrantedMLConsent) {
+      memories.removeWhere(_needsMl);
+    }
+    return complete;
   }
 
   Future<List<SmartMemory>> getMemories({bool onlyUseCache = false}) async {
@@ -707,18 +659,25 @@ class MemoriesCacheService {
       return [];
     }
     return _memoriesGetLock.synchronized(() async {
-      if (_cachedMemories != null && _cachedMemories!.isNotEmpty) {
-        final currentMemories = _cachedMemories!
+      if (!_reloadPending && (_cachedMemories?.isNotEmpty ?? false)) {
+        final cached = _cachedMemories!;
+        final currentMemories = cached
             .where((memory) => memory.shouldShowNow())
             .toList();
         if (currentMemories.isNotEmpty) {
+          await _filterVisible(currentMemories);
+          if (!showAnyMemories ||
+              _reloadPending ||
+              !identical(cached, _cachedMemories)) {
+            return [];
+          }
           _logger.info("Found memories in memory cache");
           return currentMemories;
         }
         _logger.info(
           "In-memory memories not valid for current window, refreshing cache",
         );
-      } else if (onlyUseCache) {
+      } else if (onlyUseCache && !_reloadPending) {
         _logger.info("Only using cache, no memories found");
         return [];
       }
@@ -728,7 +687,11 @@ class MemoriesCacheService {
           return _cachedMemories!;
         }
         final cacheFileExists = await _cacheFileExists();
-        _cachedMemories = await _getMemoriesFromCache();
+        // A concurrent purge must also filter the hydrated in-memory copy.
+        await _memoriesUpdateLock.synchronized(() async {
+          await _loadCache(await _readCacheFromDisk());
+        });
+        if (_reloadPending) return _cachedMemories ?? [];
         if (_cachedMemories == null || _cachedMemories!.isEmpty) {
           final shouldRefreshEmptyCache =
               _cachedMemories == null ||
@@ -743,7 +706,7 @@ class MemoriesCacheService {
             _logger.info("Found fresh empty memories cache");
             return [];
           }
-          if (!cacheFileExists) {
+          if (!cacheFileExists || _shouldDeferInitialOfflineCacheUpgrade()) {
             _logger.info(
               "No disk cache (fresh install): serving simple memories, "
               "smart memories will upgrade in background",
@@ -755,11 +718,7 @@ class MemoriesCacheService {
                 "Deferring initial offline memories cache upgrade until first import metadata is ready",
               );
             } else {
-              unawaited(
-                updateCache(
-                  forced: true,
-                ).whenComplete(() => Bus.instance.fire(MemoriesChangedEvent())),
-              );
+              unawaited(updateCache(forced: true));
             }
             return _cachedMemories!;
           }
@@ -792,22 +751,33 @@ class MemoriesCacheService {
     return;
   }
 
-  Future<List<SmartMemory>?> _getMemoriesFromCache() async {
-    final cache = await _readCacheFromDisk();
+  // All callers hold the update lock. A change during hydration also needs a retry.
+  Future<bool> _loadCache(MemoriesCache? cache) async {
+    _cachedMemories = null;
+    _reloadPending = false;
     if (cache == null) {
-      return null;
+      return true;
     }
-    final result = await fromCacheToMemories(cache);
-    return result;
+    final result = await _hydrate(cache);
+    if (_reloadPending) result.memories.removeWhere(_needsMl);
+    _cachedMemories = result.memories;
+    _reloadPending |= !result.complete;
+    return !_reloadPending;
   }
 
+  Future<void> _writeCache(MemoriesCache cache) async => writeToJsonFile(
+    await _getCachePath(),
+    cache,
+    MemoriesCache.encodeToJsonString,
+  );
+
   Future<MemoriesCache?> _readCacheFromDisk() async {
+    if (_diskCacheInvalid) return null;
     _logger.info("Reading memories cache result from disk");
-    final cache = decodeJsonFile<MemoriesCache>(
+    return decodeJsonFile<MemoriesCache>(
       await _getCachePath(),
       MemoriesCache.decodeFromJsonString,
     );
-    return cache;
   }
 
   Future<void> _backfillInitialMemoriesNotification(
@@ -824,88 +794,43 @@ class MemoriesCacheService {
 
   static Future<List<SmartMemory>> fromCacheToMemories(
     MemoriesCache cache,
+  ) async => (await _hydrate(cache)).memories;
+
+  static Future<({List<SmartMemory> memories, bool complete})> _hydrate(
+    MemoriesCache cache,
   ) async {
     try {
       _logger.info('Processing disk cache memories to smart memories');
       final List<SmartMemory> memories = [];
       final List<(ToShowMemory, SmartMemory)> typedMemories = [];
-      final seenTimes =
-          await (isLocalGalleryMode
-                  ? MemoriesDB.localGalleryInstance
-                  : MemoriesDB.instance)
-              .getSeenTimes();
-      final minimalUploadedIDs = <int>{};
-      final minimalLocalIntIds = <int>{};
-      for (final ToShowMemory memory in cache.toShowMemories) {
-        if (memory.shouldShowNow()) {
-          if (memory.fileLocalIntIDs != null &&
-              memory.fileLocalIntIDs!.isNotEmpty) {
-            minimalLocalIntIds.addAll(memory.fileLocalIntIDs!);
-          } else {
-            minimalUploadedIDs.addAll(memory.fileUploadedIDs);
-          }
-        }
-      }
-      final minimalFilesFromUploaded = await FilesDB.instance.getFilesFromIDs(
-        minimalUploadedIDs.toList(),
-        collectionsToIgnore: SearchService.instance.ignoreCollections(),
+      final seenTimes = await MemoriesDB.localGalleryInstance.getSeenTimes();
+      final visible = cache.toShowMemories
+          .where((memory) => memory.shouldShowNow())
+          .toList();
+      final files = await getVisibleMemoryFiles(
+        visible.expand((memory) => memory.fileLocalIntIDs),
+        requireIndexed: false,
       );
-      final uploadedIdToFile = <int, EnteFile>{};
-      for (final file in minimalFilesFromUploaded) {
-        if (file.uploadedFileID != null) {
-          uploadedIdToFile[file.uploadedFileID!] = file;
-        }
+      for (final entry in files.entries) {
+        _localIdToIntIdCache[entry.value.localID!] = entry.key;
       }
-      final localIdToFile = <String, EnteFile>{};
-      if (minimalLocalIntIds.isNotEmpty) {
-        final localIdMap = await OfflineFilesDB.instance.getLocalIdsForIntIds(
-          minimalLocalIntIds,
-        );
-        final allFiles = await SearchService.instance.getAllFilesForSearch();
-        final neededLocalIds = localIdMap.values.toSet();
-        for (final file in allFiles) {
-          final localId = file.localID;
-          if (localId != null && neededLocalIds.contains(localId)) {
-            localIdToFile[localId] = file;
-          }
-        }
-        _localIntIdToLocalId = localIdMap;
-      }
-
-      for (final ToShowMemory memory in cache.toShowMemories) {
-        if (memory.shouldShowNow()) {
-          final useLocalIntIds =
-              memory.fileLocalIntIDs != null &&
-              memory.fileLocalIntIDs!.isNotEmpty;
-          final fileIds = useLocalIntIds
-              ? memory.fileLocalIntIDs!
-              : memory.fileUploadedIDs;
-          final hydratedMemories = fileIds
-              .where(
-                (fileID) => useLocalIntIds
-                    ? true
-                    : uploadedIdToFile.containsKey(fileID),
-              )
-              .map((fileID) {
-                final file = useLocalIntIds
-                    ? _fileFromLocalIntId(fileID, localIdToFile)
-                    : uploadedIdToFile[fileID];
-                return file == null
-                    ? null
-                    : Memory.fromFile(
-                        file,
-                        seenTimes,
-                        seenTimeKey: useLocalIntIds ? fileID : null,
-                      );
-              })
-              .whereType<Memory>()
-              .toList();
-          final smartMemory = memory.toSmartMemory(hydratedMemories);
-          if (smartMemory.isShowable) {
-            memories.add(smartMemory);
-            if (memory.hasTypedSpec) {
-              typedMemories.add((memory, smartMemory));
-            }
+      // A move can queue reindexing without affecting date-based cards.
+      final pending = hasGrantedMLConsent && visible.any(_requiresMl)
+          ? await FilesDB.instance.pendingEditIds(files.keys)
+          : const <int>{};
+      for (final memory in visible) {
+        final filterEdits = pending.isNotEmpty && _requiresMl(memory);
+        final hydratedMemories = [
+          for (final id in memory.fileLocalIntIDs)
+            if (files[id] case final file?
+                when !filterEdits || !pending.contains(id))
+              Memory.fromFile(file, seenTimes, seenTimeKey: id),
+        ];
+        final smartMemory = memory.toSmartMemory(hydratedMemories);
+        if (smartMemory.isShowable) {
+          memories.add(smartMemory);
+          if (memory.hasTypedSpec) {
+            typedMemories.add((memory, smartMemory));
           }
         }
       }
@@ -921,13 +846,30 @@ class MemoriesCacheService {
           }
         }
       }
-      locationService.baseLocations = cache.baseLocations;
+      final complete = await _filterVisible(memories, files: files);
       _logger.info('Processing of disk cache memories done');
-      return memories;
+      return (memories: memories, complete: complete);
     } catch (e, s) {
       _logger.severe("Error converting cache to memories", e, s);
-      return [];
+      rethrow;
     }
+  }
+
+  static bool hasEnoughIndexingForInitialRefresh(int indexed, int pending) {
+    final total = indexed + pending;
+    return indexed >= 0 &&
+        pending >= 0 &&
+        total > 0 &&
+        100 * indexed / total >= 90;
+  }
+
+  Future<bool> shouldRefreshAfterIndexing() async {
+    if (!showAnyMemories ||
+        !enableSmartMemories ||
+        _shouldDeferInitialOfflineCacheUpgrade()) {
+      return false;
+    }
+    return _shouldForceInitialMemoriesRefresh();
   }
 
   Future<bool> _shouldForceInitialMemoriesRefresh() async {
@@ -943,11 +885,10 @@ class MemoriesCacheService {
         return false;
       }
       final indexStatus = await getIndexStatus();
-      final totalItems = indexStatus.indexedItems + indexStatus.pendingItems;
-      final indexPercent = totalItems > 0
-          ? 100 * indexStatus.indexedItems / totalItems
-          : 0.0;
-      return indexPercent >= 90;
+      return hasEnoughIndexingForInitialRefresh(
+        indexStatus.indexedItems,
+        indexStatus.pendingItems,
+      );
     } catch (e, s) {
       _logger.warning(
         "Failed to check eligibility for initial memories refresh",
@@ -998,9 +939,12 @@ class MemoriesCacheService {
       return;
     }
     if (!enableSmartMemories) {
+      if (forced) _cachedMemories = null;
       await _calculateRegularFillers();
       return;
     }
+    // Never persist an empty/partial first-import cache on the startup timer.
+    if (_shouldDeferInitialOfflineCacheUpgrade()) return;
     _checkIfTimeToUpdateCache();
 
     return _memoriesUpdateLock.synchronized(() async {
@@ -1024,7 +968,6 @@ class MemoriesCacheService {
         "$forced, forceInitialMemoriesRefresh: $forceInitialMemoriesRefresh, "
         "refreshUnwatched: $refreshUnwatched)",
       );
-      _isUpdatingMemories = true;
       try {
         final EnteWatch? w = kDebugMode
             ? EnteWatch("MemoriesCacheService")
@@ -1040,7 +983,8 @@ class MemoriesCacheService {
         await _backfillInitialMemoriesNotification(newCache);
         final now = DateTime.now();
         final next = now.add(kMemoriesUpdateFrequency);
-        final mlReady = await memoriesComputer.isMlReady();
+        final mlReady =
+            forceInitialMemoriesRefresh || await memoriesComputer.isMlReady();
         final periodResults = await smartMemoriesService
             .calcCurrentAndNextSmartMemories(
               now,
@@ -1049,29 +993,29 @@ class MemoriesCacheService {
               mlEnabled: mlReady,
             );
         final nowResult = periodResults.current;
-        if (nowResult.failed) {
-          _logger.warning(
-            "Skipping memories cache update because current calculation failed",
-          );
+        final nextResult = periodResults.next;
+        if (nowResult.failed || nextResult.failed) {
+          // A simple fallback is for display only. Retain the smart cache and
+          // leave the post-indexing refresh eligible for the next attempt.
+          queueUpdateCache();
+          if (_cachedMemories?.isNotEmpty ?? false) return;
+          await _loadCache(oldCache);
+          if (_cachedMemories?.isEmpty ?? true) {
+            _cachedMemories = await smartMemoriesService.calcSimpleMemories();
+          }
+          if (_cachedMemories!.isNotEmpty) {
+            Bus.instance.fire(MemoriesChangedEvent());
+          }
           return;
         }
         final carriedForwardTripEntries = List<ToShowMemory>.from(
           newCache.toShowMemories,
         );
-        final nextResult = periodResults.next;
-        if (nextResult.failed) {
-          _logger.warning(
-            "Skipping memories cache update because next calculation failed",
-          );
-          return;
-        }
         w?.log("calculated new memories");
-        final localIdToIntId = isLocalGalleryMode
-            ? await _buildLocalIntIdMapForMemories([
-                ...nowResult.memories,
-                ...nextResult.memories,
-              ])
-            : <String, int>{};
+        final localIdToIntId = await _buildLocalIntIdMapForMemories([
+          ...nowResult.memories,
+          ...nextResult.memories,
+        ]);
         final nowEntries = nowResult.memories
             .map((memory) => _toCacheMemory(memory, now, localIdToIntId))
             .toList();
@@ -1111,17 +1055,22 @@ class MemoriesCacheService {
           ..addAll(dedupedMemories);
         newCache.baseLocations.addAll(nowResult.baseLocations);
         w?.log("added memories to cache");
-        _cachedMemories = await fromCacheToMemories(newCache);
-        await _scheduleMemoryNotifications([
+        if (!await _loadCache(newCache)) {
+          // A strip notification here could force the same failing rebuild.
+          queueUpdateCache();
+          return;
+        }
+        if (!showAnyMemories ||
+            !enableSmartMemories ||
+            (mlReady && !hasGrantedMLConsent)) {
+          _cachedMemories = null;
+          return;
+        }
+        await _scheduleOnThisDayNotifications([
           ...nowResult.memories,
           ...nextResult.memories,
         ]);
-        locationService.baseLocations = newCache.baseLocations;
-        await writeToJsonFile<MemoriesCache>(
-          await _getCachePath(),
-          newCache,
-          MemoriesCache.encodeToJsonString,
-        );
+        await _writeCache(newCache);
         w?.log("cacheWritten");
         await _cacheUpdated();
         if (forceInitialMemoriesRefresh) {
@@ -1134,41 +1083,29 @@ class MemoriesCacheService {
         w?.logAndReset('_cacheUpdated method done');
       } catch (e, s) {
         _logger.severe("Error updating memories cache", e, s);
-      } finally {
-        _isUpdatingMemories = false;
       }
     });
   }
 
-  Future<void> refreshCache() async {
-    if (!showAnyMemories) {
-      return;
-    }
-    if (!enableSmartMemories) {
-      return;
-    }
-
-    return _memoriesUpdateLock.synchronized(() async {
+  Future<void> refreshCache({int since = 0}) async {
+    if ((_prefs.getInt(_lastBackgroundUpdateKey) ?? 0) <= since) return;
+    await _memoriesUpdateLock.synchronized(() async {
+      // A failed reload must retire the old cards and leave the handoff pending.
+      _cachedMemories = null;
       try {
-        _cachedMemories = await _getMemoriesFromCache();
+        if (showAnyMemories && enableSmartMemories) {
+          // Serve verified cards but leave the worker checkpoint pending.
+          if (!await _loadCache(await _readCacheFromDisk())) {
+            throw Exception("Could not verify People memories");
+          }
+        }
+      } finally {
         Bus.instance.fire(MemoriesChangedEvent());
-      } catch (e, s) {
-        _logger.info("Error refreshing memories cache", e, s);
       }
     });
   }
 
-  static Map<int, String> _localIntIdToLocalId = {};
   static final Map<String, int> _localIdToIntIdCache = {};
-
-  static EnteFile? _fileFromLocalIntId(
-    int localIntId,
-    Map<String, EnteFile> localIdToFile,
-  ) {
-    final localId = _localIntIdToLocalId[localIntId];
-    if (localId == null) return null;
-    return localIdToFile[localId];
-  }
 
   static Future<Map<String, int>> _buildLocalIntIdMapForMemories(
     List<SmartMemory> memories,
@@ -1202,7 +1139,7 @@ class MemoriesCacheService {
     return ToShowMemory.fromSmartMemory(
       memory,
       calcTime,
-      fileLocalIntIDs: localIntIds.isNotEmpty ? localIntIds : null,
+      fileLocalIntIDs: localIntIds,
     );
   }
 
@@ -1296,9 +1233,8 @@ class MemoriesCacheService {
   }
 
   Future<String> _getCachePath() async {
-    final suffix = isLocalGalleryMode ? "_offline" : "";
     return (await getApplicationSupportDirectory()).path +
-        "/cache/memories_cache$suffix";
+        "/cache/memories_cache_offline";
   }
 
   Future<bool> _cacheFileExists() async {
@@ -1306,41 +1242,33 @@ class MemoriesCacheService {
   }
 
   Future<void> _cacheUpdated() async {
+    if (_cachedMemories?.isNotEmpty ?? false) {
+      _pendingInitialOfflineCacheUpgrade = false;
+    }
     _shouldUpdate = false;
     unawaited(_prefs.setBool(_shouldUpdateKey, false));
     unawaited(_prefs.remove(_unwatchedSessionsKey));
-    await _prefs.setInt(
-      _lastCacheUpdateKey,
-      DateTime.now().microsecondsSinceEpoch,
-    );
+    await _notifyCacheChanged(rebuilt: true);
+  }
+
+  Future<void> _notifyCacheChanged({
+    bool invalidated = false,
+    bool rebuilt = false,
+  }) async {
+    final now = DateTime.now().microsecondsSinceEpoch;
+    try {
+      if (invalidated) await _prefs.setInt(_invalidatedAtKey, now);
+      if (rebuilt) await _prefs.setInt(_lastCacheUpdateKey, now);
+      if (isProcessBg) {
+        await _prefs.setInt(
+          _lastBackgroundUpdateKey,
+          DateTime.now().microsecondsSinceEpoch,
+        );
+      }
+    } catch (e, s) {
+      _logger.warning("Could not persist memories cache timestamp", e, s);
+    }
     Bus.instance.fire(MemoriesChangedEvent());
-  }
-
-  // WARNING: Use for testing only, TODO: lau: remove later
-  Future<MemoriesCache> debugCacheForTesting() async {
-    final oldCache = await _readCacheFromDisk();
-    final MemoriesCache newCache = _processOldCache(oldCache);
-    return newCache;
-  }
-
-  Future<List<SmartMemory>> debugGetAllMemories({DateTime? calcTime}) async {
-    return _memoriesUpdateLock.synchronized(() async {
-      final mlReady = await memoriesComputer.isMlReady();
-      final result = await smartMemoriesService.calcAllSmartMemories(
-        calcTime ?? DateTime.now(),
-        MemoriesCache(
-          toShowMemories: [],
-          peopleShownLogs: [],
-          clipShownLogs: [],
-          tripsShownLogs: [],
-          specialShownLogs: [],
-          baseLocations: [],
-        ),
-        mlEnabled: mlReady,
-      );
-      locationService.baseLocations = result.baseLocations;
-      return result.memories;
-    });
   }
 
   MemoriesCache _processOldCache(
@@ -1433,15 +1361,18 @@ class MemoriesCacheService {
     );
   }
 
-  Future<void> clearMemoriesCache({bool fromDisk = true}) async {
-    if (fromDisk) {
-      final file = File(await _getCachePath());
-      if (file.existsSync()) {
-        await file.delete();
-      }
-    }
-    _cachedMemories = null;
-  }
+  Future<void> clearMemoriesCache({bool fromDisk = true}) =>
+      _memoriesUpdateLock.synchronized(() async {
+        _localIdToIntIdCache.clear();
+        if (fromDisk) {
+          final file = File(await _getCachePath());
+          if (file.existsSync()) {
+            await file.delete();
+          }
+        }
+        _cachedMemories = null;
+        if (fromDisk) await _notifyCacheChanged();
+      });
 
   Future<List<SmartMemory>> getMemoriesForWidget({
     required bool onThisDay,
@@ -1482,7 +1413,7 @@ class MemoriesCacheService {
     int fileIdx = 0;
     bool found = false;
     memoryLoop:
-    for (final memory in _cachedMemories!) {
+    for (final memory in allMemories) {
       for (final mem in memory.memories) {
         if (mem.file.generatedID == generatedFileID) {
           found = true;
@@ -1497,24 +1428,11 @@ class MemoriesCacheService {
       _logger.warning(
         "Could not find memory with generatedFileID: $generatedFileID",
       );
-      final file = await FilesDB.instance.getFile(generatedFileID);
-      if (file == null) {
-        _logger.warning(
-          "Could not find file with generatedFileID fallback: $generatedFileID",
-        );
-        return;
-      }
-      if (context != null && !context.mounted) return;
-      await _routeToPage(
-        DetailPage(DetailPageConfiguration([file], 0, "memorywidget-fallback")),
-        context: context,
-        forceCustomPageRoute: true,
-      );
       return;
     }
     if (context != null && !context.mounted) return;
     await openAllMemoriesPage(
-      allMemories: _cachedMemories!,
+      allMemories: allMemories,
       initialPageIndex: memoryIdx,
       initialFileIndex: fileIdx,
       isFromWidgetOrNotifications: true,
@@ -1548,97 +1466,6 @@ class MemoriesCacheService {
     );
   }
 
-  Future<void> goToPersonMemory(
-    String personID, {
-    BuildContext? context,
-  }) async {
-    final allMemories = await getMemories();
-    if (allMemories.isEmpty) return;
-    final personMemories = <PeopleMemory>[];
-    for (final memory in allMemories) {
-      if (memory is PeopleMemory &&
-          (memory.isBirthday ?? false) &&
-          memory.personID == personID &&
-          memory.memories.isNotEmpty) {
-        personMemories.add(memory);
-      }
-    }
-    if (personMemories.isEmpty) {
-      _logger.severe("No person memories found");
-    }
-    PeopleMemory? personMemory;
-    for (final memory in personMemories) {
-      if (memory.peopleMemoryType == PeopleMemoryType.youAndThem) {
-        _logger.info("Found youAndThem person memory");
-        personMemory = memory;
-        break; // breaking to prefer youAndThem over spotlight
-      }
-      if (memory.peopleMemoryType == PeopleMemoryType.spotlight) {
-        _logger.info("Found spotlight person memory");
-        personMemory = memory;
-      }
-    }
-
-    if (personMemory == null) {
-      _logger.severe(
-        "Could not find person memory, routing to person page instead",
-      );
-      final person = await PersonService.instance.getPerson(personID);
-      if (person == null) {
-        _logger.severe("Person with ID $personID not found");
-        return;
-      }
-      if (context != null && !context.mounted) return;
-      await _routeToPage(
-        PeoplePage(person: person, searchResult: null),
-        context: context,
-        forceCustomPageRoute: true,
-      );
-      return;
-    }
-    if (context != null && !context.mounted) return;
-    final page = FullScreenMemoryDataUpdater(
-      initialIndex: 0,
-      memories: personMemory.memories,
-      child: Container(
-        color: backgroundColorDark,
-        width: double.infinity,
-        height: double.infinity,
-        child: FullScreenMemory(
-          personMemory.title,
-          0,
-          memoryID: personMemory.id,
-          isActive: true,
-        ),
-      ),
-    );
-    await _routeToPage(
-      MemoryMusicSession(memoryIDs: <String>[personMemory.id], child: page),
-      context: context,
-      forceCustomPageRoute: true,
-    );
-  }
-
-  Future<void> _routeToPage(
-    Widget page, {
-    BuildContext? context,
-    bool forceCustomPageRoute = false,
-  }) async {
-    if (context != null) {
-      await routeToPage(
-        context,
-        page,
-        forceCustomPageRoute: forceCustomPageRoute,
-      );
-      return;
-    }
-
-    await AppNavigationService.instance.pushPage(
-      page,
-      forceCustomPageRoute: forceCustomPageRoute,
-    );
-  }
-
   Future<void> setOnThisDayNotifications(bool value) async {
     if (localSettings.isOnThisDayNotificationsEnabled == value) return;
     await localSettings.setOnThisDayNotificationsEnabled(value);
@@ -1648,24 +1475,6 @@ class MemoriesCacheService {
     } else {
       await _clearAllScheduledOnThisDayNotifications();
     }
-  }
-
-  Future<void> setBirthdayNotifications(bool value) async {
-    if (localSettings.birthdayNotificationsEnabled == value) return;
-    await localSettings.setBirthdayNotificationsEnabled(value);
-    _logger.info("Turning birthdayNotifications ${value ? "on" : "off"}");
-    if (value) {
-      queueUpdateCache();
-    } else {
-      await _clearAllScheduledBirthdayNotifications();
-    }
-  }
-
-  Future<void> _scheduleMemoryNotifications(
-    List<SmartMemory> allMemories,
-  ) async {
-    await _scheduleOnThisDayNotifications(allMemories);
-    await _scheduleBirthdayNotifications(allMemories);
   }
 
   Future<void> _scheduleOnThisDayNotifications(
@@ -1724,93 +1533,10 @@ class MemoriesCacheService {
     }
   }
 
-  Future<void> _scheduleBirthdayNotifications(
-    List<SmartMemory> allMemories,
-  ) async {
-    if (!localSettings.birthdayNotificationsEnabled) {
-      _logger.info("birthday notifications are disabled, skipping scheduling");
-      return;
-    }
-    await _clearAllScheduledBirthdayNotifications();
-    final scheduledPersons = <String>{};
-    final toSchedule = <PeopleMemory>[];
-    final peopleToBirthdayMemories = <String, List<PeopleMemory>>{};
-    for (final memory in allMemories) {
-      if (memory is PeopleMemory && (memory.isBirthday ?? false)) {
-        peopleToBirthdayMemories
-            .putIfAbsent(memory.personID, () => [])
-            .add(memory);
-      }
-    }
-    personLoop:
-    for (final personID in peopleToBirthdayMemories.keys) {
-      final birthdayMemories = peopleToBirthdayMemories[personID]!;
-      for (final memory in birthdayMemories) {
-        if (memory.peopleMemoryType == PeopleMemoryType.youAndThem) {
-          toSchedule.add(memory);
-          continue personLoop;
-        }
-      }
-      for (final memory in birthdayMemories) {
-        if (memory.peopleMemoryType == PeopleMemoryType.spotlight) {
-          toSchedule.add(memory);
-          continue personLoop;
-        }
-      }
-    }
-    for (final memory in toSchedule) {
-      final firstDateToShow = DateTime.fromMicrosecondsSinceEpoch(
-        memory.firstDateToShow,
-      );
-      final scheduleTime = DateTime(
-        firstDateToShow.year,
-        firstDateToShow.month,
-        firstDateToShow.day,
-      );
-      if (scheduleTime.isBefore(DateTime.now())) {
-        _logger.info(
-          "Skipping scheduling notification for memory ${memory.id} because the date is in the past",
-        );
-        continue;
-      }
-      if (scheduledPersons.contains(memory.personID)) {
-        _logger.severe(
-          "Skipping scheduling notification for memory ${memory.id} because the person's birthday is already scheduled",
-        );
-        continue;
-      }
-      final s = await LanguageService.locals;
-      final hasNonEmptyName =
-          memory.personName != null && memory.personName!.trim().isNotEmpty;
-      await NotificationService.instance.scheduleNotification(
-        hasNonEmptyName && !memory.isUnnamedCluster
-            ? s.wishThemAHappyBirthday(name: memory.personName!)
-            : s.happyBirthday,
-        id: memory.id.hashCode,
-        channelID: "birthday",
-        channelName: s.birthdays,
-        payload: "birthday_${memory.personID}",
-        dateTime: scheduleTime,
-        timeoutDurationAndroid: const Duration(hours: 24),
-      );
-      scheduledPersons.add(memory.personID);
-      _logger.info(
-        "Scheduled birthday notification for person ${memory.personID} on date: $scheduleTime",
-      );
-    }
-  }
-
   Future<void> _clearAllScheduledOnThisDayNotifications() async {
     _logger.info('Clearing all scheduled On This Day notifications');
     await NotificationService.instance.clearAllScheduledNotifications(
       containingPayload: "onThisDay",
-    );
-  }
-
-  Future<void> _clearAllScheduledBirthdayNotifications() async {
-    _logger.info('Clearing all scheduled birthday notifications');
-    await NotificationService.instance.clearAllScheduledNotifications(
-      containingPayload: "birthday",
     );
   }
 }

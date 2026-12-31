@@ -3,6 +3,8 @@ import "dart:ui";
 import "package:logging/logging.dart";
 import "package:path/path.dart" as p;
 import "package:path_provider/path_provider.dart";
+import "package:photos/service_locator.dart";
+import "package:photos/services/machine_learning/ml_model_download_service.dart";
 import "package:photos/services/machine_learning/ocr/ocr_backend.dart";
 import "package:photos/services/machine_learning/ocr/ocr_models.dart";
 import "package:photos/services/machine_learning/webgpu_execution_policy.dart";
@@ -72,13 +74,22 @@ class RustOcrBackend implements OcrBackend {
     if (_engine != null && (!includeRecognizer || _includesRecognizer)) {
       return;
     }
+    if (!hasGrantedMLConsent) {
+      throw const OcrException(
+        code: "ML_CONSENT_REQUIRED",
+        message: "Enable on-device AI to download text recognition models",
+      );
+    }
     try {
       await setMlExecutionConfig(
         enableWebgpu: await webGpuExecutionPolicy.isEligible(),
       );
-      final engine = await OcrEngine.create(
-        assetsDir: assetsDir,
-        includeRecognizer: includeRecognizer,
+      final engine = await MLModelDownloadService.instance.withDownloadPolicy(
+        (cancellation) => OcrEngine.create(
+          assetsDir: assetsDir,
+          includeRecognizer: includeRecognizer,
+          cancellation: cancellation,
+        ),
       );
       try {
         await engine.loadModels();

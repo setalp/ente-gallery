@@ -1,6 +1,5 @@
 import "dart:async";
 
-import "package:dio/dio.dart" show ProgressCallback;
 import "package:ente_components/ente_components.dart";
 import "package:ente_components/hugeicons.dart";
 import "package:ente_pure_utils/ente_pure_utils.dart";
@@ -12,43 +11,22 @@ import "package:logging/logging.dart";
 import "package:media_extension/media_extension.dart";
 import "package:media_extension/media_extension_action_types.dart";
 import "package:photo_manager/photo_manager.dart";
-import "package:photos/core/configuration.dart";
-import "package:photos/core/constants.dart";
 import "package:photos/core/event_bus.dart";
-import "package:photos/core/user_config.dart";
-import "package:photos/db/files_db.dart";
 import "package:photos/ente_theme_data.dart";
-import "package:photos/events/backup_folders_updated_event.dart";
-import "package:photos/events/event.dart";
-import "package:photos/events/files_updated_event.dart";
-import "package:photos/events/force_reload_home_gallery_event.dart";
 import "package:photos/events/local_photos_updated_event.dart";
-import "package:photos/models/collection/collection.dart";
-import "package:photos/models/collection/collection_items.dart";
 import "package:photos/models/file/file.dart";
-import "package:photos/models/file/file_type.dart";
 import "package:photos/models/file_load_result.dart";
 import "package:photos/models/gallery_type.dart";
-import "package:photos/models/metadata/common_keys.dart";
-import "package:photos/models/search/album_search_result.dart";
 import "package:photos/models/search/device_album_search_result.dart";
 import "package:photos/models/search/generic_search_result.dart";
-import "package:photos/models/search/search_constants.dart";
 import "package:photos/models/search/search_result.dart";
 import "package:photos/models/search/search_types.dart";
 import "package:photos/models/selected_files.dart";
 import "package:photos/module/download/file.dart";
-import "package:photos/module/share/picker_result_uri.dart";
-import "package:photos/service_locator.dart";
-import "package:photos/services/collections_service.dart";
-import "package:photos/services/filter/db_filters.dart";
-import "package:photos/services/machine_learning/semantic_search/semantic_search_service.dart";
 import "package:photos/services/search_query_service.dart";
 import "package:photos/services/search_service.dart";
 import "package:photos/theme/ente_theme.dart";
-import "package:photos/ui/collections/album/list_item.dart";
 import "package:photos/ui/components/selection_preview_button.dart";
-import "package:photos/ui/device_picker/device_media_library.dart";
 import "package:photos/ui/device_picker/device_picker_controller.dart";
 import "package:photos/ui/device_picker/device_picker_page.dart";
 import "package:photos/ui/notification/toast.dart";
@@ -61,26 +39,12 @@ import "package:photos/ui/viewer/gallery/state/gallery_files_inherited_widget.da
 import "package:photos/ui/viewer/gallery/state/selection_state.dart";
 import "package:photos/ui/viewer/gallery/swipe_selection_wrapper.dart";
 import "package:photos/ui/viewer/search/search_suggestions.dart";
+import "package:photos/utils/file_sort_util.dart";
 
 typedef _PickerSearchResults = ({
   List<EnteFile> files,
   List<SearchResult> suggestions,
 });
-
-typedef _PickerAlbums = (List<Collection>, Set<int>);
-
-typedef _PickerProgress = ({
-  int fileNumber,
-  int fileCount,
-  bool downloading,
-  int? percentage,
-});
-
-typedef _PreparePickerFile =
-    Future<String?> Function(
-      int index,
-      Future<String?> Function(ProgressCallback?) resolve,
-    );
 
 class ExternalMediaPickerPage extends StatelessWidget {
   final MediaType? requestedType;
@@ -99,58 +63,37 @@ class ExternalMediaPickerPage extends StatelessWidget {
       MediaType.video => RequestType.video,
       null => RequestType.common,
     };
-    Widget picker([DevicePickerContents? local]) => _Picker(
-      requestType: requestType,
-      allowMultiple: allowMultiple,
-      local: local,
-    );
-    if (!isLocalGalleryMode) return picker();
     return DevicePickerPage(
       requestType: requestType,
       selectionLimit: allowMultiple ? null : 1,
-      contentBuilder: picker,
+      contentBuilder: (local) =>
+          _Picker(allowMultiple: allowMultiple, local: local),
     );
   }
 }
 
 class _Picker extends StatefulWidget {
-  const _Picker({
-    required this.requestType,
-    required this.allowMultiple,
-    this.local,
-    this.sharedSelection,
-  });
+  const _Picker({required this.allowMultiple, required this.local});
 
-  final RequestType requestType;
   final bool allowMultiple;
-  final DevicePickerContents? local;
-  final _PickerSelection? sharedSelection;
+  final DevicePickerContents local;
 
   @override
   State<_Picker> createState() => _PickerState();
 }
 
 class _PickerState extends State<_Picker> with WidgetsBindingObserver {
-  late final _selectedFiles =
-      widget.sharedSelection ??
-      _PickerSelection(() => _hiddenUploadIDs, _refreshSelectionVisibility);
+  final _selectedFiles = SelectedFiles(dedupeByUploadID: true);
   final _logger = Logger("ExternalMediaPicker");
   final _searchQueryService = SearchQueryService(SearchService.instance);
-  final _subscriptions = <StreamSubscription<Event>>[];
-  Future<Map<int, EnteFile>>? _searchFiles;
-  Future<Set<int>>? _excludedFileIDs;
-  Future<Set<int>>? _hiddenFileIDs;
-  bool _checkSelectedAlbums = false;
-  Future<void>? _searchPreparation;
+  late final StreamSubscription<LocalPhotosUpdatedEvent> _subscription;
   int _searchGeneration = 0;
   final _searchController = TextEditingController();
   final _searchFocusNode = FocusNode();
   final _headerScrollController = ScrollController();
   final _searchDebouncer = Debouncer(const Duration(milliseconds: 314));
-  Future<_PickerAlbums>? _albums;
   Stream<_PickerSearchResults>? _searchResults;
   GenericSearchResult? _searchResult;
-  Collection? _collection;
   String _browseOriginQuery = "";
   String _query = "";
   bool _keyboardVisible = false;
@@ -159,17 +102,16 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
   bool _showAlbums = false;
   bool _isBusy = false;
   List<EnteFile>? _preparingFiles;
-  final _preparationProgress = ValueNotifier<_PickerProgress?>(null);
+  final _showProgress = ValueNotifier(false);
 
   bool _refreshingDevice = false;
   Completer<void>? _deviceCheck;
   bool _deviceCheckFailed = false;
   ({Route<dynamic> route, List<EnteFile> files})? _preview;
   bool get _verifyingAccess => _deviceCheck != null || _deviceCheckFailed;
-  AssetPathEntity? get _deviceFolder => widget.local?.model.browsedFolder;
+  AssetPathEntity? get _deviceFolder => widget.local.model.browsedFolder;
 
-  bool get _isBrowsingResult =>
-      _collection != null || _searchResult != null || _deviceFolder != null;
+  bool get _isBrowsingResult => _searchResult != null || _deviceFolder != null;
   bool get _isShowingAlbums =>
       _showAlbums && _query.isEmpty && !_isBrowsingResult;
 
@@ -177,76 +119,21 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    final device = widget.local?.model;
-    if (device != null) {
-      _refreshingDevice = device.refreshing;
-      if (_refreshingDevice) _deviceCheck = Completer<void>();
-      device.addListener(_deviceChanged);
-      if (widget.sharedSelection != null) return;
-      _subscriptions.add(
-        Bus.instance.on<LocalPhotosUpdatedEvent>().listen((_) {
-          if (_query.isNotEmpty &&
-              device.hasAccess &&
-              !device.refreshing &&
-              !_searchDebouncer.isActive()) {
-            _scheduleSearch();
-          }
-        }),
-      );
-      return;
-    }
-    for (final stream in <Stream<Event>>[
-      Bus.instance.on<FilesUpdatedEvent>(),
-      Bus.instance.on<BackupFoldersUpdatedEvent>(),
-      Bus.instance.on<ForceReloadHomeGalleryEvent>(),
-    ]) {
-      _subscriptions.add(
-        stream.listen((event) {
-          _searchFiles = null;
-          _excludedFileIDs = _hiddenFileIDs = null;
-          final checkRemoved =
-              event is FilesUpdatedEvent &&
-              event.type == EventType.deletedFromRemote &&
-              _selectedFiles.files.isNotEmpty &&
-              (event.updatedFiles.isEmpty ||
-                  event.updatedFiles.any(_selectedFiles.isFileSelected));
-          if (checkRemoved) _checkSelectedAlbums = true;
-          if (event is FilesUpdatedEvent &&
-              const {
-                EventType.deletedFromEverywhere,
-                EventType.archived,
-                EventType.hide,
-              }.contains(event.type)) {
-            _selectedFiles.unSelectAll(event.updatedFiles.toSet());
-          }
-          if ((checkRemoved || event is ForceReloadHomeGalleryEvent) &&
-              _selectedFiles.files.any((file) => file.isUploaded)) {
-            unawaited(
-              _refreshSelectionVisibility().catchError((
-                Object error,
-                StackTrace stack,
-              ) {
-                _logger.warning(
-                  "Could not refresh picker selection",
-                  error,
-                  stack,
-                );
-              }),
-            );
-          }
-          _albums = null;
-          if (_isShowingAlbums) setState(() {});
-          if (_query.isNotEmpty) {
-            setState(() => _searchResults = null);
-            _scheduleSearch();
-          }
-        }),
-      );
-    }
+    final device = widget.local.model;
+    _refreshingDevice = device.refreshing;
+    if (_refreshingDevice) _deviceCheck = Completer<void>();
+    device.addListener(_deviceChanged);
+    _subscription = Bus.instance.on<LocalPhotosUpdatedEvent>().listen((event) {
+      if (_query.isEmpty || !device.hasAccess || device.refreshing) return;
+      if (event.mayIncludeRemovals && _searchResults != null) {
+        setState(() => _searchResults = null);
+      }
+      if (!_searchDebouncer.isActive()) _scheduleSearch();
+    });
   }
 
   void _deviceChanged() {
-    final device = widget.local!.model;
+    final device = widget.local.model;
     if (_refreshingDevice == device.refreshing) return;
     _refreshingDevice = device.refreshing;
     if (device.refreshing) {
@@ -258,15 +145,13 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
     } else {
       if (!device.hasAccess || device.error != null) {
         if (!device.hasAccess) {
-          _removeUnavailable(
-            _selectedFiles.files.where(_needsDeviceAsset).toSet(),
-          );
+          _removeUnavailable(_selectedFiles.files.toSet());
           if (_searchResult != null) {
             _searchResult = null;
             _searchController.text = _query = _browseOriginQuery;
           }
         }
-        if (_preview?.files.any(_needsDeviceAsset) ?? false) _closePreview();
+        _closePreview();
         _finishDeviceCheck(failed: device.error != null);
         return;
       }
@@ -296,9 +181,6 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
     }
   }
 
-  bool _needsDeviceAsset(EnteFile file) =>
-      widget.sharedSelection == null || !file.isUploaded;
-
   void _trackPreview(Route<dynamic> route, List<EnteFile> files) {
     if (identical(_preview?.route, route)) return;
     _preview = (route: route, files: files);
@@ -322,11 +204,11 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
     bool isCurrent() => mounted && identical(_deviceCheck, check);
     try {
       final missingIDs =
-          [...selected, ...?resultFiles, ...?preview?.files]
-              .where(_needsDeviceAsset)
-              .map((file) => file.localID)
-              .nonNulls
-              .toSet()
+          [
+              ...selected,
+              ...?resultFiles,
+              ...?preview?.files,
+            ].map((file) => file.localID).nonNulls.toSet()
             ..removeWhere(device.hasLoadedMedia);
       final remaining = await accessiblePickerAssets(
         device,
@@ -336,8 +218,7 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
       if (!isCurrent()) return;
       missingIDs.removeAll(remaining.keys);
       bool missing(EnteFile file) =>
-          _needsDeviceAsset(file) &&
-          (file.localID == null || missingIDs.contains(file.localID));
+          file.localID == null || missingIDs.contains(file.localID);
       _removeUnavailable(selected.where(missing).toSet());
       if (preview != null &&
           preview == _preview &&
@@ -378,185 +259,15 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _finishDeviceCheck();
-    widget.local?.model.removeListener(_deviceChanged);
+    widget.local.model.removeListener(_deviceChanged);
     _searchDebouncer.cancelDebounce();
-    for (final subscription in _subscriptions) {
-      unawaited(subscription.cancel());
-    }
+    unawaited(_subscription.cancel());
     _searchController.dispose();
     _searchFocusNode.dispose();
     _headerScrollController.dispose();
-    _preparationProgress.dispose();
-    if (widget.sharedSelection == null) _selectedFiles.dispose();
+    _showProgress.dispose();
+    _selectedFiles.dispose();
     super.dispose();
-  }
-
-  Future<Set<int>> get _excludedUploadIDs =>
-      _excludedFileIDs ??= _loadExcludedUploadIDs();
-
-  Future<Set<int>> get _hiddenUploadIDs =>
-      _hiddenFileIDs ??= _loadExcludedUploadIDs(includeArchived: true);
-
-  Future<Set<int>> _loadExcludedUploadIDs({
-    bool includeArchived = false,
-  }) async {
-    try {
-      final collections = CollectionsService.instance;
-      final ids = await FilesDB.instance.getUploadedFileIDsInCollections(
-        includeArchived
-            ? collections.getHiddenCollectionIds()
-            : collections.archivedOrHiddenCollectionIds(),
-      );
-      return ids.toSet();
-    } catch (_) {
-      _excludedFileIDs = _hiddenFileIDs = null;
-      rethrow;
-    }
-  }
-
-  Future<void> _refreshSelectionVisibility() async {
-    final query = _hiddenUploadIDs;
-    final excluded = await query;
-    final removed = <EnteFile>{};
-    final replacements = <int, EnteFile>{};
-    if (_checkSelectedAlbums) {
-      final pairs = {
-        for (final file in _selectedFiles.files)
-          if (file.uploadedFileID != null && file.collectionID != null)
-            (file.uploadedFileID!, file.collectionID!),
-      };
-      final existing = await FilesDB.instance.getExistingFileIDsByCollection(
-        pairs,
-      );
-      removed.addAll(
-        _selectedFiles.files.where(
-          (file) =>
-              pairs.contains((file.uploadedFileID, file.collectionID)) &&
-              existing[file.collectionID]?.contains(file.uploadedFileID) !=
-                  true,
-        ),
-      );
-      if (removed.isNotEmpty) {
-        final copies = await FilesDB.instance.getFilesFromIDs([
-          for (final file in removed) file.uploadedFileID!,
-        ]);
-        for (final copy in copies) {
-          if (copy.collectionID != null && _isEligible(copy, excluded)) {
-            replacements[copy.uploadedFileID!] = copy;
-          }
-        }
-      }
-    }
-    if (!mounted) return;
-    if (_hiddenFileIDs != query) return _refreshSelectionVisibility();
-    _checkSelectedAlbums = false;
-    if (excluded.isNotEmpty) {
-      removed.addAll(
-        _selectedFiles.files.where(
-          (file) => excluded.contains(file.uploadedFileID),
-        ),
-      );
-    }
-    if (removed.any(_selectedFiles.files.contains)) {
-      _selectedFiles.replaceSelection({
-        for (final file in _selectedFiles.files)
-          if (removed.contains(file))
-            ?replacements[file.uploadedFileID]
-          else
-            file,
-      });
-    }
-  }
-
-  Future<_PickerAlbums> _loadAlbums() => (
-    CollectionsService.instance.getCollectionForOnEnteSection(),
-    _excludedUploadIDs,
-  ).wait;
-
-  Future<FileLoadResult> _loadFiles(
-    int creationStartTime,
-    int creationEndTime, {
-    int? limit,
-    bool? asc,
-  }) async {
-    if (!Configuration.instance.hasConfiguredAccount()) {
-      return FileLoadResult(<EnteFile>[], false);
-    }
-    final searchResult = _searchResult;
-    final ownerID = Configuration.instance.getUserIDV2();
-    final collection = _collection;
-    final filterOptions = DBFilterOptions(
-      hideIgnoredForUpload: true,
-      dedupeUploadID: true,
-      ignoredCollectionIDs: collection == null
-          ? CollectionsService.instance.archivedOrHiddenCollectionIds()
-          : null,
-      ignoreSavedFiles: true,
-      onlyUploadedFiles: true,
-      ignoreSharedItems:
-          _collection == null &&
-          _searchResult == null &&
-          _query.isEmpty &&
-          localSettings.hideSharedItemsFromHomeGallery,
-    );
-
-    final FileLoadResult result;
-    if (collection != null) {
-      final loaded = await FilesDB.instance.getFilesInCollection(
-        collection.id,
-        creationStartTime,
-        creationEndTime,
-        limit: limit,
-        asc: asc,
-      );
-      result = FileLoadResult(
-        await applyDBFilters(
-          loaded.files
-              .where(
-                (file) => file.magicMetadata.visibility == visibleVisibility,
-              )
-              .toList(),
-          filterOptions,
-        ),
-        loaded.hasMore,
-      );
-    } else {
-      result = await FilesDB.instance.getAllPendingOrUploadedFiles(
-        creationStartTime,
-        creationEndTime,
-        ownerID,
-        limit: limit,
-        asc: asc,
-        filterOptions: filterOptions,
-      );
-    }
-
-    final excluded = await (_isSearchOnlyAlbum(collection)
-        ? _hiddenUploadIDs
-        : _excludedUploadIDs);
-    if (excluded.isNotEmpty) {
-      result.files.removeWhere(
-        (file) => excluded.contains(file.uploadedFileID),
-      );
-    }
-    if (searchResult == null && widget.requestType == RequestType.common) {
-      return result;
-    }
-
-    Iterable<EnteFile> files = result.files;
-    if (searchResult != null) {
-      final filesByID = {
-        for (final file in result.files) file.uploadedFileID: file,
-      };
-      files = searchResult
-          .resultFiles()
-          .map((file) => filesByID[file.uploadedFileID])
-          .nonNulls;
-    }
-    return FileLoadResult(
-      files.where(_matchesRequestedType).toList(),
-      result.hasMore,
-    );
   }
 
   void _search(String value) {
@@ -583,158 +294,40 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
     });
   }
 
-  bool _isPickerCollection(Collection collection) =>
-      !collection.isHidden() &&
-      !_isSearchOnlyAlbum(collection) &&
-      collection.type != CollectionType.uncategorized;
-
-  bool _isSearchOnlyAlbum(Collection? collection) =>
-      collection != null &&
-      (collection.isArchived() || collection.isQuickLinkCollection());
-
-  bool _isEligible(EnteFile file, Set<int> excluded) =>
-      file.isUploaded &&
-      file.magicMetadata.visibility == visibleVisibility &&
-      !excluded.contains(file.uploadedFileID) &&
-      _matchesRequestedType(file);
-
-  Future<List<DeviceAlbumSearchResult>> _accessibleDeviceAlbums(
-    Iterable<DeviceAlbumSearchResult> matches,
-  ) async {
-    try {
-      final library = PhotoManagerDeviceLibrary(
-        requestType: widget.requestType,
-      );
-      if (!(await library.permission(request: false)).hasAccess) {
-        return [];
-      }
-      final albums = {
-        for (final album in await library.albums()) album.id: album,
-      };
-      final folders = matches
-          .map((match) => albums[match.deviceCollection.id])
-          .nonNulls;
-      final results = await Future.wait(
-        folders.map((album) => deviceAlbumPickerResult(library, album)),
-      );
-      return results.nonNulls.toList();
-    } catch (error, stack) {
-      _logger.warning("Could not search device folders", error, stack);
-      return [];
-    }
-  }
-
   Stream<_PickerSearchResults> _findFiles(String query, int generation) async* {
     try {
-      final device = widget.local?.model;
+      final device = widget.local.model;
       final batches = _searchQueryService.search(
         context,
         query,
-        deviceAlbumSearch: device == null
-            ? null
-            : () => searchLocalPickerAlbums(device, query),
-        magicSearch: () async {
-          final service = SemanticSearchService.instance;
-          final preparation = _searchPreparation ??= service
-              .prepareForInteractiveSearch();
-          await preparation;
-          if (!service.isMagicSearchEnabledAndReady() &&
-              identical(_searchPreparation, preparation)) {
-            _searchPreparation = null;
-          }
-          if (!mounted ||
-              generation != _searchGeneration ||
-              query != _query ||
-              _isBrowsingResult) {
-            return <SearchResult>[];
-          }
-          return SearchService.instance.getMagicSearchResults(context, query);
-        },
+        deviceAlbumSearch: () => searchLocalPickerAlbums(device, query),
       );
       final localFiles = <String, EnteFile?>{};
-      final Map<Object, EnteFile?> eligibleByID = device != null
-          ? localFiles
-          : await (_searchFiles ??=
-                _loadFiles(galleryLoadStartTime, galleryLoadEndTime).then(
-                  (result) => {
-                    for (final file in result.files) file.uploadedFileID!: file,
-                  },
-                ));
-      Object? fileID(EnteFile file) =>
-          device == null ? file.uploadedFileID : file.localID;
       bool isCurrent() => mounted && generation == _searchGeneration;
       var fileMatches = <EnteFile>[];
       final suggestions = <SearchResult>[];
       await for (final batch in batches) {
-        if (device != null) {
-          if (!device.hasAccess || !isCurrent()) return;
-          await resolveLocalSearchFiles(
-            device,
-            batch.whereType<GenericSearchResult>().expand(
-              (result) => result.resultFiles(),
-            ),
-            localFiles,
-            isCurrent,
-          );
-          if (!isCurrent()) return;
-        }
+        if (!device.hasAccess || !isCurrent()) return;
+        await resolveLocalSearchFiles(
+          device,
+          batch.whereType<GenericSearchResult>().expand(
+            (result) => result.resultFiles(),
+          ),
+          localFiles,
+          isCurrent,
+        );
+        if (!isCurrent()) return;
         var changed = false;
-        final deviceMatches = batch.whereType<DeviceAlbumSearchResult>();
-        if (deviceMatches.isNotEmpty) {
-          final folders = device == null
-              ? await _accessibleDeviceAlbums(deviceMatches)
-              : deviceMatches;
-          suggestions.addAll(folders);
-          changed = folders.isNotEmpty;
-        }
         for (final result in batch) {
-          if (result is AlbumSearchResult && device == null) {
-            final album = result.collectionWithThumbnail;
-            final cover = album.thumbnail;
-            var thumbnail = eligibleByID[cover?.uploadedFileID];
-            if (cover != null && _isSearchOnlyAlbum(album.collection)) {
-              final hidden = await _hiddenUploadIDs;
-              thumbnail = _isEligible(cover, hidden) ? cover : null;
-            }
-            suggestions.add(
-              AlbumSearchResult(
-                CollectionWithThumbnail(album.collection, thumbnail),
-              ),
-            );
+          if (result is DeviceAlbumSearchResult) {
+            suggestions.add(result);
             changed = true;
           } else if (result is GenericSearchResult) {
-            final fileIDs = result.resultFiles().map(fileID).toSet();
-            var params = result.params;
-            if (device == null && result.type() == ResultType.shared) {
-              final collections =
-                  (params[kContactCollections] as List<Collection>? ?? const [])
-                      .where(_isPickerCollection)
-                      .toList();
-              try {
-                fileIDs.addAll(
-                  await FilesDB.instance.getUploadedFileIDsInCollections(
-                    collections.map((collection) => collection.id).toSet(),
-                  ),
-                );
-              } catch (error, stack) {
-                _logger.warning("Could not search shared albums", error, stack);
-              }
-              params = {...params, kContactCollections: collections};
-            }
-            final files = fileIDs
-                .map((id) => eligibleByID[id])
-                .nonNulls
-                .toList();
+            final files = localPickerMatches(result, localFiles);
             if (files.isEmpty) continue;
             changed = true;
-            if (result.type() == ResultType.shared ||
-                result.type() == ResultType.file ||
-                result.type() == ResultType.faces) {
-              files.sort(
-                (a, b) => (b.creationTime ?? 0).compareTo(a.creationTime ?? 0),
-              );
-            }
             if (result.type() == ResultType.file) {
+              sortFilesByGalleryTime(files);
               fileMatches = [...fileMatches, ...files];
             } else {
               suggestions.add(
@@ -742,9 +335,7 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
                   result.type(),
                   result.name(),
                   files,
-                  hierarchicalSearchFilter: result
-                      .getHierarchicalSearchFilter(),
-                  params: params,
+                  params: result.params,
                 ),
               );
             }
@@ -755,7 +346,6 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
         }
       }
     } catch (error, stack) {
-      _searchFiles = null;
       _logger.warning("Could not search picker media", error, stack);
       rethrow;
     }
@@ -769,64 +359,24 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
     _search("");
     setState(() {
       _browseOriginQuery = query;
-      _searchFiles = null;
       open();
     });
   }
 
-  void _openCollection(Collection collection) =>
-      _browse(() => _collection = collection);
-
   void _openFolder(AssetPathEntity folder, {bool filenameMatches = false}) {
-    final device = widget.local!.model;
+    final device = widget.local.model;
     _browse(
       () =>
           unawaited(device.openAlbum(folder, filenameMatches: filenameMatches)),
     );
   }
 
-  Future<void> _pickFromDevice({String? initialAlbumID}) async {
-    if (_isBusy) return;
-    _dismissSearch();
-    final device = widget.local?.model;
-    if (device != null) {
-      final folder = device.albums
-          .where((a) => a.id == initialAlbumID)
-          .firstOrNull;
-      if (folder != null) _openFolder(folder);
-      return;
-    }
-    setState(() => _isBusy = true);
-    try {
-      await Navigator.of(context).push<void>(
-        MaterialPageRoute(
-          builder: (_) => DevicePickerPage(
-            requestType: widget.requestType,
-            initialAlbumID: initialAlbumID,
-            selectionLimit: widget.allowMultiple ? null : 1,
-            contentBuilder: (contents) => _Picker(
-              requestType: widget.requestType,
-              allowMultiple: widget.allowMultiple,
-              local: contents,
-              sharedSelection: _selectedFiles,
-            ),
-          ),
-        ),
-      );
-    } catch (error, stack) {
-      _logger.warning("Could not pick device media", error, stack);
-      if (mounted) showShortToast(context, context.strings.somethingWentWrong);
-    } finally {
-      if (mounted) setState(() => _isBusy = false);
-    }
+  void _openSearchFolder(DeviceAlbumSearchResult result) {
+    final folder = widget.local.model.albums
+        .where((album) => album.id == result.deviceCollection.id)
+        .firstOrNull;
+    if (folder != null) _openFolder(folder);
   }
-
-  bool _matchesRequestedType(EnteFile file) => switch (widget.requestType) {
-    RequestType.image =>
-      file.fileType == FileType.image || file.fileType == FileType.livePhoto,
-    RequestType.video => file.fileType == FileType.video,
-    _ => true,
-  };
 
   Future<void> _previewSelection() async {
     if (_isBusy || _selectedFiles.files.isEmpty) return;
@@ -839,7 +389,7 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
         MaterialPageRoute<bool>(
           builder: (_) => SelectionState.preview(
             files: files,
-            onPreview: widget.local == null ? null : _trackPreview,
+            onPreview: _trackPreview,
             selectedFiles: _selectedFiles,
             child: Theme(
               data: darkThemeData,
@@ -856,9 +406,6 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
                           files.length - 1,
                           "external_media_picker_selection",
                           mode: DetailPageMode.selection,
-                          isLocalOnlyContext:
-                              widget.local != null &&
-                              widget.sharedSelection == null,
                           showEditAction: false,
                           showGalleryFilmstrip: true,
                           selectionLimit: widget.allowMultiple ? null : 1,
@@ -889,26 +436,9 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
     }
   }
 
-  Future<String?> _deviceUri(
-    EnteFile file,
-    AssetEntity? asset,
-    ProgressCallback? onDownloadProgress,
-  ) async {
-    final uri = await asset?.getMediaUrl();
-    if (uri != null) return uri;
-    final source = asset != null && file.localID != asset.id
-        ? file.copyWith(localID: asset.id)
-        : file;
-    return (await getFileForEditing(
-      source,
-      onDownloadProgress: onDownloadProgress,
-    ))?.uri.toString();
-  }
-
   Future<List<String>?> _localPickerUris(
     DevicePickerController device,
     List<EnteFile> selected,
-    _PreparePickerFile prepareFile,
   ) async {
     final route = ModalRoute.of(context);
     bool current() =>
@@ -917,7 +447,7 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
         route?.isCurrent == true;
     bool canReturn() =>
         !_deviceCheckFailed &&
-        (device.hasAccess || !selected.any(_needsDeviceAsset)) &&
+        device.hasAccess &&
         _selectedFiles.files.containsAll(selected);
     while (current()) {
       if (_deviceCheck case final check?) {
@@ -929,39 +459,33 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
       try {
         final assets = await accessiblePickerAssets(
           device,
-          selected.map(_selectedFiles.assetID).nonNulls,
+          selected.map((file) => file.localID).nonNulls,
           current,
         );
         if (!current()) return null;
         if (_deviceCheck != null || !identical(albums, device.albums)) continue;
-        final missing = selected
-            .where(
-              (file) =>
-                  _needsDeviceAsset(file) &&
-                  !assets.containsKey(_selectedFiles.assetID(file)),
-            )
-            .toSet();
+        final missing = selected.where((file) {
+          final asset = assets[file.localID];
+          return asset == null || file.title != asset.title;
+        }).toSet();
         if (missing.isNotEmpty) {
           _removeUnavailable(missing);
           return null;
         }
         final uris = <String>[];
-        for (final (index, file) in selected.indexed) {
-          final uri = await prepareFile(
-            index,
-            (progress) => _deviceUri(
-              file,
-              assets[_selectedFiles.assetID(file)],
-              progress,
-            ),
-          );
+        for (final file in selected) {
+          final uri =
+              await assets[file.localID]!.getMediaUrl() ??
+              (await getFile(file))?.uri.toString();
           if (!current()) return null;
           if (uri == null) throw StateError("Could not prepare device item");
           uris.add(uri);
         }
-        final shared = widget.sharedSelection;
-        if (shared != null && selected.any((file) => file.isUploaded)) {
-          await shared.checkVisibility();
+        final changed = await _selectedFiles.identities?.changed(selected);
+        if (!current()) return null;
+        if (changed != null && changed.isNotEmpty) {
+          _removeUnavailable(changed);
+          return null;
         }
         while (_deviceCheck != null) {
           await _deviceCheck!.future;
@@ -977,24 +501,6 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
     return null;
   }
 
-  Future<String?> _signedInUri(
-    EnteFile file,
-    ProgressCallback? onDownloadProgress,
-  ) async {
-    final id = _selectedFiles.pickedDeviceID(file);
-    if (id == null) {
-      return getPickerResultUri(file, onDownloadProgress: onDownloadProgress);
-    }
-    final preparing = _preparingFiles;
-    final asset = await AssetEntity.fromId(id);
-    if (!mounted || !identical(_preparingFiles, preparing)) return null;
-    if (asset == null && !file.isUploaded) {
-      _removeUnavailable({file});
-      return null;
-    }
-    return _deviceUri(file, asset, onDownloadProgress);
-  }
-
   Future<void> _completeSelection() async {
     if (_isBusy || _selectedFiles.files.isEmpty) {
       return;
@@ -1005,79 +511,13 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
       _preparingFiles = selectedFiles;
     });
     bool isCurrent() => mounted && identical(_preparingFiles, selectedFiles);
-    _PickerProgress progress = (
-      fileNumber: 1,
-      fileCount: selectedFiles.length,
-      downloading: false,
-      percentage: null,
-    );
     final progressDelay = Timer(const Duration(milliseconds: 300), () {
-      if (isCurrent()) _preparationProgress.value = progress;
+      if (isCurrent()) _showProgress.value = true;
     });
 
-    Future<String?> prepareFile(
-      int index,
-      Future<String?> Function(ProgressCallback?) resolve,
-    ) async {
-      void report(int received, int total) {
-        if (!isCurrent()) return;
-        final downloading = received > 0 && (total <= 0 || received < total);
-        progress = (
-          fileNumber: index + 1,
-          fileCount: selectedFiles.length,
-          downloading: downloading,
-          percentage: downloading && total > 0 ? received * 100 ~/ total : null,
-        );
-        if (!progressDelay.isActive) _preparationProgress.value = progress;
-      }
-
-      report(0, 0);
-      try {
-        return await resolve(
-          selectedFiles[index].fileType == FileType.video ? report : null,
-        );
-      } finally {
-        report(0, 0);
-      }
-    }
-
     try {
-      final List<String> uris;
-      final device = widget.local?.model;
-      if (device != null) {
-        final localUris = await _localPickerUris(
-          device,
-          selectedFiles,
-          prepareFile,
-        );
-        if (!isCurrent() || localUris == null) return;
-        uris = localUris;
-      } else {
-        uris = [];
-        for (final (index, file) in selectedFiles.indexed) {
-          final uri =
-              await prepareFile(
-                index,
-                (progress) => _signedInUri(file, progress),
-              ).onError((error, stack) {
-                _logger.warning("Could not prepare picker item", error, stack);
-                return null;
-              });
-          if (!isCurrent()) return;
-          if (uri == null && !_selectedFiles.isFileSelected(file)) return;
-          if (uri != null) uris.add(uri);
-        }
-        if (uris.length != selectedFiles.length &&
-            selectedFiles.any(
-              (file) => _selectedFiles.pickedDeviceID(file) != null,
-            )) {
-          throw StateError("Could not prepare the full picker selection");
-        }
-        if (selectedFiles.any((file) => file.isUploaded)) {
-          await _refreshSelectionVisibility();
-          if (!isCurrent()) return;
-        }
-      }
+      final uris = await _localPickerUris(widget.local.model, selectedFiles);
+      if (!isCurrent() || uris == null) return;
       if (uris.isEmpty || !_selectedFiles.files.containsAll(selectedFiles)) {
         throw StateError("Picker selection is no longer available");
       }
@@ -1093,7 +533,7 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
     } finally {
       progressDelay.cancel();
       if (isCurrent()) {
-        _preparationProgress.value = null;
+        _showProgress.value = false;
         setState(() {
           _isBusy = false;
           _preparingFiles = null;
@@ -1115,7 +555,7 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
       if (mounted) showShortToast(context, context.strings.somethingWentWrong);
     } finally {
       if (mounted) {
-        _preparationProgress.value = null;
+        _showProgress.value = false;
         setState(() => _isBusy = false);
       }
     }
@@ -1153,14 +593,10 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
     }
     if (_isBrowsingResult) {
       if (_deviceFolder != null) {
-        final recent = widget.local!.model.recentAlbum;
-        if (recent != null) unawaited(widget.local!.model.openAlbum(recent));
+        final recent = widget.local.model.recentAlbum;
+        if (recent != null) unawaited(widget.local.model.openAlbum(recent));
       }
-      setState(() {
-        _searchResult = null;
-        _collection = null;
-        _searchFiles = null;
-      });
+      setState(() => _searchResult = null);
       _searchController.text = _browseOriginQuery;
       _search(_browseOriginQuery);
       return;
@@ -1192,58 +628,21 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
       selectedFiles: _selectedFiles,
       isCompleting: _isBusy || _verifyingAccess,
       onAdd: _completeSelection,
-      preparationProgress: _preparationProgress,
+      showProgress: _showProgress,
     );
     final deviceStatus = _deviceCheckFailed && _deviceCheck == null
         ? Center(
             child: ButtonComponent(
               label: context.strings.retry,
-              onTap: () => local!.model.refresh(),
+              onTap: () => local.model.refresh(),
             ),
           )
         : _verifyingAccess
         ? const Center(child: LoadingComponent())
         : null;
-    if (widget.sharedSelection != null) {
-      return SelectionState(
-        selectedFiles: _selectedFiles,
-        respectSystemGestureInsets: true,
-        onPreview: _trackPreview,
-        child: local!.browser(
-          deviceStatus ??
-              AbsorbPointer(
-                absorbing: _isBusy,
-                child: local.media(
-                  _selectedFiles,
-                  loadFiles: _selectedFiles.loadDeviceFiles,
-                ),
-              ),
-          previewButton,
-          addButton,
-        ),
-      );
-    }
-    final localResultFiles = local == null
-        ? null
-        : _searchResult?.resultFiles();
+    final localResultFiles = _searchResult?.resultFiles();
     final isBrowsingResult = _isBrowsingResult;
     final bottomPadding = Spacing.md + MediaQuery.paddingOf(context).bottom;
-    late final deviceButton = ConstrainedBox(
-      constraints: BoxConstraints(
-        maxWidth: MediaQuery.sizeOf(context).width / 2,
-      ),
-      child: ButtonComponent(
-        label: context.strings.onDevice,
-        variant: ButtonComponentVariant.secondary,
-        size: ButtonComponentSize.small,
-        density: ButtonComponentDensity.compact,
-        leading: const Icon(Icons.folder_copy_outlined, size: IconSizes.small),
-        isDisabled: _isBusy,
-        shouldSurfaceExecutionStates: false,
-        shouldShowSuccessState: false,
-        onTap: _pickFromDevice,
-      ),
-    );
     Widget revealTabs(Widget tabs) {
       final visible = !_keyboardVisible && _query.isEmpty;
       const hidden = SizedBox(width: double.infinity);
@@ -1312,69 +711,49 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
               Spacing.md,
               Spacing.sm,
             ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Wrap(
-                    spacing: Spacing.sm,
-                    runSpacing: Spacing.sm,
-                    children: [
-                      for (final (showAlbums, label) in [
-                        (false, context.strings.photos),
-                        (true, context.strings.albums),
-                      ])
-                        FilterChipComponent(
-                          label: label,
-                          showSelectedTrailing: false,
-                          state: _showAlbums == showAlbums
-                              ? FilterChipComponentState.selected
-                              : FilterChipComponentState.unselected,
-                          onChanged: _isBusy
-                              ? null
-                              : (_) => setState(() {
-                                  _showAlbums = showAlbums;
-                                  _albums = null;
-                                }),
-                        ),
-                    ],
-                  ),
-                ),
-                if (local == null) ...[
-                  const SizedBox(width: Spacing.sm),
-                  deviceButton,
+            child: Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: Wrap(
+                spacing: Spacing.sm,
+                runSpacing: Spacing.sm,
+                children: [
+                  for (final (showAlbums, label) in [
+                    (false, context.strings.photos),
+                    (true, context.strings.galleryFolders),
+                  ])
+                    FilterChipComponent(
+                      label: label,
+                      showSelectedTrailing: false,
+                      state: _showAlbums == showAlbums
+                          ? FilterChipComponentState.selected
+                          : FilterChipComponentState.unselected,
+                      onChanged: _isBusy
+                          ? null
+                          : (_) => setState(() {
+                              _showAlbums = showAlbums;
+                            }),
+                    ),
                 ],
-              ],
+              ),
             ),
           ),
         ),
       ],
     );
-    Widget gallery({List<EnteFile>? files, Widget? header}) => Gallery(
-      key: ValueKey((_collection?.id, _searchResult, _query, files)),
+    Widget gallery({required List<EnteFile> files, Widget? header}) => Gallery(
+      key: ValueKey((_searchResult, _query, files)),
       initialFiles: files,
-      asyncLoader: files == null
-          ? _loadFiles
-          : (start, end, {limit, asc}) async {
-              final result = files
-                  .where(
-                    (file) =>
-                        (file.creationTime ?? 0) >= start &&
-                        (file.creationTime ?? 0) <= end,
-                  )
-                  .toList();
-              return FileLoadResult(result, false);
-            },
-      reloadEvent: Bus.instance.on<LocalPhotosUpdatedEvent>(),
-      removalEventTypes: const {
-        EventType.deletedFromRemote,
-        EventType.deletedFromEverywhere,
-        EventType.archived,
-        EventType.hide,
+      asyncLoader: (start, end, {limit, asc}) async {
+        final result = files
+            .where(
+              (file) =>
+                  (file.creationTime ?? 0) >= start &&
+                  (file.creationTime ?? 0) <= end,
+            )
+            .toList();
+        return FileLoadResult(result, false);
       },
-      forceReloadEvents: [
-        Bus.instance.on<BackupFoldersUpdatedEvent>(),
-        Bus.instance.on<ForceReloadHomeGalleryEvent>(),
-      ],
+      reloadEvent: Bus.instance.on<LocalPhotosUpdatedEvent>(),
       tagPrefix: "external_media_picker",
       selectedFiles: _selectedFiles,
       header: header,
@@ -1409,28 +788,23 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
     Widget content;
     if (deviceStatus != null) {
       content = deviceStatus;
-    } else if (local != null && !local.model.hasAccess) {
+    } else if (!local.model.hasAccess) {
       content = local.media(_selectedFiles);
     } else if (_query.isNotEmpty) {
       content = StreamBuilder<_PickerSearchResults>(
-        key: ValueKey(_query),
+        // A refresh can complete without yielding a batch for the same query.
+        key: ObjectKey(_searchResults),
         stream: _searchResults,
         builder: (context, snapshot) {
-          final waiting =
-              _searchResults == null ||
-              snapshot.connectionState == ConnectionState.waiting;
-          final files = waiting ? <EnteFile>[] : snapshot.data?.files ?? [];
-          final suggestions = waiting
-              ? <SearchResult>[]
-              : snapshot.data?.suggestions ?? [];
-          if (files.isEmpty &&
-              suggestions.isEmpty &&
-              snapshot.connectionState != ConnectionState.done) {
-            return const Center(child: LoadingComponent());
-          }
           if (snapshot.hasError) {
             return Center(child: Text(context.strings.somethingWentWrong));
           }
+          if (!snapshot.hasData &&
+              snapshot.connectionState != ConnectionState.done) {
+            return const Center(child: LoadingComponent());
+          }
+          final files = snapshot.data?.files ?? <EnteFile>[];
+          final suggestions = snapshot.data?.suggestions ?? <SearchResult>[];
           final header = suggestions.isEmpty
               ? null
               : Padding(
@@ -1441,16 +815,11 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
                     resultBuilder: (result) => SearchResultsWidgetGenerator(
                       result,
                       onResultTap: () => switch (result) {
-                        AlbumSearchResult() => _openCollection(
-                          result.collectionWithThumbnail.collection,
-                        ),
                         PickerFilenameResult() => _openFolder(
                           result.album,
                           filenameMatches: true,
                         ),
-                        DeviceAlbumSearchResult() => _pickFromDevice(
-                          initialAlbumID: result.deviceCollection.id,
-                        ),
+                        DeviceAlbumSearchResult() => _openSearchFolder(result),
                         GenericSearchResult() => _browse(
                           () => _searchResult = result,
                         ),
@@ -1468,34 +837,10 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
           return gallery(files: files, header: header);
         },
       );
-    } else if (local != null && _searchResult == null) {
+    } else if (localResultFiles == null) {
       content = _isShowingAlbums
           ? local.albums(_openFolder)
           : withGalleryTopBoundary(local.media(_selectedFiles));
-    } else if (_isShowingAlbums) {
-      content = FutureBuilder<_PickerAlbums>(
-        future: _albums ??= _loadAlbums(),
-        builder: (context, snapshot) =>
-            snapshot.connectionState != ConnectionState.done
-            ? const Center(child: LoadingComponent())
-            : snapshot.hasError
-            ? Center(child: Text(context.strings.somethingWentWrong))
-            : ListView.separated(
-                padding: EdgeInsets.fromLTRB(
-                  Spacing.md,
-                  Spacing.md,
-                  Spacing.md,
-                  bottomPadding,
-                ),
-                itemCount: snapshot.data!.$1.length,
-                separatorBuilder: (_, _) => const SizedBox(height: Spacing.sm),
-                itemBuilder: (context, index) => AlbumListItemWidget(
-                  snapshot.data!.$1[index],
-                  canShowCover: (file) => _isEligible(file, snapshot.data!.$2),
-                  onTapCallback: _isBusy ? null : _openCollection,
-                ),
-              ),
-      );
     } else if (_searchResult?.type() == ResultType.magic) {
       content = withGalleryTopBoundary(gallery(files: localResultFiles));
     } else {
@@ -1515,7 +860,7 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
           child: SelectionState(
             selectedFiles: _selectedFiles,
             respectSystemGestureInsets: true,
-            onPreview: local == null ? null : _trackPreview,
+            onPreview: _trackPreview,
             child: Scaffold(
               backgroundColor: context.componentColors.backgroundBase,
               appBar: AppBar(
@@ -1542,7 +887,6 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
                     return Text(
                       _searchResult?.name() ??
                           _deviceFolder?.name ??
-                          _collection?.displayName ??
                           (selectedCount == 0
                               ? context.strings.selectItemsToAdd
                               : context.strings.selectedPhotos(
@@ -1606,41 +950,17 @@ class _PickerState extends State<_Picker> with WidgetsBindingObserver {
   }
 }
 
-class _PickerSelection extends SelectedFiles {
-  _PickerSelection(this.hiddenUploadIDs, this.checkVisibility)
-    : super(dedupeByUploadID: true);
-
-  final Future<Set<int>> Function() hiddenUploadIDs;
-  final Future<void> Function() checkVisibility;
-  final _deviceIDs = Expando<String>();
-
-  Future<Map<String, EnteFile>> loadDeviceFiles(List<String> ids) async {
-    final files = await const PhotoManagerDeviceLibrary().files(ids);
-    if (files.isEmpty) return files;
-    final hidden = await hiddenUploadIDs();
-    files.removeWhere((_, file) => hidden.contains(file.uploadedFileID));
-    for (final entry in files.entries) {
-      _deviceIDs[entry.value] = entry.key;
-    }
-    return files;
-  }
-
-  String? assetID(EnteFile file) => _deviceIDs[file] ?? file.localID;
-  String? pickedDeviceID(EnteFile file) =>
-      _deviceIDs[file] ?? (file.isUploaded ? null : file.localID);
-}
-
 class _PickerActionBar extends StatefulWidget {
   final SelectedFiles selectedFiles;
   final bool isCompleting;
   final Future<void> Function() onAdd;
-  final ValueListenable<_PickerProgress?>? preparationProgress;
+  final ValueListenable<bool>? showProgress;
 
   const _PickerActionBar({
     required this.selectedFiles,
     required this.isCompleting,
     required this.onAdd,
-    this.preparationProgress,
+    this.showProgress,
   });
 
   @override
@@ -1652,25 +972,12 @@ class _PickerActionBarState extends State<_PickerActionBar>
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: Listenable.merge([
-        widget.selectedFiles,
-        widget.preparationProgress,
-      ]),
+      animation: Listenable.merge([widget.selectedFiles, widget.showProgress]),
       builder: (context, _) {
         final selectedCount = widget.selectedFiles.files.length;
-        final progress = widget.preparationProgress?.value;
-        final percentage = progress?.percentage;
-        final strings = context.strings;
-        final progressLabel = switch (progress) {
-          null => null,
-          final status when !status.downloading => strings.pleaseWait,
-          final status when status.fileCount > 1 =>
-            "${strings.downloading} (${status.fileNumber}/${status.fileCount})",
-          _ when percentage != null => strings.downloadingProgress(
-            percentage: percentage,
-          ),
-          _ => strings.downloading,
-        };
+        final progressLabel = widget.showProgress?.value == true
+            ? context.strings.pleaseWait
+            : null;
         final bar = AnimatedSwitcher(
           duration: const Duration(milliseconds: 180),
           child: selectedCount == 0
@@ -1683,7 +990,6 @@ class _PickerActionBarState extends State<_PickerActionBar>
                       isDisabled: widget.isCompleting,
                       onTap: widget.onAdd,
                       progressLabel: progressLabel,
-                      progress: percentage == null ? null : percentage / 100,
                     ),
                   ),
                 ),

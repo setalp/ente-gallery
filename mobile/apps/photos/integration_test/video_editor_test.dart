@@ -1,22 +1,14 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:fluttertoast/fluttertoast.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:logging/logging.dart';
 import 'package:native_video_editor/native_video_editor.dart';
-import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as path_helper;
-import 'package:photo_manager/photo_manager.dart';
 import 'package:photos/core/configuration.dart';
-import 'package:photos/core/network/network.dart';
 import 'package:photos/db/files_db.dart';
-import 'package:photos/models/file/file.dart';
-import 'package:photos/models/metadata/file_magic.dart';
-import 'package:photos/module/download/file.dart';
-import 'package:photos/module/metadata/local_file.dart';
+import 'package:photos/models/file/file_type.dart';
 import 'package:photos/service_locator.dart';
-import 'package:photos/services/file_magic_service.dart';
 import 'package:photos/ui/tools/editor/native_video_export_service.dart';
 import 'package:photos/ui/tools/editor/video_crop_util.dart';
 import 'package:photos/ui/tools/editor/video_editor/crop_value.dart';
@@ -93,14 +85,12 @@ class IterationResult {
 
 class TestFileConfig {
   final List<int> fileIds;
-  final int? collectionId;
   final List<TrimConfig> trimOptions;
   final List<String> cropOptions;
   final List<int> rotateOptions;
 
   TestFileConfig({
     required this.fileIds,
-    this.collectionId,
     required this.trimOptions,
     required this.cropOptions,
     required this.rotateOptions,
@@ -112,9 +102,10 @@ class TestFileConfig {
   int get totalIterations => totalIterationsPerFile * fileIds.length;
 }
 
-// Run:
-//   flutter drive --driver=test_driver/integration_test.dart \
-//     --target=integration_test/video_editor_test.dart --flavor independent
+// Use the generated ID of an imported video at least six seconds long.
+//   flutter drive --keep-app-running --driver=test_driver/integration_test.dart \
+//     --target=integration_test/video_editor_test.dart --flavor gallery \
+//     --dart-define=GALLERY_VIDEO_FILE_ID=<id>
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
@@ -127,9 +118,7 @@ void main() {
 
   final testFiles = [
     TestFileConfig(
-      // TODO: Update with the generated file IDs available on the test device.
-      fileIds: [0],
-      collectionId: null,
+      fileIds: const [int.fromEnvironment('GALLERY_VIDEO_FILE_ID')],
       trimOptions: [
         TrimConfigs.fromSeconds(3),
         TrimConfigs.fromRange(startSeconds: 1, lengthSeconds: 5),
@@ -144,17 +133,8 @@ void main() {
       WidgetTester tester,
     ) async {
       final prefs = await SharedPreferences.getInstance();
-      final packageInfo = await PackageInfo.fromPlatform();
 
-      await NetworkClient.instance.init(packageInfo, prefs);
-
-      ServiceLocator.instance.init(
-        prefs,
-        NetworkClient.instance.enteDio,
-        NetworkClient.instance.getDio(),
-        NetworkClient.instance.downloadDio,
-        packageInfo,
-      );
+      ServiceLocator.instance.init(prefs);
       await Configuration.instance.init(prefs);
 
       expect(
@@ -163,6 +143,7 @@ void main() {
         reason: 'Please configure at least one test configuration',
       );
       for (final config in testFiles) {
+        expect(config.totalIterationsPerFile, greaterThan(0));
         expect(
           config.fileIds,
           isNotEmpty,
@@ -171,8 +152,8 @@ void main() {
         for (final fileId in config.fileIds) {
           expect(
             fileId,
-            isNot(0),
-            reason: 'Please set valid fileIds (found 0)',
+            greaterThan(0),
+            reason: 'Pass --dart-define=GALLERY_VIDEO_FILE_ID=<generated ID>',
           );
         }
       }
@@ -227,47 +208,38 @@ void main() {
           logger.info('─────────────────────────────────────────────────────');
 
           logger.info('Loading source file with ID: $fileId');
-          final sourceFile = await FilesDB.instance.getAnyUploadedFile(fileId);
+          final sourceFile = await FilesDB.instance.getFile(fileId);
           expect(
             sourceFile,
             isNotNull,
-            reason: 'Uploaded file with ID $fileId not found',
+            reason: 'Local file with ID $fileId not found',
           );
 
-          File? sourceIoFile;
-
-          if (sourceFile!.localID != null) {
-            final assetEntity = await sourceFile.getAsset;
-            if (assetEntity != null) {
-              sourceIoFile = await assetEntity.file;
-              if (sourceIoFile == null || !sourceIoFile.existsSync()) {
-                logger.warning(
-                  'Local asset file missing for uploaded file $fileId despite AssetEntity, will try server fetch.',
-                );
-                sourceIoFile = null;
-              }
-            } else {
-              logger.info(
-                'AssetEntity not found locally for uploaded file $fileId. Falling back to server fetch.',
-              );
-            }
-          }
-
-          if (sourceIoFile == null && sourceFile.isUploaded) {
-            logger.info('Fetching uploaded file $fileId from server cache...');
-            sourceIoFile = await getFileFromServer(sourceFile);
-          }
-
+          expect(sourceFile!.fileType, FileType.video);
+          final sourceIoFile = await (await sourceFile.getAsset)?.file;
           expect(
             sourceIoFile,
             isNotNull,
-            reason: 'Source video file not available for uploaded file $fileId',
+            reason: 'Source video file not available for file $fileId',
           );
           expect(
             sourceIoFile!.existsSync(),
             isTrue,
-            reason: 'Downloaded source video file missing on disk for $fileId',
+            reason: 'Source video file missing on disk for $fileId',
           );
+          expect(await sourceIoFile.length(), greaterThan(0));
+          final source = await NativeVideoEditor.inspectVideo(
+            sourceIoFile.path,
+          );
+          for (final trim in config.trimOptions) {
+            if (trim.shouldTrim) {
+              expect(
+                source.duration,
+                greaterThanOrEqualTo(trim.startOffset + trim.duration!),
+                reason: 'Video $fileId is too short for $trim',
+              );
+            }
+          }
 
           logger.info('Source file loaded: ${sourceFile.title}');
           logger.info('Video path: ${sourceIoFile.path}\n');
@@ -294,9 +266,8 @@ void main() {
 
                 try {
                   final result = await _processVideoIteration(
-                    sourceFile: sourceFile,
+                    fileId: fileId,
                     sourceIoFile: sourceIoFile,
-                    collectionId: config.collectionId,
                     trimOption: trimOption,
                     cropOption: cropOption,
                     rotateOption: rotateOption,
@@ -402,14 +373,14 @@ void main() {
         reason:
             '$totalFailures failure(s) detected (${failedExports.length} export, ${validationFailures.length} validation). See logs above.',
       );
+      expect(successfulExports, hasLength(totalIterations));
     });
   });
 }
 
 Future<IterationResult> _processVideoIteration({
-  required EnteFile sourceFile,
+  required int fileId,
   required File sourceIoFile,
-  required int? collectionId,
   required TrimConfig trimOption,
   required String cropOption,
   required int rotateOption,
@@ -417,9 +388,7 @@ Future<IterationResult> _processVideoIteration({
   required Logger logger,
 }) async {
   VideoEditorController? controller;
-  File? tempOutputFile;
   final failures = <ValidationFailure>[];
-  CropCalculation? cropCalc;
 
   try {
     logger.info('  → Initializing video editor controller...');
@@ -444,35 +413,10 @@ Future<IterationResult> _processVideoIteration({
     var expectedWidth = originalSize.width.toInt();
     var expectedHeight = originalSize.height.toInt();
 
-    Duration? expectedDuration;
+    final expectedDuration = trimOption.duration ?? originalDuration;
     if (trimOption.shouldTrim) {
-      final startOffset = trimOption.startOffset;
-      final trimmedStart = startOffset > controller.videoDuration
-          ? controller.videoDuration
-          : startOffset;
-
-      final desiredEnd = trimmedStart + trimOption.duration!;
-      final trimmedEnd = desiredEnd > controller.videoDuration
-          ? controller.videoDuration
-          : desiredEnd;
-
-      if (trimmedStart >= trimmedEnd) {
-        logger.warning(
-          '  → Skipping trim: start (${trimmedStart.inMilliseconds}ms) >= end (${trimmedEnd.inMilliseconds}ms)',
-        );
-        expectedDuration = controller.videoDuration;
-      } else {
-        logger.info(
-          '  → Applying trim from ${trimmedStart.inMilliseconds}ms to ${trimmedEnd.inMilliseconds}ms...',
-        );
-
-        controller.updateTrim(trimmedStart, trimmedEnd);
-
-        expectedDuration = trimmedEnd - trimmedStart;
-      }
-    } else {
-      expectedDuration = originalDuration;
-      logger.info('  → No trim applied');
+      final start = trimOption.startOffset;
+      controller.updateTrim(start, start + expectedDuration);
     }
 
     if (cropOption != "None") {
@@ -504,17 +448,12 @@ Future<IterationResult> _processVideoIteration({
         }
       }
 
-      try {
-        cropCalc = VideoCropUtil.calculateFileSpaceCrop(controller: controller);
-        expectedWidth = cropCalc.width;
-        expectedHeight = cropCalc.height;
-        logger.info(
-          '  → Crop applied: $cropOption (${expectedWidth}x$expectedHeight)',
-        );
-      } catch (e) {
-        logger.warning('     - Failed to calculate crop dimensions: $e');
-        logger.info('  → Crop applied: $cropOption');
-      }
+      final crop = VideoCropUtil.calculateFileSpaceCrop(controller: controller);
+      expectedWidth = crop.width;
+      expectedHeight = crop.height;
+      logger.info(
+        '  → Crop applied: $cropOption (${expectedWidth}x$expectedHeight)',
+      );
     } else {
       logger.info('  → No crop applied');
     }
@@ -544,254 +483,48 @@ Future<IterationResult> _processVideoIteration({
       logger.info('  → No rotation applied');
     }
 
-    logger.info('  → Exporting video with native editor...');
-
-    final tempDir = Directory.systemTemp.createTempSync('video_export_test');
-    final outputPath = path_helper.join(
-      tempDir.path,
-      'export_${DateTime.now().millisecondsSinceEpoch}.mp4',
-    );
-
-    final exportedFile = await NativeVideoExportService.exportVideo(
-      controller: controller,
-      outputPath: outputPath,
-      onProgress: (progress) {
-        if ((progress * 100).round() % 25 == 0) {
-          logger.info(
-            '     - Progress: ${(progress * 100).toStringAsFixed(0)}%',
-          );
-        }
-      },
-      onError: (e, s) {
-        logger.severe(
-          '  ✗ Native export failed - NO FFmpeg fallback in test!',
-          e,
-          s,
-        );
-      },
-    );
-
-    tempOutputFile = exportedFile;
-    logger.info('  → Export completed: ${exportedFile.path}');
-
-    logger.info('  → Saving to gallery...');
-    final suffixBuffer = StringBuffer();
-    if (trimOption.shouldTrim) {
-      suffixBuffer.write('_t');
-    }
-    if (cropOption != "None") {
-      suffixBuffer.write('_c_$cropOption');
-    }
-    if (rotateOption != 0) {
-      suffixBuffer.write('_r_$rotateOption');
+    expect(controller.rotation, rotateOption);
+    if (rotateOption % 180 != 0) {
+      (expectedWidth, expectedHeight) = (expectedHeight, expectedWidth);
     }
 
-    final baseName = path_helper.basenameWithoutExtension(sourceFile.title!);
-    final fileName =
-        baseName +
-        suffixBuffer.toString() +
-        '_edited_' +
-        DateTime.now().microsecondsSinceEpoch.toString() +
-        '.mp4';
-
-    await PhotoManager.stopChangeNotify();
+    final tempDir = await Directory.systemTemp.createTemp('video_export_test');
     try {
-      final newAsset = await PhotoManager.editor.saveVideo(
-        exportedFile,
-        title: fileName,
+      final exportedFile = await NativeVideoExportService.exportVideo(
+        controller: controller,
+        outputPath: path_helper.join(tempDir.path, 'export.mp4'),
       );
-      logger.info('  → Saved to gallery: $fileName');
+      final info = await NativeVideoEditor.inspectVideo(exportedFile.path);
 
-      logger.info('  → Creating file entry in database...');
-      final newFile = fileFromAsset(sourceFile.deviceFolder ?? '', newAsset);
+      void validate(String field, int expected, int actual, int tolerance) {
+        if ((actual - expected).abs() > tolerance) {
+          failures.add(
+            ValidationFailure(
+              fileId: fileId.toString(),
+              description: description,
+              failureType: field,
+              expected: expected.toString(),
+              actual: actual.toString(),
+            ),
+          );
+        }
+      }
 
-      newFile.creationTime = sourceFile.creationTime;
-      newFile.collectionID = (collectionId == null || collectionId == 0)
-          ? sourceFile.collectionID
-          : collectionId;
-      newFile.location = sourceFile.location;
-
-      newFile.generatedID = await FilesDB.instance.insertAndGetId(newFile);
-      logger.info('  → File entry created (ID: ${newFile.generatedID})');
-
-      final settingsToast = _buildSettingsToastMessage(
-        trimOption: trimOption,
-        cropOption: cropOption,
-        rotateOption: rotateOption,
+      // Allow 100 ms and two pixels of encoding variation.
+      validate(
+        'duration (ms)',
+        expectedDuration.inMilliseconds,
+        info.duration.inMilliseconds,
+        100,
       );
-      if (settingsToast != null) {
-        await Fluttertoast.showToast(
-          msg: settingsToast,
-          toastLength: Toast.LENGTH_SHORT,
-          gravity: ToastGravity.TOP,
-        );
-      }
-
-      logger.info('  → Validating exported video...');
-      try {
-        final videoInfo = await NativeVideoEditor.inspectVideo(
-          exportedFile.path,
-        );
-        final actualDuration = videoInfo.duration;
-        final actualWidth = videoInfo.width;
-        final actualHeight = videoInfo.height;
-
-        logger.info(
-          '     - Actual duration: ${actualDuration.inMilliseconds}ms',
-        );
-        logger.info('     - Actual size: ${actualWidth}x$actualHeight');
-
-        // Allow 100ms for encoding variation.
-        final durationDiff =
-            (actualDuration.inMilliseconds - expectedDuration.inMilliseconds)
-                .abs();
-        if (durationDiff > 100) {
-          failures.add(
-            ValidationFailure(
-              fileId: sourceFile.generatedID.toString(),
-              description: description,
-              failureType: 'duration',
-              expected: '${expectedDuration.inMilliseconds}ms',
-              actual:
-                  '${actualDuration.inMilliseconds}ms (diff: ${durationDiff}ms)',
-            ),
-          );
-          logger.warning(
-            '     ⚠ Duration mismatch! Expected: ${expectedDuration.inMilliseconds}ms, Got: ${actualDuration.inMilliseconds}ms',
-          );
-        }
-
-        final expectedRotation = rotateOption;
-        final isRotated = expectedRotation % 180 != 0;
-
-        var finalExpectedWidth = expectedWidth;
-        var finalExpectedHeight = expectedHeight;
-
-        if (isRotated) {
-          final temp = finalExpectedWidth;
-          finalExpectedWidth = finalExpectedHeight;
-          finalExpectedHeight = temp;
-        }
-
-        // Allow 2px for encoding variation.
-        bool widthOk = (actualWidth - finalExpectedWidth).abs() <= 2;
-        bool heightOk = (actualHeight - finalExpectedHeight).abs() <= 2;
-
-        if (!widthOk || !heightOk) {
-          final swappedWidth = finalExpectedHeight;
-          final swappedHeight = finalExpectedWidth;
-          final swappedWidthOk = (actualWidth - swappedWidth).abs() <= 2;
-          final swappedHeightOk = (actualHeight - swappedHeight).abs() <= 2;
-
-          if (swappedWidthOk && swappedHeightOk) {
-            logger.info(
-              '     - Exported dimensions appear swapped (${actualWidth}x$actualHeight) vs expected ${finalExpectedWidth}x$finalExpectedHeight. '
-              'Accepting as valid.',
-            );
-            widthOk = true;
-            heightOk = true;
-          }
-        }
-
-        if (!widthOk) {
-          failures.add(
-            ValidationFailure(
-              fileId: sourceFile.generatedID.toString(),
-              description: description,
-              failureType: 'width',
-              expected: '$finalExpectedWidth',
-              actual: '$actualWidth',
-            ),
-          );
-          logger.warning(
-            '     ⚠ Width mismatch! Expected: $finalExpectedWidth, Got: $actualWidth',
-          );
-        }
-
-        if (!heightOk) {
-          failures.add(
-            ValidationFailure(
-              fileId: sourceFile.generatedID.toString(),
-              description: description,
-              failureType: 'height',
-              expected: '$finalExpectedHeight',
-              actual: '$actualHeight',
-            ),
-          );
-          logger.warning(
-            '     ⚠ Height mismatch! Expected: $finalExpectedHeight, Got: $actualHeight',
-          );
-        }
-
-        if (failures.isEmpty) {
-          logger.info('     ✓ Validation passed');
-        } else {
-          logger.warning('     ⚠ Validation found ${failures.length} issue(s)');
-        }
-      } catch (e) {
-        logger.warning('     - Failed to validate video info: $e');
-        // Non-fatal - continue
-      }
-
-      logger.info('  → Updating video description...');
-
-      if (newFile.uploadedFileID != null) {
-        try {
-          await FileMagicService.instance.updatePublicMagicMetadata(
-            [newFile],
-            {captionKey: description},
-          );
-          logger.info('  → Description set: "$description"');
-        } catch (e) {
-          logger.warning('     - Failed to update description (non-fatal): $e');
-        }
-      } else {
-        logger.info(
-          '     - Skipping description update (file not uploaded yet)',
-        );
-      }
-
-      if (tempOutputFile.existsSync()) {
-        tempOutputFile.deleteSync();
-      }
+      validate('width', expectedWidth, info.displayWidth, 2);
+      validate('height', expectedHeight, info.displayHeight, 2);
     } finally {
-      await PhotoManager.startChangeNotify();
+      await tempDir.delete(recursive: true);
     }
   } finally {
     controller?.dispose();
-    if (tempOutputFile != null && tempOutputFile.existsSync()) {
-      try {
-        tempOutputFile.deleteSync();
-      } catch (_) {}
-    }
   }
 
   return IterationResult(validationFailures: failures);
-}
-
-String? _buildSettingsToastMessage({
-  required TrimConfig trimOption,
-  required String cropOption,
-  required int rotateOption,
-}) {
-  final parts = <String>[];
-
-  if (trimOption.shouldTrim) {
-    final start = trimOption.startOffset.inSeconds;
-    final end =
-        (trimOption.startOffset + (trimOption.duration ?? Duration.zero))
-            .inSeconds;
-    parts.add('Trim: ${start}s → ${end}s');
-  }
-  if (cropOption != 'None') {
-    parts.add('Crop: $cropOption');
-  }
-  if (rotateOption % 360 != 0) {
-    parts.add('Rotate: ${rotateOption % 360}°');
-  }
-
-  if (parts.isEmpty) {
-    return null;
-  }
-  return parts.join(' • ');
 }

@@ -4,6 +4,7 @@ import "dart:convert";
 import "package:crypto/crypto.dart";
 import "package:dio/dio.dart";
 import "package:logging/logging.dart";
+import "package:photos/core/network/network.dart";
 import "package:photos/models/memories/memory_music_track.dart";
 import "package:photos/service_locator.dart";
 import "package:photos/services/remote_assets_service.dart";
@@ -17,20 +18,16 @@ String memoryMusicCacheFileName(String url) =>
 
 class MemoryMusicService {
   static final _logger = Logger("MemoryMusicService");
-  static final instance = MemoryMusicService.remote(
-    manifestURL: _memoriesManifestURL,
-    manifestPreferenceKey: _memoriesManifestPreferenceKey,
-  );
-
-  factory MemoryMusicService.remote({
-    required String manifestURL,
-    required String manifestPreferenceKey,
-  }) => MemoryMusicService(
+  static final instance = MemoryMusicService(
     preferences: ServiceLocator.instance.prefs,
-    manifestPreferenceKey: manifestPreferenceKey,
+    allowDownloads: () =>
+        ServiceLocator.instance.prefs.getBool(
+          NetworkClient.memoryDownloadsKey,
+        ) ??
+        false,
     fetchManifest: () async {
-      final response = await ServiceLocator.instance.nonEnteDio.get<Object?>(
-        manifestURL,
+      final response = await NetworkClient.instance.assetDio.get<Object?>(
+        _memoriesManifestURL,
         options: Options(receiveTimeout: const Duration(seconds: 15)),
       );
       return response.data;
@@ -52,11 +49,12 @@ class MemoryMusicService {
   );
 
   final SharedPreferences _preferences;
-  final String _manifestPreferenceKey;
   final Future<Object?> Function() _fetchManifest;
   final Future<bool> Function(String url) _hasAsset;
   final Future<void> Function(String url) _cacheAsset;
   final Future<void> Function(String url) _deleteAsset;
+
+  final bool Function() _allowDownloads;
 
   final Set<String> _availableURLs = {};
   final Map<String, Future<bool>> _assetDownloads = {};
@@ -66,13 +64,13 @@ class MemoryMusicService {
 
   MemoryMusicService({
     required SharedPreferences preferences,
-    String manifestPreferenceKey = _memoriesManifestPreferenceKey,
+    bool Function()? allowDownloads,
     required Future<Object?> Function() fetchManifest,
     required Future<bool> Function(String url) hasAsset,
     required Future<void> Function(String url) cacheAsset,
     required Future<void> Function(String url) deleteAsset,
-  }) : _preferences = preferences,
-       _manifestPreferenceKey = manifestPreferenceKey,
+  }) : _allowDownloads = allowDownloads ?? (() => false),
+       _preferences = preferences,
        _fetchManifest = fetchManifest,
        _hasAsset = hasAsset,
        _cacheAsset = cacheAsset,
@@ -83,12 +81,12 @@ class MemoryMusicService {
 
   Future<List<MemoryMusicTrack>> _prepare() async {
     _tracks ??= _readCachedManifest();
-    if (!_manifestRefreshed) await _refreshManifest();
+    if (_allowDownloads() && !_manifestRefreshed) await _refreshManifest();
     return _availableTracks(_tracks!);
   }
 
   List<MemoryMusicTrack> _readCachedManifest() {
-    final manifest = _preferences.getString(_manifestPreferenceKey);
+    final manifest = _preferences.getString(_memoriesManifestPreferenceKey);
     if (manifest == null) return const [];
     try {
       return _parseManifest(jsonDecode(manifest));
@@ -126,7 +124,7 @@ class MemoryMusicService {
   ) async {
     try {
       final saved = await _preferences.setString(
-        _manifestPreferenceKey,
+        _memoriesManifestPreferenceKey,
         jsonEncode(manifest),
       );
       if (!saved) {
@@ -179,7 +177,8 @@ class MemoryMusicService {
 
     final downloads = <Future<bool>>[
       for (final url in currentURLs)
-        if (!_availableURLs.contains(url)) _downloadAsset(url),
+        if (_allowDownloads() && !_availableURLs.contains(url))
+          _downloadAsset(url),
     ];
     if (_availableURLs.isEmpty && downloads.isNotEmpty) {
       await Stream.fromFutures(

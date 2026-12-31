@@ -20,6 +20,7 @@ EnteFile fileFromAsset(String deviceFolder, AssetEntity asset) {
     ..deviceFolder = deviceFolder
     ..location = Location(latitude: asset.latitude, longitude: asset.longitude)
     ..fileType = fileTypeFromAsset(asset)
+    ..duration = asset.duration
     ..creationTime = resolvedDateTimes.creationTime
     ..modificationTime = resolvedDateTimes.modificationTime
     ..fileSubType = asset.subtype
@@ -40,10 +41,12 @@ void applyDisplayDimensions(EnteFile file, int width, int height) {
 void applyMediaTypeMetadata(
   EnteFile file,
   bool isPanorama,
-  int? motionVideoIndex,
-) {
+  int? motionVideoIndex, {
+  String? dateTime,
+}) {
   file.pubMmdEncodedJson = jsonEncode({
     ...jsonDecode(file.pubMmdEncodedJson ?? '{}') as Map<String, dynamic>,
+    dateTimeKey: ?dateTime,
     mediaTypeKey: isPanorama ? 1 : 0,
     motionVideoIndexKey: motionVideoIndex,
   });

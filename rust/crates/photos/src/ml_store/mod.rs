@@ -2,13 +2,16 @@ mod clip_scan;
 mod cluster_averages;
 mod clustering;
 mod face_distances;
+mod face_graph;
 mod fill;
+mod graph_clustering;
 mod index;
 mod lock;
 mod state;
 mod writes;
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError};
 
 use ente_core::crypto::Key;
@@ -24,7 +27,12 @@ pub use clustering::{
 };
 pub use ente_vecdb::{KeyMatches, Match, SearchParams, Stats, VecDbError};
 pub use face_distances::{FaceDistance, MedianQuery, MedianSuggestion, PersonFaces};
+pub use face_graph::{FaceGraph, NO_NEIGHBOUR};
 pub use fill::{FillOutcome, FillReport};
+pub use graph_clustering::{
+    GraphClustering, GraphClusteringRequest, GraphRegroup, GraphUpdate, RegroupPolicy,
+    RegroupReason,
+};
 pub use index::{CLUSTER_CENTROID_DIMENSIONS, Index};
 pub use state::FillState;
 
@@ -38,6 +46,8 @@ pub enum Error {
     InvalidArgument(String),
     #[error("{0:?} index is not filled")]
     NotFilled(Index),
+    #[error("face clustering run is stale due to concurrent cluster changes")]
+    StaleClusteringRun,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -93,6 +103,10 @@ impl MlStore {
             outcome = outcome.and(slot.release());
         }
         outcome
+    }
+
+    pub fn release_index(&self, index: Index) -> Result<()> {
+        self.indexes[index.position()].release()
     }
 
     pub fn build_pending_graphs(&self, max_vectors: usize) -> Result<usize> {
@@ -158,6 +172,23 @@ impl MlStore {
             .mutations
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn current_cluster_mutation_epoch(&self) -> u64 {
+        let _mutations = self.lock_mutations();
+        self.cluster_mutation_epoch()
+    }
+
+    pub(super) fn cluster_mutation_epoch(&self) -> u64 {
+        self.locks.cluster_mutation_epoch.load(Ordering::Acquire)
+    }
+
+    pub(super) fn bump_cluster_mutation_epoch(&self) -> u64 {
+        let next = lock::next_cluster_mutation_epoch();
+        self.locks
+            .cluster_mutation_epoch
+            .store(next, Ordering::Release);
+        next
     }
 
     fn lock_fill(&self, index: Index) -> MutexGuard<'_, ()> {
@@ -419,6 +450,7 @@ mod tests {
             store.fill_state(Index::ClusterCentroid).unwrap(),
             FillState::Stale
         );
+        assert_eq!(store.fill_state(Index::Face).unwrap(), FillState::Stale);
     }
 
     #[test]
@@ -467,6 +499,22 @@ mod tests {
         assert_eq!(reopened.fill_state(Index::Clip).unwrap(), FillState::Filled);
         assert!(reopened.contains(Index::Clip, "2").unwrap());
         assert_eq!(live_count(&reopened, Index::Clip), 2);
+    }
+
+    #[test]
+    fn release_index_flushes_one_index_and_keeps_the_others_open() {
+        let (_directory, store) = open();
+        store.fill_clip_index(false).unwrap();
+        store.fill_face_index(false).unwrap();
+        store.put_clip(&clips([1])).unwrap();
+        store.bulk_insert_faces(&[face(1, 0.0)]).unwrap();
+
+        store.release_index(Index::Face).unwrap();
+
+        assert!(!store.indexes[Index::Face.position()].is_open());
+        assert!(store.indexes[Index::Clip.position()].is_open());
+        assert!(store.contains(Index::Face, "1_0").unwrap());
+        assert!(store.indexes[Index::Face.position()].is_open());
     }
 
     #[test]

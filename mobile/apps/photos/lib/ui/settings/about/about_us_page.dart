@@ -1,51 +1,58 @@
 import "package:ente_components/ente_components.dart";
 import "package:ente_components/hugeicons.dart";
 import "package:ente_strings/ente_strings.dart";
-import "package:ente_ui/components/settings/about_settings_section.dart";
 import "package:flutter/material.dart";
-import "package:photos/service_locator.dart";
-import "package:photos/ui/notification/toast.dart";
-import "package:photos/ui/notification/update/change_log_page.dart";
-import "package:photos/ui/settings/app_update_sheet.dart";
+import "package:photos/core/constants.dart";
+import "package:url_launcher/url_launcher_string.dart";
 
 class AboutUsPage extends StatelessWidget {
   const AboutUsPage({super.key});
 
   @override
   Widget build(BuildContext context) {
-    final l10n = context.strings;
-
+    final strings = context.strings;
+    final colors = context.componentColors;
     return SettingsPageScaffold(
-      title: l10n.about,
+      title: strings.about,
       children: [
+        Text(
+          strings.galleryAppName,
+          style: TextStyles.h2.copyWith(color: colors.textBase),
+        ),
+        const SizedBox(height: Spacing.xs),
+        Text(
+          strings.galleryAttribution,
+          style: TextStyles.mini.copyWith(color: colors.textLight),
+        ),
+        const SizedBox(height: Spacing.xl),
         SettingsItem(
-          title: l10n.whatsNew,
-          icon: HugeIcons.strokeRoundedParty,
-          showOnlyLoadingState: true,
-          onTap: () => showChangeLogSheet(context),
+          title: strings.weAreOpenSource,
+          icon: HugeIcons.strokeRoundedGithub,
+          onTap: () => launchUrlString(
+            galleryProjectUrl,
+            mode: LaunchMode.externalApplication,
+          ),
         ),
         const SizedBox(height: Spacing.sm),
-        AboutSettingsSection(
-          onCheckForUpdates: updateService.isIndependent()
-              ? () => _checkForUpdates(context)
-              : null,
+        SettingsItem(
+          title: strings.entePhotos,
+          icon: HugeIcons.strokeRoundedGithub,
+          onTap: () => launchUrlString(
+            "https://github.com/ente/ente",
+            mode: LaunchMode.externalApplication,
+          ),
+        ),
+        const SizedBox(height: Spacing.sm),
+        SettingsItem(
+          title: MaterialLocalizations.of(context).licensesPageTitle,
+          icon: HugeIcons.strokeRoundedFile01,
+          onTap: () => showLicensePage(
+            context: context,
+            applicationName: strings.galleryAppName,
+            applicationLegalese: strings.galleryLegalese,
+          ),
         ),
       ],
     );
-  }
-
-  Future<void> _checkForUpdates(BuildContext context) async {
-    final shouldUpdate = await updateService.shouldUpdate();
-    final latestVersion = updateService.getLatestVersionInfo();
-    if (!context.mounted) return;
-    if (latestVersion == null) {
-      showShortToast(context, context.strings.unableToCheckForUpdatesRightNow);
-      return;
-    }
-    if (!shouldUpdate) {
-      showShortToast(context, context.strings.youAreOnTheLatestVersion);
-      return;
-    }
-    await showAppUpdateSheet(context, latestVersionInfo: latestVersion);
   }
 }

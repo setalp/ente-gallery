@@ -6,18 +6,9 @@ import "package:ente_components/hugeicons.dart";
 import "package:flutter/foundation.dart";
 import "package:flutter/material.dart";
 import "package:flutter_svg/flutter_svg.dart";
-import "package:photos/ui/settings/developer_settings_tap_area.dart";
 import "package:rive/rive.dart" as rive;
 
 enum OnboardingIllustration {
-  login("assets/onboarding_login.riv", 0.535, -30.8, 3.9),
-  signUp("assets/onboarding_login.riv", 0.44, -53.9, 3.6),
-  email("assets/onboarding_email.riv", 0.533, -25.8, 13.5),
-  password("assets/onboarding_password.riv", 0.5289, -36.2, -2.1),
-  forgotPassword("assets/onboarding_forgot_password.riv", 0.5294, -28.5, -6.1),
-  key("assets/onboarding_key.riv", 0.5325, -31, 6.7),
-  recoveryKey("assets/onboarding_key.riv", 0.4714, -29.4, -4.6),
-  pricing("assets/onboarding_pricing.riv", 0.535, -20.8, 7.9),
   permission(
     "assets/onboarding_permission.riv",
     1,
@@ -25,7 +16,6 @@ enum OnboardingIllustration {
     0,
     artboardWidth: 375,
     artboardHeight: 315,
-    bindsViewModel: false,
   );
 
   const OnboardingIllustration(
@@ -35,7 +25,6 @@ enum OnboardingIllustration {
     this.centerOffset, {
     this.artboardWidth = 500,
     this.artboardHeight = 509,
-    this.bindsViewModel = true,
   });
 
   final String asset;
@@ -44,7 +33,6 @@ enum OnboardingIllustration {
   final double centerOffset;
   final double artboardWidth;
   final double artboardHeight;
-  final bool bindsViewModel;
 
   double get width => artboardWidth * scale;
   double get height => artboardHeight * scale;
@@ -72,14 +60,11 @@ class OnboardingPageScaffold extends StatefulWidget {
     this.titleTopPadding,
     this.isBodyCentered = false,
     this.pinActions = false,
-    this.showDeveloperSettingsTapArea = false,
     this.bodyHorizontalPadding = horizontalPadding,
     this.manageInputFocus = true,
   });
 
   static const double defaultHeaderHeight = 159;
-  static const double compactHeaderHeight = 82;
-  static const double planHeaderHeight = 148;
   static const double horizontalPadding = Spacing.xxl;
 
   final String title;
@@ -101,7 +86,6 @@ class OnboardingPageScaffold extends StatefulWidget {
 
   // Only pin actions on pages that never show the keyboard.
   final bool pinActions;
-  final bool showDeveloperSettingsTapArea;
   final double bodyHorizontalPadding;
   final bool manageInputFocus;
 
@@ -125,11 +109,6 @@ class OnboardingPageScaffoldState extends State<OnboardingPageScaffold> {
 
   rive.FileLoader? _fileLoader;
   late final Widget _illustrationWidget;
-  rive.ViewModelInstance? _viewModel;
-  String? _latestTrigger;
-  Timer? _deferredTrigger;
-  DateTime _entryCompletesAt = DateTime.now();
-  DateTime? _illustrationPausedAt;
   ModalRoute<dynamic>? _route;
   ValueNotifier<bool>? _userGestureInProgress;
   final _titleKey = GlobalKey();
@@ -171,23 +150,6 @@ class OnboardingPageScaffoldState extends State<OnboardingPageScaffold> {
     return inset + (Spacing.sm - inset) * _keyboardProgress;
   }
 
-  // Wait for entry to finish; interrupting it can freeze the pose.
-  void trigger(String name) {
-    _latestTrigger = name;
-    if (_viewModel == null || _illustrationPausedAt != null) {
-      return;
-    }
-    _deferredTrigger?.cancel();
-    final remaining = _entryCompletesAt.difference(DateTime.now());
-    if (remaining <= Duration.zero) {
-      _trigger(name);
-      return;
-    }
-    _deferredTrigger = Timer(remaining, () {
-      if (mounted) _trigger(name);
-    });
-  }
-
   @override
   void initState() {
     super.initState();
@@ -211,17 +173,6 @@ class OnboardingPageScaffoldState extends State<OnboardingPageScaffold> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!TickerMode.valuesOf(context).enabled) {
-      _illustrationPausedAt ??= DateTime.now();
-      _deferredTrigger?.cancel();
-    } else if (_illustrationPausedAt != null) {
-      _entryCompletesAt = _entryCompletesAt.add(
-        DateTime.now().difference(_illustrationPausedAt!),
-      );
-      _illustrationPausedAt = null;
-      final latest = _latestTrigger;
-      if (latest != null) trigger(latest);
-    }
     final route = ModalRoute.of(context);
     if (route != _route) {
       _route?.animation?.removeStatusListener(_onRouteAnimationStatus);
@@ -244,8 +195,6 @@ class OnboardingPageScaffoldState extends State<OnboardingPageScaffold> {
       _onSecondaryAnimationStatus,
     );
     _userGestureInProgress?.removeListener(_onUserGestureChanged);
-    _deferredTrigger?.cancel();
-    _viewModel = null;
     _fileLoader?.dispose();
     super.dispose();
   }
@@ -296,36 +245,6 @@ class OnboardingPageScaffoldState extends State<OnboardingPageScaffold> {
         input.bringIntoView(input.textEditingValue.selection.extent);
       }
     });
-  }
-
-  void _onLoaded(rive.RiveLoaded state) {
-    _viewModel = state.viewModelInstance;
-    final artboard = state.controller.artboard;
-    for (var i = 0; i < artboard.animationCount(); i++) {
-      final animation = artboard.animationAt(i);
-      if (animation.name.toLowerCase() == "entry") {
-        _entryDuration = Duration(
-          milliseconds: (animation.duration * 1000).round(),
-        );
-      }
-      animation.dispose();
-    }
-    _playEntry();
-    final latest = _latestTrigger;
-    if (latest != null) trigger(latest);
-  }
-
-  Duration _entryDuration = const Duration(seconds: 5);
-
-  void _playEntry() {
-    _entryCompletesAt = (_illustrationPausedAt ?? DateTime.now()).add(
-      _entryDuration,
-    );
-    _trigger("entry");
-  }
-
-  void _trigger(String name) {
-    _viewModel?.trigger(name)?.trigger();
   }
 
   void _onHeaderAnimationEnd() {
@@ -469,45 +388,19 @@ class OnboardingPageScaffoldState extends State<OnboardingPageScaffold> {
 
   Widget _buildHeader(ColorTokens colors, MediaQueryData mediaQuery) {
     final illustration = widget.illustration;
-    final compactIllustrationScale = mediaQuery.viewInsets.bottom > 0
-        ? switch (illustration) {
-            OnboardingIllustration.login ||
-            OnboardingIllustration.password => 0.85,
-            OnboardingIllustration.email => 0.65,
-            OnboardingIllustration.key
-                when widget.minimumKeyboardHeaderHeight > 0 =>
-              0.65,
-            _ => 0.0,
-          }
-        : 0.0;
     final hasHeaderBar = widget.titleBarStyle == OnboardingTitleBarStyle.header;
     final canPop = widget.showBackButton && (_route?.canPop ?? false);
     return LayoutBuilder(
       builder: (context, constraints) {
         final visibleHeaderHeight =
             constraints.maxHeight - mediaQuery.padding.top;
-        final naturalScale = widget.fitsHeaderToContent
+        final illustrationScale = widget.fitsHeaderToContent
             ? 1.0
             : widget.headerHeight > 0
             ? (visibleHeaderHeight / widget.headerHeight).clamp(0.0, 1.0)
             : 0.0;
-        final illustrationScale = compactIllustrationScale > 0
-            ? math.max(
-                naturalScale,
-                (visibleHeaderHeight /
-                        OnboardingPageScaffold.compactHeaderHeight *
-                        compactIllustrationScale)
-                    .clamp(0.0, compactIllustrationScale),
-              )
-            : naturalScale;
         final artScale = illustrationScale * widget.illustrationScale;
-        final illustrationTop =
-            illustration.topOffset * artScale +
-            (compactIllustrationScale > 0
-                ? (visibleHeaderHeight - widget.headerHeight) *
-                      illustrationScale *
-                      0.18
-                : 0);
+        final illustrationTop = illustration.topOffset * artScale;
         final isIllustrationVisible =
             illustrationScale > 0 &&
             (!widget.fitsHeaderToContent ||
@@ -585,10 +478,6 @@ class OnboardingPageScaffoldState extends State<OnboardingPageScaffold> {
         height: widget.illustration.height,
         child: rive.RiveWidgetBuilder(
           fileLoader: _fileLoader!,
-          dataBind: widget.illustration.bindsViewModel
-              ? rive.DataBind.auto()
-              : null,
-          onLoaded: _onLoaded,
           builder: (context, state) {
             if (state is rive.RiveLoaded) {
               return rive.RiveWidget(
@@ -656,12 +545,6 @@ class OnboardingPageScaffoldState extends State<OnboardingPageScaffold> {
               child: titleText,
             ),
           );
-    final titleContent = widget.showDeveloperSettingsTapArea
-        ? DeveloperSettingsTapArea(
-            behavior: HitTestBehavior.translucent,
-            child: title,
-          )
-        : title;
     final isKeyboardOpen = mediaQuery.viewInsets.bottom > 0;
     final hasPinnedFooter =
         widget.actions.isNotEmpty && (widget.pinActions || isKeyboardOpen);
@@ -723,7 +606,7 @@ class OnboardingPageScaffoldState extends State<OnboardingPageScaffold> {
                                     ? _backButton(context, colors.textBase)
                                     : null,
                               ),
-                              Expanded(child: titleContent),
+                              Expanded(child: title),
                               const SizedBox(width: _titleBarHeight),
                             ],
                           ),
@@ -741,7 +624,7 @@ class OnboardingPageScaffoldState extends State<OnboardingPageScaffold> {
                         _titleBottomInset,
                       ),
                       sliver: SliverToBoxAdapter(
-                        child: _measureContent(_titleKey, titleContent),
+                        child: _measureContent(_titleKey, title),
                       ),
                     ),
                   SliverPadding(

@@ -11,6 +11,7 @@ import android.widget.RemoteViews
 import androidx.core.content.ContextCompat
 import es.antonborri.home_widget.HomeWidgetLaunchIntent
 import es.antonborri.home_widget.HomeWidgetProvider
+import io.ente.photos.platform.localmedia.hasFullMediaReadAccess
 import java.io.File
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
@@ -26,6 +27,7 @@ class EnteMemoryWidgetProvider : HomeWidgetProvider() {
                 appWidgetIds: IntArray,
                 widgetData: SharedPreferences
         ) {
+                val canReadMedia = context.hasFullMediaReadAccess()
                 appWidgetIds.forEach { widgetId ->
                         val views =
                                 RemoteViews(context.packageName, R.layout.memory_widget_layout)
@@ -34,9 +36,9 @@ class EnteMemoryWidgetProvider : HomeWidgetProvider() {
                                                         widgetData.getInt("totalMemories", 0)
                                                 var randomNumber = -1
                                                 var imagePath: String? = null
-                                                if (totalMemories > 0) {
+                                                if (canReadMedia && totalMemories > 0) {
                                                         randomNumber =
-                                                                (0 until totalMemories!!).random()
+                                                                (0 until totalMemories).random()
                                                         imagePath =
                                                                 widgetData.getString(
                                                                         "memory_widget_" +

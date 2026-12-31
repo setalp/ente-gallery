@@ -14,6 +14,11 @@ use super::location_api::LocationIndex;
 use super::ml_db_api::{MlDbError, MlStore};
 use crate::frb_generated::RustAutoOpaque;
 
+#[frb(sync)]
+pub fn is_screenshot_name(name: String) -> bool {
+    memories::is_screenshot_name(&name)
+}
+
 #[frb(mirror(Coordinate))]
 pub struct _Coordinate {
     pub latitude: f64,
@@ -30,12 +35,14 @@ pub struct _LocalDate {
 #[frb(mirror(MemoryFile))]
 pub struct _MemoryFile {
     pub id: i64,
+    pub name: Option<String>,
     pub creation_time: i64,
     pub local_date_time: Option<String>,
-    pub utc_offset_seconds: i32,
+    pub local_time: i64,
     pub collection_id: Option<i64>,
     pub location: Option<Coordinate>,
     pub shared: bool,
+    pub is_video: bool,
 }
 
 #[frb(mirror(MemoriesRequest))]

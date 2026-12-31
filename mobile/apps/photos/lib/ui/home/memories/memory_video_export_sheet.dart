@@ -11,7 +11,6 @@ import "package:photos/models/memories/memory_music_track.dart";
 import "package:photos/service_locator.dart";
 import "package:photos/services/memories/memory_video_exporter.dart";
 import "package:photos/services/memories/memory_video_opening.dart";
-import "package:photos/services/video_preview_service.dart";
 import "package:photos/services/wake_lock_service.dart";
 import "package:photos/ui/viewer/file/thumbnail_widget.dart";
 
@@ -109,7 +108,7 @@ class _MemoryVideoExportSheetState extends State<_MemoryVideoExportSheet> {
       wakeLockFor: WakeLockFor.memoryVideoExport,
     );
     try {
-      await VideoPreviewService.instance.pauseForExport();
+      computeController.blockCompute(blocker: "memory-video-export");
       final video = await _exporter.export(
         files: widget.files,
         musicTrack: widget.musicTrack,
@@ -131,7 +130,7 @@ class _MemoryVideoExportSheetState extends State<_MemoryVideoExportSheet> {
   void _releaseExportGuards() {
     if (!_holdsExportGuards) return;
     _holdsExportGuards = false;
-    VideoPreviewService.instance.resumeAfterExport();
+    computeController.unblockCompute(blocker: "memory-video-export");
     wakeLockService.updateWakeLock(
       enable: false,
       wakeLockFor: WakeLockFor.memoryVideoExport,
@@ -301,7 +300,6 @@ class _MemoryVideoPreviewState extends State<_MemoryVideoPreview> {
           child: ThumbnailWidget(
             widget.files[_index],
             thumbnailSize: thumbnailLargeSize,
-            shouldShowSyncStatus: false,
             shouldShowFavoriteIcon: false,
             shouldShowVideoOverlayIcon: false,
           ),

@@ -1,14 +1,15 @@
 import "package:flutter/material.dart";
 import 'package:photos/models/file/file.dart';
+import "package:photos/models/search/device_album_search_result.dart";
 import "package:photos/models/search/generic_search_result.dart";
 import "package:photos/models/search/search_constants.dart";
 import "package:photos/models/search/search_result.dart";
 import "package:photos/models/search/search_types.dart";
+import "package:photos/ui/device_folders/folders_section.dart";
 import "package:photos/ui/viewer/file/hero_image.dart";
 import 'package:photos/ui/viewer/file/no_thumbnail_widget.dart';
 import 'package:photos/ui/viewer/file/thumbnail_widget.dart';
 import 'package:photos/ui/viewer/people/person_face_widget.dart';
-import "package:photos/ui/viewer/search/contact_avatar_widget.dart";
 
 class SearchThumbnailWidget extends StatefulWidget {
   final EnteFile? file;
@@ -39,6 +40,9 @@ class _SearchThumbnailWidgetState extends State<SearchThumbnailWidget> {
         widget.searchResult?.type() == ResultType.location ||
         widget.searchResult?.type() == ResultType.locationSuggestion;
     final result = widget.searchResult;
+    final folder = result is DeviceAlbumSearchResult
+        ? result.deviceCollection.folder
+        : null;
     final isPerson =
         result is GenericSearchResult && result.type() == ResultType.faces;
     final hasCover =
@@ -64,45 +68,22 @@ class _SearchThumbnailWidgetState extends State<SearchThumbnailWidget> {
         width: widget.size,
         child: ClipRRect(
           borderRadius: BorderRadius.circular(widget.borderRadius),
-          child: widget.file != null
-              ? (widget.searchResult != null &&
-                        widget.searchResult!.type() == ResultType.faces)
-                    ? PersonFaceWidget(
-                        personId: (widget.searchResult as GenericSearchResult)
-                            .params[kPersonParamID],
-                        clusterID: (widget.searchResult as GenericSearchResult)
-                            .params[kClusterParamId],
-                      )
-                    : ThumbnailWidget(widget.file!)
-              : const NoThumbnailWidget(addBorder: false),
+          child: folder != null
+              ? FolderCover(
+                  folder.name,
+                  folder.coverID,
+                  borderRadius: widget.borderRadius,
+                )
+              : widget.file == null
+              ? const NoThumbnailWidget(addBorder: false)
+              : isPerson
+              ? PersonFaceWidget(
+                  personId: result.params[kPersonParamID],
+                  clusterID: result.params[kClusterParamId],
+                )
+              : ThumbnailWidget(widget.file!),
         ),
       ),
-    );
-  }
-}
-
-class ContactSearchThumbnailWidget extends StatelessWidget {
-  final GenericSearchResult searchResult;
-  final String tagPrefix;
-  final double size;
-  final double borderRadius;
-
-  const ContactSearchThumbnailWidget(
-    this.tagPrefix, {
-    required this.searchResult,
-    this.size = 56,
-    this.borderRadius = 12,
-    super.key,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return ContactAvatarWidget(
-      contactUserId: searchResult.params[kContactUserId] as int,
-      email: searchResult.params[kContactEmail] as String,
-      personId: searchResult.params[kPersonParamID] as String?,
-      size: size,
-      borderRadius: borderRadius,
     );
   }
 }

@@ -25,7 +25,6 @@ rusqlite = { workspace = true, default-features = true }
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 
 [dev-dependencies]
-ente-test-support.workspace = true
 mockito.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

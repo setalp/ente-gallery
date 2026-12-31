@@ -1,3 +1,3 @@
-// Local gallery shows photos on the device without requiring an account. It may
-// still use the network for account setup, updates, and model downloads.
+// Keep enum ordinals stable for existing preferences. The gallery always uses
+// localGallery; enteGallery remains only for legacy service compatibility.
 enum AppMode { enteGallery, localGallery }

@@ -27,11 +27,5 @@ abstract interface class MemoriesComputer {
     required bool mlEnabled,
   });
 
-  Future<MemoriesResult> computeAll(
-    DateTime now,
-    MemoriesCache oldCache, {
-    required bool mlEnabled,
-  });
-
   Future<List<SmartMemory>> computeSimple();
 }

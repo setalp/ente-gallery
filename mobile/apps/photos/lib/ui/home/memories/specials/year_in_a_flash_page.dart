@@ -56,7 +56,6 @@ class _YearInAFlashPageState extends State<YearInAFlashPage>
   late final StreamSubscription<MemoriesChangedEvent> _memoriesChanged;
 
   late final List<Memory> _frames = List.of(widget.memory.memories);
-  final Set<Memory> _preloaded = {};
 
   bool get _isRunning =>
       widget.isActive && _isRouteCurrent && _isAppResumed && !_isHeld;
@@ -177,7 +176,6 @@ class _YearInAFlashPageState extends State<YearInAFlashPage>
         _dropRemovedFrames();
         final frame = _nextToLoad;
         if (frame == null) return;
-        _preloadFrom(frame);
         final print = await _decode(_frames[frame]);
         if (!mounted) {
           print?.dispose();
@@ -193,15 +191,6 @@ class _YearInAFlashPageState extends State<YearInAFlashPage>
       }
     } finally {
       _isLoading = false;
-    }
-  }
-
-  void _preloadFrom(int frame) {
-    final window = _frames.skip(frame).take(_bufferedAhead);
-    for (final ahead in window) {
-      if (ahead.file.isRemoteOnlyFile && _preloaded.add(ahead)) {
-        preloadThumbnail(ahead.file);
-      }
     }
   }
 
@@ -267,8 +256,8 @@ class _YearInAFlashPageState extends State<YearInAFlashPage>
   void _deal(int next) {
     final turnsTheMonth =
         _shown < 0 ||
-        wallClockOf(_frames[_shown].file).month !=
-            wallClockOf(_frames[next].file).month;
+        _frames[_shown].file.captureDateTime.month !=
+            _frames[next].file.captureDateTime.month;
     if (turnsTheMonth) tickHaptic();
     setState(() => _shown = next);
     _dropOldPrints();
@@ -310,7 +299,7 @@ class _YearInAFlashPageState extends State<YearInAFlashPage>
     final safePadding = MediaQuery.paddingOf(context);
     final locale = Localizations.localeOf(context).toLanguageTag();
     final shown = _shown < 0 ? null : _frames[_shown];
-    final taken = shown == null ? null : wallClockOf(shown.file);
+    final taken = shown?.file.captureDateTime;
     final month = taken == null
         ? ""
         : DateFormat.MMMM(locale).format(taken).toUpperCase();

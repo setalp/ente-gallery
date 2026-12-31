@@ -71,10 +71,7 @@ class _AppearanceSettingsPageState extends State<AppearanceSettingsPage> {
           title: l10n.gallery,
           icon: HugeIcons.strokeRoundedImage01,
           onTap: () async {
-            await routeToPage(
-              context,
-              const GallerySettingsScreen(fromGalleryLayoutSettingsCTA: false),
-            );
+            await routeToPage(context, const GallerySettingsScreen());
           },
         ),
       ],

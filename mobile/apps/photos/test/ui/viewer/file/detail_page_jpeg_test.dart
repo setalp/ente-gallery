@@ -1,24 +1,27 @@
 import "dart:async";
 import "dart:io";
 
-import "package:dio/dio.dart";
+import "package:ente_components/ente_components.dart" show EntePopupMenuButton;
 import "package:ente_strings/ente_strings.dart";
 import "package:flutter/material.dart";
 import "package:flutter/services.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:image/image.dart" as img;
-import "package:package_info_plus/package_info_plus.dart";
 import "package:photos/core/cache/image_cache.dart";
 import "package:photos/core/cache/thumbnail_in_memory_cache.dart";
 import "package:photos/core/constants.dart";
 import "package:photos/ente_theme_data.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/file/file_type.dart";
+import "package:photos/models/selected_files.dart";
 import "package:photos/service_locator.dart";
 import "package:photos/ui/viewer/album_slideshow/album_slideshow_page.dart";
 import "package:photos/ui/viewer/file/detail_page.dart";
+import "package:photos/ui/viewer/file/details_sheet_pager.dart";
 import "package:photos/ui/viewer/file/image_zoom/image_zoom_viewer.dart";
 import "package:photos/ui/viewer/file/image_zoom/viewer_jpeg_image.dart";
+import "package:photos/ui/viewer/file/video_widget.dart";
+import "package:photos/ui/viewer/file/video_widget_media_kit.dart";
 import "package:shared_preferences/shared_preferences.dart";
 
 void main() {
@@ -31,18 +34,7 @@ void main() {
 
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({});
-    ServiceLocator.instance.init(
-      await SharedPreferences.getInstance(),
-      Dio(),
-      Dio(),
-      Dio(),
-      PackageInfo(
-        appName: "Photos",
-        packageName: "photos",
-        version: "1",
-        buildNumber: "1",
-      ),
-    );
+    ServiceLocator.instance.init(await SharedPreferences.getInstance());
   });
 
   setUp(() {
@@ -53,15 +45,18 @@ void main() {
     for (var id = 0; id < 4; id++) {
       final photo = EnteFile()
         ..localID = "photo-$id"
+        ..modificationTime = id
         ..title = "photo-$id.jpg"
         ..fileType = FileType.image;
       final file = File("${directory.path}/${photo.title}")
         ..writeAsBytesSync(bytes);
-      FileLruCache.put("${photo.tag}falsefalse", file);
+      FileLruCache.put(photo.cacheKey(), file);
       ThumbnailInMemoryLruCache.put(photo, thumbnail, thumbnailSmallSize);
       ThumbnailInMemoryLruCache.put(photo, thumbnail, thumbnailLargeSize);
       files.add(photo);
-      previews.add(ViewerJpegImage.fit(file, viewport));
+      previews.add(
+        ViewerJpegImage.fit(file, viewport, cacheKey: photo.cacheKey()),
+      );
     }
     addTearDown(() {
       FileLruCache.clearAll();
@@ -110,6 +105,121 @@ void main() {
     expect(ready(), isTrue);
   }
 
+  testWidgets("Guest View cannot lock a photo swiped to during verification", (
+    tester,
+  ) async {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel("plugins.flutter.io/local_auth"),
+      (call) async => true,
+    );
+    addTearDown(() => localSettings.setOnGuestView(false));
+    final gate = Completer<void>();
+    var reads = 0;
+    final identities = SelectionIdentities(
+      read: (ids) async {
+        if (++reads == 2) await gate.future;
+        return {for (final id in ids) id: id};
+      },
+    );
+    await openPage(
+      tester,
+      DetailPage(
+        DetailPageConfiguration(
+          files,
+          0,
+          "viewer",
+          guestIdentities: identities,
+        ),
+      ),
+    );
+    await waitFor(tester, () => imageCache.statusForKey(previews[0]).keepAlive);
+    final menu = tester.widget<EntePopupMenuButton<int>>(
+      find.byType(EntePopupMenuButton<int>),
+    );
+    final request = menu.onSelected(6);
+    await tester.pump();
+    expect(reads, 2);
+    final pages = find.byType(PageView);
+    await tester.drag(pages, const Offset(-250, 0));
+    gate.complete();
+    await request;
+    await tester.pumpAndSettle();
+    expect(tester.widget<PageView>(pages).controller!.page, 1);
+    expect(localSettings.isOnGuestView(), isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets("Guest View can swipe past a zoomed photo replaced on resume", (
+    tester,
+  ) async {
+    final tokens = {for (final file in files) file.localID!: file.localID!};
+    final selection = SelectedFiles(
+      identities: SelectionIdentities(
+        read: (ids) async => {for (final id in ids) id: tokens[id]!},
+      ),
+    )..selectAll(files.toSet());
+    final guest = selection.identities!.copy();
+    await guest.verify(files);
+    selection.clearAll(fireEvent: false);
+    await localSettings.setOnGuestView(true);
+    addTearDown(() => localSettings.setOnGuestView(false));
+    await openPage(
+      tester,
+      DetailPage(
+        DetailPageConfiguration(files, 0, "guest_view", guestIdentities: guest),
+      ),
+    );
+    await waitFor(tester, () => imageCache.statusForKey(previews[0]).keepAlive);
+    expect(imageCache.statusForKey(previews[1]).untracked, isTrue);
+
+    final viewer = find.byType(ImageZoomViewer);
+    await tester.tap(viewer);
+    await tester.pump(const Duration(milliseconds: 40));
+    await tester.tap(viewer);
+    await tester.pumpAndSettle();
+    expect(tester.widget<ImageZoomViewer>(viewer).controller!.isZoomed, isTrue);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tokens[files.first.localID!] = "replacement";
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
+    expect(viewer, findsNothing);
+
+    tokens[files[1].localID!] = "different";
+    final pages = find.byType(PageView);
+    await tester.drag(pages, const Offset(-250, 0));
+    await tester.pumpAndSettle();
+    expect(tester.widget<PageView>(pages).controller!.page, 1);
+    expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
+    expect(imageCache.statusForKey(previews[1]).untracked, isTrue);
+    expect(localSettings.isOnGuestView(), isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets("a copy saved after leaving Guest View can be edited again", (
+    tester,
+  ) async {
+    final originals = files.skip(1).toList();
+    final guest = SelectionIdentities(
+      read: (ids) async => {for (final id in ids) id: id},
+    )..add(originals);
+    final config = DetailPageConfiguration(
+      originals,
+      0,
+      "guest_view",
+      guestIdentities: guest,
+    );
+    // After authentication the editor opens the copy at the original index.
+    await localSettings.setOnGuestView(false);
+    await openPage(tester, DetailPage(config.copyWith(files: files)));
+    final pager = tester.widget<DetailsSheetPager>(
+      find.byType(DetailsSheetPager),
+    );
+    expect(await pager.identities!.canView(files.first), isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets("swiping between JPEGs reuses their fitted previews", (
     tester,
   ) async {
@@ -126,7 +236,9 @@ void main() {
     expect(imageCache.statusForKey(previews.last).untracked, isTrue);
     expect(
       previews.every(
-        (preview) => imageCache.statusForKey(FileImage(preview.file)).untracked,
+        (preview) => imageCache
+            .statusForKey(ViewerFileImage(preview.file, preview.cacheKey))
+            .untracked,
       ),
       isTrue,
     );
@@ -140,7 +252,10 @@ void main() {
           () => imageCache.statusForKey(previews.last).keepAlive,
         );
         final center = tester.getCenter(viewer);
-        final detail = FileImage(previews[index].file);
+        final detail = ViewerFileImage(
+          previews[index].file,
+          previews[index].cacheKey,
+        );
         Future<void> pinch({required bool returnToFit}) async {
           final left = await tester.startGesture(center - const Offset(40, 0));
           final right = await tester.startGesture(center + const Offset(40, 0));
@@ -181,7 +296,13 @@ void main() {
           .take(3)
           .every(
             (preview) => imageCache
-                .statusForKey(ViewerJpegImage.fit(preview.file, landscape))
+                .statusForKey(
+                  ViewerJpegImage.fit(
+                    preview.file,
+                    landscape,
+                    cacheKey: preview.cacheKey,
+                  ),
+                )
                 .keepAlive,
           ),
     );
@@ -196,7 +317,7 @@ void main() {
     final viewer = find.byType(ImageZoomViewer).hitTestable();
     ImageZoomViewer visible() => tester.widget<ImageZoomViewer>(viewer);
     await waitFor(tester, () => visible().imageProvider == previews[1]);
-    final detail = FileImage(previews[1].file);
+    final detail = ViewerFileImage(previews[1].file, previews[1].cacheKey);
     final center = tester.getCenter(viewer);
     final left = await tester.startGesture(center - const Offset(40, 0));
     final right = await tester.startGesture(center + const Offset(40, 0));
@@ -216,6 +337,40 @@ void main() {
     expect(visible().controller!.isZoomed, isTrue);
     expect(visible().imageProvider, detail);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets("missing video lets Memories advance after local fallback", (
+    tester,
+  ) async {
+    final video = EnteFile()
+      ..generatedID = 1
+      ..title = "missing.mp4"
+      ..fileType = FileType.video;
+    ThumbnailInMemoryLruCache.put(video, thumbnail, thumbnailSmallSize);
+    final durations = <int>[];
+    await openPage(
+      tester,
+      VideoWidget(
+        video,
+        tagPrefix: "memory",
+        isGuestView: true,
+        isActive: true,
+        isFromMemories: true,
+        onFinalFileLoad: ({required memoryDuration}) =>
+            durations.add(memoryDuration),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(durations, [1]);
+    final player = find.byType(VideoWidgetMediaKit);
+    expect(tester.widget<VideoWidgetMediaKit>(player).isGuestView, isTrue);
+    final drag = find
+        .descendant(of: player, matching: find.byType(GestureDetector))
+        .first;
+    expect(tester.widget<GestureDetector>(drag).onVerticalDragUpdate, isNull);
+    expect(find.text("This video is unavailable."), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
   });
 
   testWidgets("JPEG neighbors warm when a video page settles", (tester) async {

@@ -1,23 +1,22 @@
-import "dart:async" show unawaited;
+import "dart:async" show Timer, unawaited;
 
 import "package:flutter/foundation.dart";
 import "package:logging/logging.dart";
 import "package:photos/core/cache/lru_map.dart";
 import "package:photos/db/files_db.dart";
-import "package:photos/db/ml/base.dart";
 import "package:photos/db/ml/clip_vector_db.dart";
 import "package:photos/db/ml/db.dart";
-import "package:photos/db/ml/rust_db.dart";
-import "package:photos/db/offline_files_db.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/service_locator.dart";
-import "package:photos/services/collections_service.dart";
-import "package:photos/services/machine_learning/ml_computer.dart";
+import "package:photos/services/machine_learning/ml_exceptions.dart";
+import "package:photos/services/machine_learning/ml_model_download_service.dart";
 import "package:photos/services/machine_learning/semantic_search/clip_similarity_scan.dart";
 import "package:photos/services/machine_learning/semantic_search/query_result.dart";
+import "package:photos/services/machine_learning/webgpu_execution_policy.dart";
 import "package:photos/services/search_service.dart";
 import "package:photos/src/rust/api/ml_db_api.dart" as rust;
-import "package:shared_preferences/shared_preferences.dart";
+import "package:photos/src/rust/api/ml_indexing_api.dart" as rust_ml;
+import "package:synchronized/synchronized.dart";
 
 class SemanticSearchService {
   static final _logger = Logger("SemanticSearchService");
@@ -28,13 +27,16 @@ class SemanticSearchService {
 
   final LRUMap<String, List<double>> _queryEmbeddingCache = LRUMap(20);
   static const kMinimumSimilarityThreshold = 0.175;
-  IMLDataDB<int> get _mlDataDB =>
-      isLocalGalleryMode ? MLDataDB.localGalleryInstance : MLDataDB.instance;
-  ClipVectorDB get _vectorDB => isLocalGalleryMode
-      ? ClipVectorDB.localGalleryInstance
-      : ClipVectorDB.instance;
+  MLDataDB get _mlDataDB => MLDataDB.localGalleryInstance;
+  ClipVectorDB get _vectorDB => ClipVectorDB.instance;
 
   bool _textModelIsLoaded = false;
+  Future<void>? _textModelLoad;
+  Future<void>? _textModelRelease;
+  Timer? _textModelUnloadTimer;
+  int _pendingTextEncodes = 0;
+  final _textEncodeLock = Lock();
+  static const _textModelIdleTimeout = Duration(minutes: 2);
 
   static const Duration _vectorDbMigrationDelay = Duration(seconds: 10);
   Future<void>? _prepareVectorDbFuture;
@@ -45,13 +47,14 @@ class SemanticSearchService {
   Future<void> init() async {
     if (!hasGrantedMLConsent) return;
 
-    unawaited(_scheduleWarmup(delayTextModelLoad: true));
+    unawaited(_prepareVectorDbForSearch());
   }
 
   Future<void> prepareForInteractiveSearch() async {
     if (!hasGrantedMLConsent) return;
 
-    await _scheduleWarmup(delayTextModelLoad: false);
+    unawaited(_prepareVectorDbForSearch());
+    await _loadTextModel();
   }
 
   bool isMagicSearchEnabledAndReady() {
@@ -63,22 +66,12 @@ class SemanticSearchService {
     return _prepareVectorDbFuture!;
   }
 
-  Future<void> _scheduleWarmup({required bool delayTextModelLoad}) async {
-    unawaited(_prepareVectorDbForSearch());
-
-    if (_textModelIsLoaded) {
-      return;
-    }
-
-    await _loadTextModel(delay: delayTextModelLoad);
-  }
-
   Future<void> _prepareVectorDbForSearchInternal() async {
     try {
-      if (!flagService.hasGrantedMLConsent) return;
+      if (!hasGrantedMLConsent) return;
       if (!await _vectorDB.isReady()) {
         await Future.delayed(_vectorDbMigrationDelay);
-        if (!flagService.hasGrantedMLConsent) return;
+        if (!hasGrantedMLConsent) return;
         await _mlDataDB.checkMigrateFillClipVectorDB();
       }
       if (await _vectorDB.isReady()) {
@@ -94,12 +87,8 @@ class SemanticSearchService {
   // Use only for interactive search. Concurrent calls all resolve with the
   // latest query's results.
   Future<(String, List<EnteFile>)> searchScreenQuery(String query) async {
+    if (hasGrantedMLConsent) await _loadTextModel();
     if (!isMagicSearchEnabledAndReady()) {
-      if (flagService.internalUser) {
-        _logger.info(
-          "ML global consent: $hasGrantedMLConsent, loaded: $_textModelIsLoaded ",
-        );
-      }
       return (query, <EnteFile>[]);
     }
     if (_searchScreenRequest != null) {
@@ -128,13 +117,6 @@ class SemanticSearchService {
     return searchScreenQuery(newQuery);
   }
 
-  Future<void> clearIndexes() async {
-    await _mlDataDB.deleteClipIndexes();
-    final preferences = await SharedPreferences.getInstance();
-    await preferences.remove("sync_time_embeddings_v3");
-    _logger.info("Indexes cleared");
-  }
-
   Future<List<EnteFile>> getMatchingFiles(
     String query, {
     double? similarityThreshold,
@@ -153,95 +135,26 @@ class SemanticSearchService {
 
     final minimumSimilarity =
         similarityThreshold ?? kMinimumSimilarityThreshold;
+    // An indexing run can acknowledge pending edits during the search.
+    final pending = await FilesDB.instance.pendingEditIds();
     final similarityResults = await _getSimilarities(
       {query: textEmbedding},
       minimumSimilarityMap: {query: minimumSimilarity},
     );
     final queryResults = similarityResults[query] ?? <QueryResult>[];
-    final Map<int, double> fileIDToScoreMap = {};
-    for (final result in queryResults) {
-      fileIDToScoreMap[result.id] = result.score;
-    }
-
-    if (isLocalGalleryMode) {
-      return _getLocalGalleryMatchingFiles(
-        queryResults,
-        fileIDToScoreMap,
-        showThreshold,
-      );
-    }
-
-    final filesMap = await FilesDB.instance.getFileIDToFileFromIDs(
-      queryResults.map((e) => e.id).toList(),
+    final files = await SearchService.instance.getSemanticMatches(
+      queryResults.map((e) => e.id).where((id) => !pending.contains(id)),
     );
-
-    final ignoredCollections = CollectionsService.instance
-        .getHiddenCollectionIds();
-
-    final deletedEntries = <int>[];
     final results = <EnteFile>[];
-
+    // A missing match may be on an unmounted volume or outside current access.
     for (final result in queryResults) {
-      final file = filesMap[result.id];
-      if (file != null && !ignoredCollections.contains(file.collectionID)) {
+      final file = files[result.id];
+      if (file != null) {
         if (showThreshold) {
-          file.debugCaption =
-              "${fileIDToScoreMap[result.id]?.toStringAsFixed(3)}";
+          file.debugCaption = result.score.toStringAsFixed(3);
         }
         results.add(file);
       }
-
-      if (file == null) {
-        deletedEntries.add(result.id);
-      }
-    }
-
-    _logger.info(results.length.toString() + " results");
-
-    if (deletedEntries.isNotEmpty) {
-      unawaited(_mlDataDB.deleteClipEmbeddings(deletedEntries));
-    }
-
-    return results;
-  }
-
-  Future<List<EnteFile>> _getLocalGalleryMatchingFiles(
-    List<QueryResult> queryResults,
-    Map<int, double> fileIDToScoreMap,
-    bool showThreshold,
-  ) async {
-    final localIdMap = await OfflineFilesDB.instance.getLocalIdsForIntIds(
-      queryResults.map((e) => e.id),
-    );
-    final allFiles = await SearchService.instance.getAllFilesForSearch();
-    final ignoredCollections = CollectionsService.instance
-        .getHiddenCollectionIds();
-    final localIdToFile = <String, EnteFile>{};
-    for (final file in allFiles) {
-      final localId = file.localID;
-      if (localId != null) {
-        localIdToFile[localId] = file;
-      }
-    }
-
-    final results = <EnteFile>[];
-    final deletedEntries = <int>[];
-    for (final result in queryResults) {
-      final localId = localIdMap[result.id];
-      final file = localId != null ? localIdToFile[localId] : null;
-      if (file != null && !ignoredCollections.contains(file.collectionID)) {
-        if (showThreshold) {
-          file.debugCaption =
-              "${fileIDToScoreMap[result.id]?.toStringAsFixed(3)}";
-        }
-        results.add(file);
-      } else {
-        deletedEntries.add(result.id);
-      }
-    }
-
-    if (deletedEntries.isNotEmpty) {
-      unawaited(_mlDataDB.deleteClipEmbeddings(deletedEntries));
     }
 
     return results;
@@ -250,11 +163,9 @@ class SemanticSearchService {
   Future<Map<String, List<int>>> getMatchingFileIDsForCommonQueries(
     Map<String, double> queryToScore,
   ) async {
-    final mlDataDB = isLocalGalleryMode
-        ? RustMLDataDB.localGalleryInstance
-        : RustMLDataDB.instance;
     final queries = queryToScore.keys.toList(growable: false);
-    final matches = await (await mlDataDB.store).discoverMatches(
+    final pending = await FilesDB.instance.pendingEditIds();
+    final matches = await (await _mlDataDB.store).discoverMatches(
       queries: [
         for (final query in queries)
           rust.DiscoverQuery(
@@ -265,20 +176,59 @@ class SemanticSearchService {
     );
     return {
       for (final (index, query) in queries.indexed)
-        query: matches[index].inner.toList(),
+        query: matches[index].inner
+            .where((id) => !pending.contains(id))
+            .toList(),
     };
   }
 
-  Future<void> _loadTextModel({bool delay = false}) async {
+  Future<void> _loadTextModel() {
+    if (_textModelIsLoaded) {
+      _scheduleTextModelUnload();
+      return Future.value();
+    }
+    _textModelUnloadTimer?.cancel();
+    return _textModelLoad ??= _loadTextModelOnce().whenComplete(
+      () => _textModelLoad = null,
+    );
+  }
+
+  Future<void> _loadTextModelOnce() async {
     _logger.info("Initializing ClipText");
     try {
-      if (delay) await Future.delayed(const Duration(seconds: 5));
-      await MLComputer.instance.warmUpClipTextEncoder();
+      await _textModelRelease;
+      await _encodeText("warm up text encoder");
       _textModelIsLoaded = true;
+      _scheduleTextModelUnload();
+      _logger.info("Clip text model loaded");
     } catch (e, s) {
       _logger.severe("Clip text loading failed", e, s);
     }
-    _logger.info("Clip text model loaded");
+  }
+
+  void _scheduleTextModelUnload() {
+    _textModelUnloadTimer?.cancel();
+    _textModelUnloadTimer = _pendingTextEncodes == 0
+        ? Timer(_textModelIdleTimeout, _unloadTextModel)
+        : null;
+  }
+
+  void _unloadTextModel() {
+    _textModelUnloadTimer = null;
+    if (!_textModelIsLoaded) return;
+    _textModelIsLoaded = false;
+    _textModelRelease = _releaseTextModel().whenComplete(
+      () => _textModelRelease = null,
+    );
+  }
+
+  Future<void> _releaseTextModel() async {
+    try {
+      await rust_ml.releaseClipTextModel();
+      _logger.info("Released clip text model");
+    } catch (e, s) {
+      _logger.warning("Could not release clip text model", e, s);
+    }
   }
 
   Future<List<double>> _getTextEmbedding(String query) async {
@@ -287,9 +237,59 @@ class SemanticSearchService {
     if (cachedResult != null) {
       return cachedResult;
     }
-    final textEmbedding = await MLComputer.instance.runClipText(query);
-    _queryEmbeddingCache.put(query, textEmbedding);
-    return textEmbedding;
+    _pendingTextEncodes++;
+    _textModelUnloadTimer?.cancel();
+    try {
+      final textEmbedding = await _encodeText(query);
+      _textModelIsLoaded = true;
+      _queryEmbeddingCache.put(query, textEmbedding);
+      return textEmbedding;
+    } finally {
+      _pendingTextEncodes--;
+      if (_textModelIsLoaded) _scheduleTextModelUnload();
+    }
+  }
+
+  Future<List<double>> _encodeText(String text) async {
+    try {
+      final assetsDir = await MLModelDownloadService.instance
+          .ensureClipTextDownloaded();
+      final enableWebGpu = await webGpuExecutionPolicy.isEligible();
+      return await _textEncodeLock.synchronized(
+        () => _runClipText(text, assetsDir, enableWebGpu),
+      );
+    } on ModelDownloadNetworkException catch (e, s) {
+      _logger.warning(
+        "Could not run clip text because model is unavailable",
+        e,
+        s,
+      );
+      rethrow;
+    } on RustCorruptModelException catch (e) {
+      _logger.severe("Rust ML reported a corrupt model at ${e.modelPath}");
+      rethrow;
+    } catch (e, s) {
+      _logger.severe("Could not run clip text", e, s);
+      rethrow;
+    }
+  }
+
+  Future<List<double>> _runClipText(
+    String text,
+    String assetsDir,
+    bool enableWebGpu,
+  ) async {
+    await rust_ml.setMlExecutionConfig(enableWebgpu: enableWebGpu);
+    try {
+      final result = await rust_ml.runClipTextRust(
+        req: rust_ml.RunClipTextRequest(text: text, assetsDir: assetsDir),
+      );
+      return List<double>.from(result.embedding, growable: false);
+    } on rust_ml.RustMlError_CorruptModel catch (e) {
+      throw RustCorruptModelException(e.message);
+    } on rust_ml.RustMlError_ModelDownloadNetwork catch (e) {
+      throw ModelDownloadNetworkException(e.message);
+    }
   }
 
   Future<Map<String, List<QueryResult>>> _getSimilarities(
@@ -353,7 +353,7 @@ class SemanticSearchService {
   }
 
   Future<bool> _canUseVectorDbForSearch() async {
-    if (!flagService.hasGrantedMLConsent) return false;
+    if (!hasGrantedMLConsent) return false;
     if (await _vectorDB.isReady()) return true;
     // Keep interactive search responsive: prepare/migrate in the background and
     // immediately fall back to a full similarity scan for this request.

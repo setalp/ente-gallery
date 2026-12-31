@@ -1,31 +1,24 @@
 import "dart:async";
 import "dart:io";
 
-import "package:ente_pip/ente_pip.dart";
+import "package:ente_photos_platform/ente_photos_platform.dart";
 import "package:ente_pure_utils/ente_pure_utils.dart";
 import "package:ente_strings/ente_strings.dart";
+import "package:ente_ui/components/loading_widget.dart";
 import "package:flutter/material.dart";
 import "package:logging/logging.dart";
 import "package:native_video_player/native_video_player.dart";
 import "package:photos/core/constants.dart";
 import "package:photos/core/event_bus.dart";
-import "package:photos/events/guest_view_event.dart";
 import "package:photos/events/pause_video_event.dart";
 import "package:photos/events/resume_video_event.dart";
 import "package:photos/events/seekbar_triggered_event.dart";
-import "package:photos/events/stream_switched_event.dart";
 import "package:photos/events/use_media_kit_for_video.dart";
 import "package:photos/events/video_mute_changed_event.dart";
-import "package:photos/models/file/extensions/file_props.dart";
 import "package:photos/models/file/file.dart";
-import "package:photos/models/preview/playlist_data.dart";
-import 'package:photos/module/download/download_error.dart';
 import "package:photos/module/download/file.dart";
-import "package:photos/module/download/progressive_video_stream.dart";
-import "package:photos/module/download/task.dart";
 import "package:photos/module/metadata/video.dart";
 import "package:photos/service_locator.dart";
-import "package:photos/services/files_service.dart";
 import "package:photos/services/wake_lock_service.dart";
 import "package:photos/states/detail_page_state.dart";
 import "package:photos/theme/colors.dart";
@@ -38,10 +31,9 @@ import "package:photos/ui/viewer/file/pip/pip_session.dart";
 import "package:photos/ui/viewer/file/thumbnail_widget.dart";
 import "package:photos/ui/viewer/file/video_control/gallery_video_controls.dart";
 import "package:photos/ui/viewer/file/video_double_tap_seek.dart";
-import "package:photos/ui/viewer/file/video_download_progress_indicator.dart";
 import "package:photos/ui/viewer/file/video_seek_controller.dart";
 import "package:photos/ui/viewer/file/zoomable_video_viewer.dart";
-import "package:photos/utils/dialog_util.dart";
+import "package:photos/utils/gallery_entry_policy.dart";
 import "package:video_player/video_player.dart" as vp;
 import "package:visibility_detector/visibility_detector.dart";
 
@@ -50,11 +42,10 @@ class VideoWidgetNative extends StatefulWidget {
   final String? tagPrefix;
   final FullScreenRequestCallback? playbackCallback;
   final Function(bool)? shouldDisableScroll;
+  final bool isGuestView;
   final bool isFromMemories;
   final bool isActive;
   final bool? isAudioMutedOverride;
-  final PlaylistData? playlistData;
-  final bool selectedPreview;
   final ValueNotifier<double> playbackSpeed;
   final Function({required int memoryDuration})? onFinalFileLoad;
   final VideoPipController? pipController;
@@ -64,13 +55,12 @@ class VideoWidgetNative extends StatefulWidget {
     this.tagPrefix,
     this.playbackCallback,
     this.shouldDisableScroll,
+    required this.isGuestView,
     this.isFromMemories = false,
     required this.isActive,
     this.isAudioMutedOverride,
     super.key,
-    this.playlistData,
     this.onFinalFileLoad,
-    required this.selectedPreview,
     required this.playbackSpeed,
     this.pipController,
   });
@@ -82,12 +72,9 @@ class VideoWidgetNative extends StatefulWidget {
 class _VideoWidgetNativeState extends State<VideoWidgetNative>
     with WidgetsBindingObserver {
   final Logger _logger = Logger("VideoWidgetNative");
-  final _progressNotifier = ValueNotifier<double?>(null);
   late StreamSubscription<PauseVideoEvent> pauseVideoSubscription;
   late StreamSubscription<ResumeVideoEvent> resumeVideoSubscription;
   StreamSubscription<VideoMuteChangedEvent>? _muteSubscription;
-  bool _isGuestView = false;
-  late final StreamSubscription<GuestViewEvent> _guestViewEventSubscription;
   NativeVideoPlayerController? _controller;
   String? _filePath;
   String? duration;
@@ -103,18 +90,11 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
   late final VideoSeekController _seekController;
   final _debouncer = Debouncer(const Duration(milliseconds: 2000));
   StreamSubscription<PlaybackEvent>? _subscription;
-  StreamSubscription<StreamSwitchedEvent>? _streamSwitchedSubscription;
-  StreamSubscription<DownloadTask>? downloadTaskSubscription;
-  ProgressiveVideoStream? _progressive;
-  Future<void>? _progressiveCleanup;
-  int _videoLoad = 0;
-  int _nativePlayerVersion = 0;
-  String? _loadedProgressiveUrl;
-  bool get _isProgressiveSource =>
-      _filePath?.startsWith('http://127.0.0.1:') ?? false;
   final _transformationController = TransformationController();
   bool _isZooming = false;
   OverlayEntry? _longPressSpeedIndicatorEntry;
+
+  bool get _canPlay => mounted && widget.isActive && canPlayVideo(context);
 
   @override
   void initState() {
@@ -145,11 +125,7 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
     _seekController.addListener(_syncSeekInteraction);
     WidgetsBinding.instance.addObserver(this);
 
-    if (widget.selectedPreview) {
-      loadPreview();
-    } else {
-      loadOriginal();
-    }
+    loadOriginal();
 
     pauseVideoSubscription = Bus.instance.on<PauseVideoEvent>().listen((event) {
       if (event.fileTag != null && event.fileTag != widget.file.tag) return;
@@ -158,7 +134,7 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
     resumeVideoSubscription = Bus.instance.on<ResumeVideoEvent>().listen((
       event,
     ) {
-      if (widget.isActive) _controller?.play();
+      if (_canPlay) _controller?.play();
     });
     if (!widget.isFromMemories) {
       _muteSubscription = Bus.instance.on<VideoMuteChangedEvent>().listen((
@@ -169,36 +145,6 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
         await controller.setVolume(event.isMuted ? 0.0 : 1.0);
       });
     }
-    _guestViewEventSubscription = Bus.instance.on<GuestViewEvent>().listen((
-      event,
-    ) {
-      if (!mounted) return;
-      setState(() {
-        _isGuestView = event.isGuestView;
-      });
-    });
-    _streamSwitchedSubscription = Bus.instance.on<StreamSwitchedEvent>().listen(
-      (event) {
-        if (event.fileTag != widget.file.tag ||
-            event.type != PlayerType.nativeVideoPlayer) {
-          return;
-        }
-        if (event.selectedPreview) {
-          loadPreview(update: true);
-        } else {
-          loadOriginal(update: true);
-        }
-      },
-    );
-
-    if (widget.file.isUploaded) {
-      downloadTaskSubscription = downloadManager
-          .watchDownload(widget.file.uploadedFileID!)
-          .listen((event) {
-            _progressNotifier.value = event.progress;
-          });
-    }
-
     wakeLockService.updateWakeLock(
       enable: true,
       wakeLockFor: WakeLockFor.videoPlayback,
@@ -224,8 +170,7 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
     if (oldWidget.isAudioMutedOverride != widget.isAudioMutedOverride) {
       unawaited(_applyVolume());
     }
-    if (oldWidget.pipController != widget.pipController ||
-        oldWidget.selectedPreview != widget.selectedPreview) {
+    if (oldWidget.pipController != widget.pipController) {
       oldWidget.pipController?.clear(this);
       _publishPipState();
     }
@@ -240,11 +185,8 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
     }
     final videoSource = VideoSource(
       path: _filePath!,
-      type: _isProgressiveSource
-          ? VideoSourceType.network
-          : VideoSourceType.file,
+      type: VideoSourceType.file,
     );
-    _loadedProgressiveUrl = _isProgressiveSource ? _filePath : null;
     await _controller?.loadVideo(videoSource);
     await _applyVolume();
     await _controller?.setPlaybackSpeed(widget.playbackSpeed.value);
@@ -253,76 +195,16 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
     Bus.instance.fire(SeekbarTriggeredEvent(position: 0));
   }
 
-  void loadPreview({bool update = false}) async {
-    final generation = ++_videoLoad;
-    final cleanup = _disposeProgressive();
-    if (cleanup != null) {
-      await cleanup;
-      if (!mounted || generation != _videoLoad) {
-        return;
-      }
-    }
-    final previewPath = widget.playlistData?.preview.path;
-    if (previewPath == null) {
-      loadOriginal(update: true);
+  void loadOriginal() async {
+    final file = await getFile(widget.file, isOrigin: true);
+    if (!mounted) return;
+    if (file == null || !isLocalGalleryMediaSource(file.path)) {
+      _onError("No accessible local video path");
       return;
     }
-    _setFilePathForNativePlayer(previewPath, update);
-
-    await setVideoSource();
-  }
-
-  void loadOriginal({bool update = false}) async {
-    final generation = ++_videoLoad;
-    final cleanup = _disposeProgressive();
-    if (cleanup != null) {
-      await cleanup;
-      if (!mounted || generation != _videoLoad) {
-        return;
-      }
-    }
-    setState(() => _filePath = null);
-    if (widget.file.isRemoteOnlyFile) {
-      _loadNetworkVideo(update);
-      _setFileSizeIfNull();
-    } else if (widget.file.isSharedMediaToAppSandbox) {
-      final localFile = File(getSharedMediaFilePath(widget.file));
-      if (localFile.existsSync()) {
-        _setFilePathForNativePlayer(localFile.path, update);
-      } else if (widget.file.uploadedFileID != null) {
-        _loadNetworkVideo(update);
-      }
-    } else {
-      await widget.file.getAsset.then((asset) async {
-        // Android trash assets may report that they do not exist.
-        final exists = await asset?.exists ?? false;
-        if (!mounted || generation != _videoLoad) {
-          return;
-        }
-        if (asset == null || !(exists || widget.file.isDeviceTrash)) {
-          if (widget.file.uploadedFileID != null) {
-            _loadNetworkVideo(update);
-          }
-        } else {
-          // ignore: unawaited_futures
-          getFile(widget.file, isOrigin: true).then((file) {
-            if (!mounted || generation != _videoLoad) {
-              return;
-            }
-            if (file == null) {
-              _loadNetworkVideo(update);
-              return;
-            }
-            _setFilePathForNativePlayer(file.path, update);
-            if (Platform.isIOS) {
-              _useTemporaryCopy(file.path);
-            }
-          });
-        }
-      });
-    }
-    if (update && mounted && generation == _videoLoad) {
-      await setVideoSource();
+    _setFilePathForNativePlayer(file.path);
+    if (Platform.isIOS) {
+      _useTemporaryCopy(file.path);
     }
   }
 
@@ -337,19 +219,11 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
 
   @override
   void dispose() {
-    _videoLoad++;
-    _progressive?.dispose().ignore();
-    _progressive = null;
     _longPressSpeedIndicatorEntry?.remove();
     widget.playbackSpeed.removeListener(_onPlaybackSpeedChanged);
     _subscription?.cancel();
     _controller?.stop().ignore();
     _controller?.dispose();
-    if (downloadTaskSubscription != null) {
-      downloadTaskSubscription!.cancel();
-      downloadManager.pause(widget.file.uploadedFileID!).ignore();
-    }
-
     //https://github.com/fluttercandies/flutter_photo_manager/blob/8afba2745ebaac6af8af75de9cbded9157bc2690/README.md#clear-caches
     final temporaryCopy = _temporaryCopy;
     if (temporaryCopy != null) {
@@ -359,13 +233,9 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
     EntePip.removeRestoreHandler(_handlePipRestore);
     _isPlaybackReady.removeListener(_publishPipState);
     widget.pipController?.clear(this);
-    _streamSwitchedSubscription?.cancel();
-    _guestViewEventSubscription.cancel();
     pauseVideoSubscription.cancel();
     resumeVideoSubscription.cancel();
     _muteSubscription?.cancel();
-    removeDownloadCallback(widget.file);
-    _progressNotifier.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _isPlaybackReady.dispose();
     _showControls.dispose();
@@ -425,12 +295,13 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
         },
         child: GestureDetector(
           // During zoom, keep this recognizer out of multi-touch gesture arenas.
-          onVerticalDragUpdate: _isGuestView || _isZooming
+          onVerticalDragUpdate: widget.isGuestView || _isZooming
               ? null
               : (d) {
+                  if (ModalRoute.of(context)?.isCurrent != true) return;
                   if (d.delta.dy > dragSensitivity) {
                     _stopPlaybackBeforeDismiss();
-                    Navigator.of(context).pop();
+                    unawaited(Navigator.maybePop(context));
                   } else if (d.delta.dy < (dragSensitivity * -1)) {
                     showDetailsSheet(context, widget.file);
                   }
@@ -456,7 +327,6 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
                               child: AspectRatio(
                                 aspectRatio: aspectRatio ?? 1,
                                 child: NativeVideoPlayerView(
-                                  key: ValueKey(_nativePlayerVersion),
                                   onViewReady: _initializeController,
                                 ),
                               ),
@@ -511,7 +381,7 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
                               }
                             },
                             onLongPressUp: () {
-                              if (widget.isFromMemories && widget.isActive) {
+                              if (widget.isFromMemories && _canPlay) {
                                 widget.playbackCallback?.call(
                                   true,
                                   FullScreenRequestReason.userInteraction,
@@ -576,13 +446,10 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
     );
   }
 
-  // The viewer's progressive stream server stops when the viewer closes.
   void _publishPipState() {
     final pipController = widget.pipController;
     if (pipController == null || !_isPipSupported) return;
-    if (widget.isFromMemories ||
-        widget.selectedPreview ||
-        _isProgressiveSource) {
+    if (widget.isFromMemories) {
       pipController.clear(this);
       return;
     }
@@ -598,10 +465,17 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
   Future<void> _startPip() async {
     final controller = _controller;
     final path = _filePath;
-    if (controller == null || path == null) return;
+    if (controller == null ||
+        path == null ||
+        !mounted ||
+        !widget.isActive ||
+        !PipSession.canPlay(context)) {
+      return;
+    }
 
     final wasPlaying = controller.playbackStatus == PlaybackStatus.playing;
     PipSession.willStart();
+    final file = widget.file;
     final speed = widget.playbackSpeed.value;
     // Called before any await, so dispose() can't delete the file meanwhile.
     final start = EntePip.start(
@@ -619,21 +493,18 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
       await pause;
       switch (result) {
         case PipStartResult.started:
-          PipSession.started(
-            widget.file,
-            path,
-            isPreview: widget.selectedPreview,
-            speed: speed,
-          );
+          PipSession.started(file, path, speed: speed);
         case PipStartResult.closed:
-          if (mounted && wasPlaying) await _syncPlayback();
+          if (mounted && wasPlaying && PipSession.canPlay(context)) {
+            await _syncPlayback();
+          }
         case PipStartResult.replaced:
           break;
       }
     } catch (e, s) {
       _logger.warning("Could not start picture in picture", e, s);
       await pause;
-      if (!mounted) return;
+      if (!mounted || !PipSession.canPlay(context)) return;
       showShortToast(context, context.strings.couldNotStartPictureInPicture);
       if (wasPlaying) await _syncPlayback();
     }
@@ -679,10 +550,7 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
 
       await setVideoSource();
     } catch (e) {
-      _logger.severe(
-        "Error initializing native video player controller for file gen id: ${widget.file.generatedID}",
-        e,
-      );
+      _onError(e.toString());
     }
   }
 
@@ -778,25 +646,15 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
   }
 
   void _onError(String errorMessage) {
-    if (_loadedProgressiveUrl != null) {
-      if (_progressive?.url == _loadedProgressiveUrl) {
-        _progressive?.playbackFailed();
-      }
-      return;
-    }
     _logger.severe(
       "Error in native video player controller for file gen id: ${widget.file.generatedID}",
     );
     _logger.severe(errorMessage);
-    Bus.instance.fire(UseMediaKitForVideo());
+    if (mounted) Bus.instance.fire(UseMediaKitForVideo(widget.file.tag));
   }
 
   Future<void> _onPlaybackReady() async {
     if (_isPlaybackReady.value) return;
-    if (_loadedProgressiveUrl != null &&
-        _progressive?.url != _loadedProgressiveUrl) {
-      return;
-    }
     await _applyVolume();
     await _controller?.setPlaybackSpeed(widget.playbackSpeed.value);
     final pipResume = _pipResume;
@@ -813,7 +671,9 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
     _pipResume = null;
     try {
       await _controller?.seekTo(resume.position);
-      await (resume.isPlaying ? _syncPlayback() : _controller?.pause());
+      await (resume.isPlaying && mounted && PipSession.canPlay(context)
+          ? _syncPlayback()
+          : _controller?.pause());
     } catch (e) {
       _logger.info("Could not continue from picture in picture: $e");
     }
@@ -825,7 +685,7 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
     _seekController.reset(duration: _seekController.duration);
     _debouncer.cancelDebounceTimer();
     await _controller?.stop();
-    if (widget.isActive && localSettings.shouldLoopVideo()) {
+    if (_canPlay && localSettings.shouldLoopVideo()) {
       Bus.instance.fire(SeekbarTriggeredEvent(position: 0));
       await _controller?.play();
     }
@@ -845,136 +705,10 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
   Future<void> _syncPlayback() async {
     final controller = _controller;
     if (controller == null) return;
-    if (widget.isActive && _pipResume == null) {
+    if (_canPlay && _pipResume == null) {
       await controller.play();
     } else {
       await controller.pause();
-    }
-  }
-
-  Future<void>? _disposeProgressive() {
-    final stream = _progressive;
-    _progressive = null;
-    if (stream == null) {
-      return _progressiveCleanup;
-    }
-    return _progressiveCleanup = (_controller?.stop() ?? Future<void>.value())
-        .catchError((Object _) {})
-        .whenComplete(stream.dispose);
-  }
-
-  void _loadNetworkVideo(bool update) {
-    if (flagService.progressiveOriginalVideoPlayback &&
-        widget.file.hasDimensions &&
-        (widget.file.duration ?? 0) > 0) {
-      unawaited(_loadProgressively(update));
-    } else {
-      _loadNetworkVideoFully(update);
-    }
-  }
-
-  Future<void> _loadProgressively(bool update) async {
-    final generation = _videoLoad;
-    bool isCurrent() => mounted && generation == _videoLoad;
-    final stream = ProgressiveVideoStream(
-      widget.file,
-      onProgress: (count, total) {
-        if (isCurrent()) {
-          _progressNotifier.value = count / total;
-        }
-      },
-    );
-    _progressive = stream;
-    try {
-      final url = await stream.open();
-      if (!isCurrent()) {
-        return;
-      }
-      if (url != null) {
-        _setFilePathForNativePlayer(url, update);
-        await stream.failure;
-        return;
-      }
-    } catch (error) {
-      if (isCurrent()) {
-        _logger.info('Progressive playback unavailable (${error.runtimeType})');
-      }
-    }
-    if (!isCurrent()) {
-      return;
-    }
-    _isPlaybackReady.value = false;
-    await _disposeProgressive();
-    if (!isCurrent()) {
-      return;
-    }
-    if (Platform.isIOS && stream.url != null) {
-      _debouncer.cancelDebounceTimer();
-      unawaited(_subscription?.cancel());
-      _subscription = null;
-      _controller?.dispose();
-      _controller = null;
-      _isSeeking.removeListener(_seekListener);
-      setState(() {
-        _filePath = null;
-        _nativePlayerVersion++;
-      });
-    }
-    _loadNetworkVideoFully(
-      update || stream.url != null,
-      generation: generation,
-    );
-  }
-
-  void _loadNetworkVideoFully(bool update, {int? generation}) {
-    bool isCurrent() =>
-        mounted && (generation == null || generation == _videoLoad);
-    getFileFromServer(
-          widget.file,
-          throwOnDecryptionFailure: true,
-          progressCallback: (count, total) {
-            if (!isCurrent()) {
-              return;
-            }
-            _progressNotifier.value = count / (widget.file.fileSize ?? total);
-            if (_progressNotifier.value == 1) {
-              if (mounted) {
-                showShortToast(context, context.strings.decryptingVideo);
-              }
-            }
-          },
-        )
-        .then((file) {
-          if (file != null && isCurrent()) {
-            _setFilePathForNativePlayer(file.path, update);
-          }
-        })
-        .onError((error, stackTrace) {
-          if (!mounted || !isCurrent()) {
-            return;
-          }
-          if (error is DownloadDecryptionError) {
-            showDownloadDecryptionFailedDialog(context: context);
-          } else {
-            showErrorDialog(
-              context,
-              context.strings.error,
-              context.strings.failedToDownloadVideo,
-            );
-          }
-        });
-  }
-
-  void _setFileSizeIfNull() {
-    if (widget.file.fileSize == null && widget.file.canEditMetaInfo) {
-      FilesService.instance.getFileSize(widget.file.uploadedFileID!).then((
-        value,
-      ) {
-        widget.file.fileSize = value;
-        if (mounted) {
-          setState(() {});
-        }
-      });
     }
   }
 
@@ -1016,11 +750,10 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
               color: Colors.black.withValues(alpha: 0.3),
               border: Border.all(color: strokeFaintDark, width: 1),
             ),
-            child: ValueListenableBuilder(
-              valueListenable: _progressNotifier,
-              builder: (BuildContext context, double? progress, _) {
-                return VideoDownloadProgressIndicator(progress: progress);
-              },
+            child: const EnteLoadingWidget(
+              size: 32,
+              color: fillBaseDark,
+              padding: 0,
             ),
           ),
         ),
@@ -1037,7 +770,7 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
     );
   }
 
-  void _setFilePathForNativePlayer(String url, bool update) {
+  void _setFilePathForNativePlayer(String url) {
     if (!mounted) return;
     _isPlaybackReady.value = false;
     setState(() {
@@ -1048,10 +781,6 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
       if (!mounted) return;
       setState(() {});
     });
-
-    if (update) {
-      setVideoSource();
-    }
   }
 
   void _useTemporaryCopy(String path) {
@@ -1063,25 +792,8 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
   }
 
   Future<void> _setAspectRatioFromVideoProps() async {
-    if (_isProgressiveSource) {
-      aspectRatio = widget.file.width / widget.file.height;
-      duration = secondsToDuration(widget.file.duration!);
-      return;
-    }
     if (aspectRatio != null && duration != null) return;
 
-    if (widget.playlistData != null && widget.selectedPreview) {
-      aspectRatio = widget.playlistData!.width! / widget.playlistData!.height!;
-      if (duration == "0:00" || duration == null) {
-        if ((widget.file.duration ?? 0) > 0) {
-          duration = secondsToDuration(widget.file.duration!);
-        } else if (widget.playlistData!.durationInSeconds != null) {
-          duration = secondsToDuration(widget.playlistData!.durationInSeconds!);
-        }
-      }
-      _logger.info("Getting aspect ratio from preview video");
-      return;
-    }
     if (Platform.isIOS) {
       // FFprobe can crash on some iOS media; use AVPlayer metadata instead.
       if (widget.file.hasDimensions) {

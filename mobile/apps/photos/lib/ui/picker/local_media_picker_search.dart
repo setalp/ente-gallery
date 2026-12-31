@@ -1,11 +1,13 @@
-import "package:collection/collection.dart";
 import "package:logging/logging.dart";
 import "package:photo_manager/photo_manager.dart";
 import "package:photos/models/device_collection.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/search/device_album_search_result.dart";
+import "package:photos/models/search/generic_search_result.dart";
 import "package:photos/models/search/search_types.dart";
 import "package:photos/module/metadata/local_file.dart";
+import "package:photos/services/search_query_service.dart";
+import "package:photos/services/sync/import/local_assets.dart";
 import "package:photos/ui/device_picker/device_media_library.dart";
 import "package:photos/ui/device_picker/device_picker_controller.dart";
 
@@ -98,13 +100,38 @@ Future<void> resolveLocalSearchFiles(
   if (indexed.isEmpty) return;
   final access = model.permission;
   try {
-    final assets = await accessiblePickerAssets(model, indexed.keys, isCurrent);
-    if (!isCurrent()) return;
-    for (final entry in indexed.entries) {
-      final asset = assets[entry.key];
-      eligible[entry.key] = asset == null
-          ? null
-          : devicePickerFileFromAsset('', asset, entry.value);
+    var pending = {
+      for (final file in indexed.entries)
+        file.key: model.mediaRevision(file.key) ?? file.value.mediaRevision,
+    };
+    // A rename can occur between PhotoManager's title and the revision read.
+    // Retry only changed rows once, omitting any that keep changing.
+    for (var attempt = 0; attempt < 2 && pending.isNotEmpty; attempt++) {
+      final assets = await accessiblePickerAssets(
+        model,
+        pending.keys,
+        isCurrent,
+      );
+      if (!isCurrent()) return;
+      final displayed = await pickerAssets(assets.values);
+      if (!isCurrent()) return;
+      final changed = <String, int>{};
+      for (final id in pending.keys) {
+        final item = displayed[id];
+        if (item?.revision case final revision? when revision != pending[id]) {
+          changed[id] = revision;
+          continue;
+        }
+        eligible[id] = item == null
+            ? null
+            : devicePickerFileFromAsset(
+                '',
+                item.asset,
+                indexed[id],
+                revision: item.revision,
+              );
+      }
+      pending = changed;
     }
   } catch (error, stack) {
     final permission = await model.library.permission(request: false);
@@ -113,9 +140,29 @@ Future<void> resolveLocalSearchFiles(
   }
 }
 
-bool _matchesType(AssetEntity asset, RequestType requestType) =>
-    (asset.type == AssetType.image && requestType.containsImage()) ||
-    (asset.type == AssetType.video && requestType.containsVideo());
+// Different providers may match the same ID for different revisions.
+List<EnteFile> localPickerMatches(
+  GenericSearchResult result,
+  Map<String, EnteFile?> eligible,
+) {
+  final isFile = result.type() == ResultType.file;
+  final name =
+      isFile &&
+          !result.name().startsWith(SearchQueryService.localFileIDsSearchPrefix)
+      ? RegExp(result.name(), caseSensitive: false)
+      : null;
+  final matches = <String, EnteFile>{};
+  for (final indexed in result.resultFiles()) {
+    final file = eligible[indexed.localID];
+    if (file == null) continue;
+    if (isFile
+        ? name == null || name.hasMatch(file.displayName)
+        : matchesPickerRevision(indexed, file)) {
+      matches[indexed.localID!] = file;
+    }
+  }
+  return matches.values.toList();
+}
 
 Future<Map<String, AssetEntity>> accessiblePickerAssets(
   DevicePickerController model,
@@ -123,22 +170,14 @@ Future<Map<String, AssetEntity>> accessiblePickerAssets(
   bool Function() isCurrent,
 ) async {
   final recent = model.recentAlbum;
-  final matches = <String, AssetEntity>{};
-  if (!model.hasAccess || recent == null) return matches;
-  for (final chunk in ids.map(int.tryParse).nonNulls.slices(256)) {
-    final matching = recent.copyWith(
-      filterOption: CustomFilter.sql(
-        where: "${CustomColumns.android.id} IN (${chunk.join(",")})",
-        orderBy: [OrderByItem.asc(CustomColumns.android.id)],
-      ),
-    );
-    final assets = await model.library.readFirstPage(matching, chunk.length);
-    if (!isCurrent()) return {};
-    for (final asset in assets) {
-      if (_matchesType(asset, recent.type)) {
-        matches[asset.id] = asset;
-      }
-    }
-  }
-  return matches;
+  if (!model.hasAccess || recent == null) return {};
+  return loadLocalAssetsById(
+    ids,
+    type: recent.type,
+    isCurrent: isCurrent,
+    read: (filter, size) => model.library.readFirstPage(
+      recent.copyWith(filterOption: filter),
+      size,
+    ),
+  );
 }

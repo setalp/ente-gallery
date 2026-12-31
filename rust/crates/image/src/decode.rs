@@ -71,8 +71,18 @@ impl DecodedDynamicImage {
         self,
         orient: impl FnOnce(DynamicImage, Option<Orientation>) -> DynamicImage,
     ) -> DecodedImage {
+        self.into_oriented_rgb_with(false, orient)
+    }
+
+    fn into_oriented_rgb_with(
+        self,
+        composite_white: bool,
+        orient: impl FnOnce(DynamicImage, Option<Orientation>) -> DynamicImage,
+    ) -> DecodedImage {
         let (image, orientation) = self.into_srgb();
-        let image = if image.color().bytes_per_pixel() > 3 {
+        let image = if composite_white && image.color().has_alpha() {
+            composite_onto_white(image)
+        } else if image.color().bytes_per_pixel() > 3 {
             DynamicImage::ImageRgb8(image.into_rgb8())
         } else {
             image
@@ -88,11 +98,41 @@ impl DecodedDynamicImage {
     }
 }
 
+fn composite_onto_white(image: DynamicImage) -> DynamicImage {
+    let rgba = image.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    let mut rgb = image::RgbImage::new(width, height);
+    for (src, dst) in rgba.pixels().zip(rgb.pixels_mut()) {
+        let a = u32::from(src[3]);
+        let bg = 255 * (255 - a) + 127;
+        dst[0] = ((u32::from(src[0]) * a + bg) / 255) as u8;
+        dst[1] = ((u32::from(src[1]) * a + bg) / 255) as u8;
+        dst[2] = ((u32::from(src[2]) * a + bg) / 255) as u8;
+    }
+    DynamicImage::ImageRgb8(rgb)
+}
+
 pub fn decode_image_from_path(image_path: &str) -> ImageResult<DecodedImage> {
+    decode_image_from_path_with(Path::new(image_path), false)
+}
+
+pub fn decode_image_from_path_on_white(image_path: &Path) -> ImageResult<DecodedImage> {
+    decode_image_from_path_with(image_path, true)
+}
+
+fn decode_image_from_path_with(
+    image_path: &Path,
+    composite_white: bool,
+) -> ImageResult<DecodedImage> {
     init_image_decoders();
 
     let reader = ImageReader::open(image_path)
-        .map_err(|e| ImageError::Decode(format!("failed to open image file '{image_path}': {e}")))?
+        .map_err(|e| {
+            ImageError::Decode(format!(
+                "failed to open image file '{}': {e}",
+                image_path.display()
+            ))
+        })?
         .with_guessed_format()
         .map_err(|e| ImageError::Decode(format!("failed to guess image format: {e}")))?;
     let guessed_format = reader.format();
@@ -101,7 +141,8 @@ pub fn decode_image_from_path(image_path: &str) -> ImageResult<DecodedImage> {
         Ok(decoded) => Ok(decoded),
         Err(primary_error) if should_attempt_tiff_fallback(guessed_format) => {
             log::warn!(
-                "image crate TIFF decode failed for '{image_path}': {primary_error}. Retrying with tiff crate fallback"
+                "image crate TIFF decode failed for '{}': {primary_error}. Retrying with tiff crate fallback",
+                image_path.display()
             );
 
             match decode_with_tiff_crate(image_path) {
@@ -112,9 +153,11 @@ pub fn decode_image_from_path(image_path: &str) -> ImageResult<DecodedImage> {
         Err(other) => Err(other.into()),
     }?;
 
-    Ok(decoded.into_oriented_rgb(|image, orientation| {
-        orient_decoded_image(image, image_path, guessed_format, orientation)
-    }))
+    Ok(
+        decoded.into_oriented_rgb_with(composite_white, |image, orientation| {
+            orient_decoded_image(image, image_path, guessed_format, orientation)
+        }),
+    )
 }
 
 pub fn decode_image_from_bytes(image_bytes: &[u8]) -> ImageResult<DecodedImage> {
@@ -153,12 +196,23 @@ fn tiff_fallback_failure(
     if matches!(primary_error, ImageError::TooLarge(_)) {
         return primary_error;
     }
-    let ImageError::Decode(fallback_message) = fallback_error else {
+    if matches!(fallback_error, ImageError::TooLarge(_)) {
         return fallback_error;
+    }
+    let unsupported = matches!(primary_error, ImageError::Unsupported(_))
+        || matches!(fallback_error, ImageError::Unsupported(_));
+    let fallback_message = match fallback_error {
+        ImageError::Decode(message) | ImageError::Unsupported(message) => message,
+        other => return other,
     };
-    ImageError::Decode(format!(
+    let combined = format!(
         "failed to decode TIFF with image crate: {primary_message}; fallback with tiff crate also failed: {fallback_message}"
-    ))
+    );
+    if unsupported {
+        ImageError::Unsupported(combined)
+    } else {
+        ImageError::Decode(combined)
+    }
 }
 
 fn decode_reader_with_image_crate<R>(
@@ -203,10 +257,14 @@ fn should_attempt_tiff_fallback(format: Option<ImageFormat>) -> bool {
     matches!(format, Some(ImageFormat::Tiff))
 }
 
-fn decode_with_tiff_crate(image_path: &str) -> ImageResult<DecodedDynamicImage> {
-    let file = File::open(image_path)
-        .map_err(|e| ImageError::Decode(format!("failed to open TIFF file '{image_path}': {e}")))?;
-    decode_tiff(BufReader::new(file), image_path)
+fn decode_with_tiff_crate(image_path: &Path) -> ImageResult<DecodedDynamicImage> {
+    let file = File::open(image_path).map_err(|e| {
+        ImageError::Decode(format!(
+            "failed to open TIFF file '{}': {e}",
+            image_path.display()
+        ))
+    })?;
+    decode_tiff(BufReader::new(file), &image_path.display().to_string())
 }
 
 fn decode_tiff_from_bytes(image_bytes: &[u8]) -> ImageResult<DecodedDynamicImage> {
@@ -215,14 +273,14 @@ fn decode_tiff_from_bytes(image_bytes: &[u8]) -> ImageResult<DecodedDynamicImage
 
 fn decode_tiff<R: Read + Seek>(reader: R, source: &str) -> ImageResult<DecodedDynamicImage> {
     let mut decoder = TiffDecoder::new(reader)
-        .map_err(|e| ImageError::Decode(format!("failed to initialize TIFF decoder: {e}")))?;
+        .map_err(|e| tiff_stage_error("failed to initialize TIFF decoder", e))?;
     let (width, height) = decoder
         .dimensions()
-        .map_err(|e| ImageError::Decode(format!("failed to read TIFF dimensions: {e}")))?;
+        .map_err(|e| tiff_stage_error("failed to read TIFF dimensions", e))?;
     ensure_within_decode_pixel_cap(width, height)?;
     let color_type = decoder
         .colortype()
-        .map_err(|e| ImageError::Decode(format!("failed to read TIFF color type: {e}")))?;
+        .map_err(|e| tiff_stage_error("failed to read TIFF color type", e))?;
     let icc_profile = decoder.get_tag_u8_vec(TiffTag::IccProfile).ok();
     let orientation = decoder
         .find_tag_unsigned::<u16>(TiffTag::Orientation)
@@ -230,7 +288,9 @@ fn decode_tiff<R: Read + Seek>(reader: R, source: &str) -> ImageResult<DecodedDy
         .flatten()
         .and_then(|value| u8::try_from(value).ok())
         .and_then(Orientation::from_exif);
-    let decoded = decoder.read_image().map_err(tiff_decode_error)?;
+    let decoded = decoder
+        .read_image()
+        .map_err(|e| tiff_stage_error("failed to decode TIFF image data", e))?;
 
     Ok(DecodedDynamicImage {
         image: dynamic_image_from_tiff(source, width, height, color_type, decoded)?,
@@ -239,13 +299,16 @@ fn decode_tiff<R: Read + Seek>(reader: R, source: &str) -> ImageResult<DecodedDy
     })
 }
 
-fn tiff_decode_error(error: tiff::TiffError) -> ImageError {
-    if matches!(error, tiff::TiffError::LimitsExceeded) {
-        return ImageError::TooLarge(image::ImageError::Limits(
+fn tiff_stage_error(stage: &str, error: tiff::TiffError) -> ImageError {
+    match error {
+        tiff::TiffError::LimitsExceeded => ImageError::TooLarge(image::ImageError::Limits(
             image::error::LimitError::from_kind(image::error::LimitErrorKind::InsufficientMemory),
-        ));
+        )),
+        tiff::TiffError::UnsupportedError(_) => {
+            ImageError::Unsupported(format!("{stage}: {error}"))
+        }
+        other => ImageError::Decode(format!("{stage}: {other}")),
     }
-    ImageError::Decode(format!("failed to decode TIFF image data: {error}"))
 }
 
 fn dynamic_image_from_tiff(
@@ -296,7 +359,7 @@ fn dynamic_image_from_tiff(
                 .ok_or_else(|| tiff_buffer_mismatch_error(source, width, height, "RGBA(16)"))?;
             Ok(DynamicImage::ImageRgba16(image))
         }
-        (observed_color_type, observed_result_type) => Err(ImageError::Decode(format!(
+        (observed_color_type, observed_result_type) => Err(ImageError::Unsupported(format!(
             "unsupported TIFF pixel format for '{source}': color_type={observed_color_type:?}, sample_type={}",
             tiff_result_type_name(&observed_result_type)
         ))),
@@ -378,15 +441,15 @@ fn init_image_decoders() {
 
 fn orient_decoded_image(
     image: DynamicImage,
-    image_path: &str,
+    image_path: &Path,
     format: Option<ImageFormat>,
     decoder_orientation: Option<Orientation>,
 ) -> DynamicImage {
-    let path = Path::new(image_path);
-    if format.is_none() && path_extension_is_heif(path) {
-        return apply_heif_exif_orientation_hint(image, path);
+    if format.is_none() && (path_extension_is_heif(image_path) || file_looks_like_heif(image_path))
+    {
+        return apply_heif_exif_orientation_hint(image, image_path);
     }
-    if file_looks_like_jxl(path) {
+    if file_looks_like_jxl(image_path) {
         return image;
     }
 
@@ -447,7 +510,7 @@ fn apply_heif_exif_orientation_hint_from_bytes(
     image
 }
 
-fn apply_standard_exif_orientation(image: DynamicImage, image_path: &str) -> DynamicImage {
+fn apply_standard_exif_orientation(image: DynamicImage, image_path: &Path) -> DynamicImage {
     match read_exif_orientation_from_path(image_path) {
         Some(orientation) => apply_exif_orientation_dynamic(image, orientation),
         None => image,
@@ -465,7 +528,7 @@ fn apply_standard_exif_orientation_from_bytes(
     }
 }
 
-fn read_exif_orientation_from_path(image_path: &str) -> Option<u8> {
+fn read_exif_orientation_from_path(image_path: &Path) -> Option<u8> {
     let file = File::open(image_path).ok()?;
     read_exif_orientation(&mut BufReader::new(file))
 }
@@ -485,6 +548,14 @@ fn bytes_look_like_jxl(image_bytes: &[u8]) -> bool {
 }
 
 fn file_looks_like_jxl(path: &Path) -> bool {
+    file_matches_signature(path, bytes_look_like_jxl)
+}
+
+fn file_looks_like_heif(path: &Path) -> bool {
+    file_matches_signature(path, bytes_look_like_heif)
+}
+
+fn file_matches_signature(path: &Path, matches_bytes: fn(&[u8]) -> bool) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
     };
@@ -492,7 +563,7 @@ fn file_looks_like_jxl(path: &Path) -> bool {
     if file.take(12).read_to_end(&mut signature).is_err() {
         return false;
     }
-    bytes_look_like_jxl(&signature)
+    matches_bytes(&signature)
 }
 
 fn bytes_look_like_heif(image_bytes: &[u8]) -> bool {
@@ -913,12 +984,8 @@ mod tests {
             std::fs::write(&path, &encoded).unwrap();
 
             let image = decode_bytes_with_image_crate(&encoded).unwrap().image;
-            let from_path = orient_decoded_image(
-                image.clone(),
-                path.to_str().unwrap(),
-                Some(ImageFormat::Png),
-                None,
-            );
+            let from_path =
+                orient_decoded_image(image.clone(), &path, Some(ImageFormat::Png), None);
             let from_bytes = orient_decoded_image_from_bytes(image, &encoded, None);
             for oriented in [from_path, from_bytes] {
                 assert_eq!((oriented.width(), oriented.height()), dimensions);
@@ -1156,6 +1223,58 @@ mod tests {
         assert!(matches!(
             decode_image_from_bytes(&ANIMATED_8192X8192_JXL_PREFIX),
             Err(ImageError::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn decode_image_from_path_on_white_composites_alpha_without_changing_shared_decode() {
+        let rgba: [u8; 12] = [12, 34, 56, 0, 0, 0, 0, 128, 20, 80, 200, 255];
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&rgba, 3, 1, ColorType::Rgba8.into())
+            .unwrap();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temp.path(), &png).unwrap();
+
+        let on_white = super::decode_image_from_path_on_white(temp.path()).unwrap();
+        assert_eq!(on_white.rgb, [255, 255, 255, 127, 127, 127, 20, 80, 200]);
+
+        let shared = decode_image_from_path(temp.path().to_str().unwrap()).unwrap();
+        assert_eq!(shared.rgb, [12, 34, 56, 0, 0, 0, 20, 80, 200]);
+    }
+
+    #[test]
+    fn unsupported_cfa_tiff_returns_unsupported_while_corrupt_jpeg_stays_decode_error() {
+        const CFA_TIFF: [u8; 74] = [
+            0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, // II* + IFD offset 8
+            0x05, 0x00, // 5 IFD entries
+            0x00, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x00, // ImageWidth=1
+            0x01, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x00, // ImageLength=1
+            0x02, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00,
+            0x00, // BitsPerSample=8
+            0x03, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x00, // Compression=1
+            0x06, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x23, 0x80, 0x00,
+            0x00, // Photometric=32803 (CFA)
+            0x00, 0x00, 0x00, 0x00, // next IFD = 0
+        ];
+        assert!(matches!(
+            decode_image_from_bytes(&CFA_TIFF),
+            Err(ImageError::Unsupported(_))
+        ));
+
+        const CORRUPT_JPEG: [u8; 6] = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02];
+        assert!(matches!(
+            decode_image_from_bytes(&CORRUPT_JPEG),
+            Err(ImageError::Decode(_))
+        ));
+
+        let empty = tempfile::NamedTempFile::new().unwrap();
+        assert!(matches!(
+            decode_image_from_path(empty.path().to_str().unwrap()),
+            Err(ImageError::Decode(_))
         ));
     }
 }

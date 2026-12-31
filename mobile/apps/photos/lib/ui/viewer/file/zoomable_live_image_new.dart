@@ -8,26 +8,26 @@ import 'package:logging/logging.dart';
 import "package:media_kit/media_kit.dart";
 import "package:media_kit_video/media_kit_video.dart";
 import "package:path_provider/path_provider.dart";
-import "package:photos/core/event_bus.dart";
-import "package:photos/events/guest_view_event.dart";
 import "package:photos/models/file/extensions/file_props.dart";
 import 'package:photos/models/file/file.dart';
-import "package:photos/models/metadata/file_magic.dart";
 import 'package:photos/module/download/file.dart';
-import "package:photos/services/file_magic_service.dart";
 import "package:photos/src/rust/api/motion_photo_api.dart";
 import "package:photos/states/detail_page_state.dart";
 import 'package:photos/ui/notification/toast.dart';
+import "package:photos/ui/viewer/file/details_sheet_pager.dart";
 import "package:photos/ui/viewer/file/file_viewer_image_page_readiness.dart";
 import "package:photos/ui/viewer/file/live_image_long_press_router.dart";
 import "package:photos/ui/viewer/file/qr_code_detection_helper.dart";
+import "package:photos/ui/viewer/file/video_control/gallery_video_controls.dart";
 import 'package:photos/ui/viewer/file/zoomable_image.dart';
+import "package:photos/utils/gallery_entry_policy.dart";
 
 class ZoomableLiveImageNew extends StatefulWidget {
   final EnteFile enteFile;
   final Function(bool)? shouldDisableScroll;
   final String? tagPrefix;
   final Decoration? backgroundDecoration;
+  final bool isGuestView;
   final bool isFromMemories;
   final Function({required int memoryDuration})? onFinalFileLoad;
   final ValueChanged<File>? onFinalImageLoaded;
@@ -44,6 +44,7 @@ class ZoomableLiveImageNew extends StatefulWidget {
     this.shouldDisableScroll,
     required this.tagPrefix,
     this.backgroundDecoration,
+    required this.isGuestView,
     this.isFromMemories = false,
     this.onFinalFileLoad,
     this.onFinalImageLoaded,
@@ -70,9 +71,6 @@ class _ZoomableLiveImageNewState extends State<ZoomableLiveImageNew>
   late final _player = Player();
   VideoController? _videoController;
 
-  bool isGuestView = false;
-  late final StreamSubscription<GuestViewEvent> _guestViewEventSubscription;
-
   @override
   void initState() {
     super.initState();
@@ -85,13 +83,6 @@ class _ZoomableLiveImageNewState extends State<ZoomableLiveImageNew>
     _logger.info(
       'initState for ${_enteFile.generatedID} with tag ${_enteFile.tag} and name ${_enteFile.displayName}',
     );
-    _guestViewEventSubscription = Bus.instance.on<GuestViewEvent>().listen((
-      event,
-    ) {
-      setState(() {
-        isGuestView = event.isGuestView;
-      });
-    });
   }
 
   bool _isPositionInQrRegion(Offset localPosition) {
@@ -155,7 +146,7 @@ class _ZoomableLiveImageNewState extends State<ZoomableLiveImageNew>
   }
 
   void _playOrLoadVideo() {
-    if (!_showVideo) return;
+    if (!_showVideo || !mounted || !canPlayVideo(context)) return;
     if (_videoController == null) {
       unawaited(_loadLiveVideo());
       return;
@@ -204,7 +195,7 @@ class _ZoomableLiveImageNewState extends State<ZoomableLiveImageNew>
       tagPrefix: widget.tagPrefix,
       shouldDisableScroll: widget.shouldDisableScroll,
       backgroundDecoration: widget.backgroundDecoration,
-      isGuestView: isGuestView,
+      isGuestView: widget.isGuestView,
       isFromMemories: widget.isFromMemories,
       onFinalFileLoad: widget.onFinalFileLoad,
       onFinalImageLoaded: widget.onFinalImageLoaded,
@@ -253,7 +244,6 @@ class _ZoomableLiveImageNewState extends State<ZoomableLiveImageNew>
       _videoController!.player.stop();
       _videoController!.player.dispose();
     }
-    _guestViewEventSubscription.cancel();
     super.dispose();
   }
 
@@ -282,6 +272,13 @@ class _ZoomableLiveImageNewState extends State<ZoomableLiveImageNew>
   }
 
   Future<MotionPhotoAvailability> _loadLiveVideoOnce() async {
+    if (widget.isGuestView) {
+      final identities = DetailsSheetPager.maybeOf(context)?.identities;
+      if (identities != null && !await identities.canView(_enteFile)) {
+        return MotionPhotoAvailability.absent;
+      }
+      if (!mounted) return MotionPhotoAvailability.absent;
+    }
     // Older and desktop uploads can be motion photos without the live-photo
     // file type.
     final _MotionPhotoVideoResult result;
@@ -299,51 +296,22 @@ class _ZoomableLiveImageNewState extends State<ZoomableLiveImageNew>
     if (videoFile != null && videoFile.existsSync()) {
       await _setVideoController(videoFile.path);
     } else if (_enteFile.isLivePhoto) {
-      showShortToast(context, context.strings.downloadFailed);
+      showShortToast(context, context.strings.somethingWentWrong);
     }
     return result.availability;
   }
 
-  Future<File?> _getLivePhotoVideo() async {
-    if (_enteFile.isRemoteOnlyFile &&
-        !(await isFileCached(_enteFile, liveVideo: true))) {
-      if (!mounted) return null;
-      showShortToast(context, context.strings.downloading);
-    }
-
-    File? videoFile = await getFile(widget.enteFile, liveVideo: true)
-        .timeout(const Duration(seconds: 15))
-        .onError((dynamic e, s) {
-          _logger.info("getFile failed ${_enteFile.tag}", e);
-          return null;
-        });
-
-    // FixMe: Here, we are fetching video directly when getFile failed
-    // getFile with liveVideo as true can fail for file with localID when
-    // the live photo was downloaded from remote.
-    if ((videoFile == null || !videoFile.existsSync()) &&
-        _enteFile.uploadedFileID != null) {
-      videoFile = await getFileFromServer(widget.enteFile, liveVideo: true)
-          .timeout(const Duration(seconds: 15))
-          .onError((dynamic e, s) {
-            _logger.info("getRemoteFile failed ${_enteFile.tag}", e);
-            return null;
-          });
-    }
-    return videoFile;
+  Future<File?> _getLivePhotoVideo() {
+    return getFile(
+      widget.enteFile,
+      liveVideo: true,
+    ).timeout(const Duration(seconds: 15)).onError((dynamic e, s) {
+      _logger.info("getFile failed ${_enteFile.tag}", e);
+      return null;
+    });
   }
 
   Future<_MotionPhotoVideoResult> _getMotionPhotoVideo() async {
-    if (_enteFile.isRemoteOnlyFile && !(await isFileCached(_enteFile))) {
-      if (!mounted) {
-        return const _MotionPhotoVideoResult(
-          MotionPhotoAvailability.unknown,
-          null,
-        );
-      }
-      showShortToast(context, context.strings.downloading);
-    }
-
     final File? imageFile =
         await getFile(
           widget.enteFile,
@@ -355,14 +323,6 @@ class _ZoomableLiveImageNewState extends State<ZoomableLiveImageNew>
     if (imageFile != null) {
       final index = await getMotionVideoIndex(filePath: imageFile.path);
       if (index != null) {
-        if (!_enteFile.isMotionPhoto && _enteFile.canEditMetaInfo) {
-          FileMagicService.instance
-              .updatePublicMagicMetadata(
-                [_enteFile],
-                {motionVideoIndexKey: index.start.toInt()},
-              )
-              .ignore();
-        }
         final outputPath = await extractMotionVideoFile(
           filePath: imageFile.path,
           destinationDirectory: (await getTemporaryDirectory()).path,
@@ -378,11 +338,6 @@ class _ZoomableLiveImageNewState extends State<ZoomableLiveImageNew>
           MotionPhotoAvailability.present,
           null,
         );
-      } else if (_enteFile.isMotionPhoto && _enteFile.canEditMetaInfo) {
-        _logger.info('Incorrectly tagged as MP, reset tag ${_enteFile.tag}');
-        FileMagicService.instance
-            .updatePublicMagicMetadata([_enteFile], {motionVideoIndexKey: 0})
-            .ignore();
       }
       return const _MotionPhotoVideoResult(
         MotionPhotoAvailability.absent,
@@ -393,6 +348,7 @@ class _ZoomableLiveImageNewState extends State<ZoomableLiveImageNew>
   }
 
   Future<void> _setVideoController(String url) async {
+    if (!isLocalGalleryMediaSource(url)) return;
     if (!mounted) return;
 
     final controller = VideoController(_player);
@@ -403,7 +359,8 @@ class _ZoomableLiveImageNewState extends State<ZoomableLiveImageNew>
 
     try {
       await _player.setPlaylistMode(PlaylistMode.single);
-      await _player.open(Media(url), play: true);
+      if (!mounted) return;
+      await _player.open(Media(url), play: canPlayVideo(context));
     } catch (e, s) {
       _logger.info(
         "Failed to initialize live photo video ${_enteFile.tag}",
@@ -432,7 +389,7 @@ class _ZoomableLiveImageNewState extends State<ZoomableLiveImageNew>
 
     if (_showVideo) {
       await _player.seek(Duration.zero);
-      await _player.play();
+      if (mounted && canPlayVideo(context)) await _player.play();
     }
 
     if (!mounted || _videoController != controller) return;

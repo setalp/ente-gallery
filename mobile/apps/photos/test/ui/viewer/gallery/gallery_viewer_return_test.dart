@@ -1,22 +1,22 @@
 import "dart:async";
 import "dart:convert";
 
-import "package:dio/dio.dart";
 import "package:ente_components/ente_components.dart";
 import "package:ente_strings/ente_strings.dart";
 import "package:flutter/material.dart";
 import "package:flutter_test/flutter_test.dart";
-import "package:package_info_plus/package_info_plus.dart";
 import "package:photos/app_mode.dart";
 import "package:photos/core/cache/thumbnail_in_memory_cache.dart";
 import "package:photos/core/configuration.dart";
 import "package:photos/core/constants.dart";
 import "package:photos/ente_theme_data.dart";
 import "package:photos/events/files_updated_event.dart";
+import "package:photos/events/local_photos_updated_event.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/file/file_type.dart";
 import "package:photos/models/file_load_result.dart";
 import "package:photos/models/metadata/file_magic.dart";
+import "package:photos/models/selected_files.dart";
 import "package:photos/service_locator.dart";
 import "package:photos/settings/local_settings.dart";
 import "package:photos/ui/viewer/file/detail_page.dart";
@@ -35,18 +35,7 @@ void main() {
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({});
     final preferences = await SharedPreferences.getInstance();
-    ServiceLocator.instance.init(
-      preferences,
-      Dio(),
-      Dio(),
-      Dio(),
-      PackageInfo(
-        appName: "Photos",
-        packageName: "photos",
-        version: "1.0.0",
-        buildNumber: "1",
-      ),
-    );
+    ServiceLocator.instance.init(preferences);
     await localSettings.setAppMode(AppMode.localGallery);
     try {
       await Configuration.instance.init(preferences);
@@ -78,6 +67,8 @@ void main() {
         ThumbnailInMemoryLruCache.put(file, bytes, thumbnailLargeSize);
         ThumbnailInMemoryLruCache.put(file, bytes, thumbnailSmallSize);
       }
+      final selection = SelectedFiles();
+      addTearDown(selection.dispose);
       var latestFiles = files;
       var fileLoads = 0;
       final reloads = StreamController<FilesUpdatedEvent>.broadcast();
@@ -112,6 +103,7 @@ void main() {
                     return FileLoadResult(latestFiles, false);
                   },
                   reloadEvent: reloads.stream,
+                  selectedFiles: selection,
                   tagPrefix: "return_",
                   groupType: GroupType.month,
                   header: const SizedBox(height: 32),
@@ -216,6 +208,17 @@ void main() {
         tester.getTopLeft(firstTile).dy,
         greaterThanOrEqualTo(pinnedHeight),
       );
+      files.first.localID = 'deleted';
+      selection.selectAll({files.first, files.last});
+      reloads.add(
+        LocalPhotosUpdatedEvent(
+          [EnteFile()..localID = 'deleted'],
+          type: EventType.deletedFromDevice,
+          source: 'viewer',
+        ),
+      );
+      await tester.pump();
+      expect(selection.files, {files.last});
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 5));

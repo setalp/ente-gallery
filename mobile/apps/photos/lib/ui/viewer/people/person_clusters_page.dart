@@ -1,12 +1,9 @@
 import "package:ente_pure_utils/ente_pure_utils.dart";
 import "package:ente_strings/ente_strings.dart";
 import "package:ente_ui/components/loading_widget.dart";
-import "package:flutter/cupertino.dart";
 import "package:flutter/material.dart";
 import "package:intl/intl.dart";
 import "package:logging/logging.dart";
-import "package:photos/core/event_bus.dart";
-import "package:photos/events/people_changed_event.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/ml/face/person.dart";
 import "package:photos/services/machine_learning/face_ml/person/person_service.dart";
@@ -17,137 +14,6 @@ import "package:photos/ui/viewer/people/cluster_page.dart";
 import "package:photos/ui/viewer/people/face_thumbnail_squircle.dart";
 import "package:photos/ui/viewer/people/person_face_widget.dart";
 import "package:visibility_detector/visibility_detector.dart";
-
-class PersonClustersPage extends StatefulWidget {
-  final PersonEntity person;
-  const PersonClustersPage(this.person, {super.key});
-
-  @override
-  State<PersonClustersPage> createState() => _PersonClustersPageState();
-}
-
-class _PersonClustersPageState extends State<PersonClustersPage> {
-  final Logger _logger = Logger("_PersonClustersState");
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: Text(widget.person.data.name)),
-      body: FutureBuilder<Map<String, List<EnteFile>>>(
-        future: SearchService.instance.getClusterFilesForPersonID(
-          widget.person.remoteID,
-        ),
-        builder: (context, snapshot) {
-          if (snapshot.hasData) {
-            final clusters = snapshot.data!;
-            final List<String> keys = clusters.keys.toList();
-            keys.sort(
-              (b, a) => clusters[a]!.length.compareTo(clusters[b]!.length),
-            );
-            return ListView.builder(
-              itemCount: keys.length,
-              itemBuilder: (context, index) {
-                final String clusterID = keys[index];
-                final List<EnteFile> files = clusters[clusterID]!;
-                return InkWell(
-                  onTap: () {
-                    routeToPage(
-                      context,
-                      ClusterPage(
-                        files,
-                        personID: widget.person,
-                        clusterID: clusterID,
-                        coverHeroTag: PersonFaceWidget.coverHeroTag(
-                          tagPrefix: "person_clusters",
-                          clusterID: clusterID,
-                        ),
-                        showNamingBanner: false,
-                      ),
-                      useFadeTransition: true,
-                    );
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.all(8.0),
-                    child: Row(
-                      children: <Widget>[
-                        SizedBox(
-                          width: 100,
-                          height: 100,
-                          child: FaceThumbnailSquircleClip(
-                            heroTag: PersonFaceWidget.coverHeroTag(
-                              tagPrefix: "person_clusters",
-                              clusterID: clusterID,
-                            ),
-                            child: files.isNotEmpty
-                                ? PersonFaceWidget(clusterID: clusterID)
-                                : const NoThumbnailWidget(addBorder: false),
-                          ),
-                        ),
-                        const SizedBox(width: 8.0),
-                        Expanded(
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8.0,
-                            ),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: <Widget>[
-                                Text(
-                                  context.strings.photosCount(
-                                    count: files.length,
-                                  ),
-                                  style: getEnteTextTheme(context).body,
-                                ),
-                                (index != 0)
-                                    ? GestureDetector(
-                                        onTap: () async {
-                                          try {
-                                            await PersonService.instance
-                                                .removeClusterToPerson(
-                                                  personID:
-                                                      widget.person.remoteID,
-                                                  clusterID: clusterID,
-                                                );
-                                            _logger.info(
-                                              "Removed cluster $clusterID from person ${widget.person.remoteID}",
-                                            );
-                                            Bus.instance.fire(
-                                              PeopleChangedEvent(),
-                                            );
-                                            setState(() {});
-                                          } catch (e) {
-                                            _logger.severe(
-                                              "removing cluster from person,",
-                                              e,
-                                            );
-                                          }
-                                        },
-                                        child: const Icon(
-                                          CupertinoIcons.minus_circled,
-                                          color: Colors.red,
-                                        ),
-                                      )
-                                    : const SizedBox.shrink(),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              },
-            );
-          } else if (snapshot.hasError) {
-            _logger.warning("Failed to get cluster", snapshot.error);
-            return Center(child: Text(context.strings.error));
-          } else {
-            return const Center(child: CircularProgressIndicator());
-          }
-        },
-      ),
-    );
-  }
-}
 
 class PersonClustersWidget extends StatefulWidget {
   final PersonEntity person;
@@ -161,12 +27,23 @@ class PersonClustersWidget extends StatefulWidget {
 class _PersonClustersWidgetState extends State<PersonClustersWidget> {
   final Logger _logger = Logger("_PersonClustersWidgetState");
 
+  late var _clusters = _loadClusters();
+
+  Future<Map<String, List<EnteFile>>> _loadClusters() =>
+      SearchService.instance.getClusterFilesForPersonID(widget.person.remoteID);
+
+  @override
+  void didUpdateWidget(covariant PersonClustersWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.person.remoteID != oldWidget.person.remoteID) {
+      _clusters = _loadClusters();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<Map<String, List<EnteFile>>>(
-      future: SearchService.instance.getClusterFilesForPersonID(
-        widget.person.remoteID,
-      ),
+      future: _clusters,
       builder: (context, snapshot) {
         if (snapshot.hasData) {
           final clusters = snapshot.data!;
@@ -202,11 +79,13 @@ class _PersonClustersWidgetState extends State<PersonClustersWidget> {
                     files,
                     clusterID,
                     widget.person,
-                    onClusterRemoved: () {
-                      if (mounted) {
-                        setState(() {});
-                      }
-                    },
+                    onClusterRemoved: keys.length == 1
+                        ? null
+                        : () {
+                            if (mounted) {
+                              setState(() => _clusters = _loadClusters());
+                            }
+                          },
                   );
                 },
               );
@@ -227,7 +106,7 @@ class _ClusterWrapperForGird extends StatefulWidget {
   final List<EnteFile> files;
   final String clusterID;
   final PersonEntity person;
-  final VoidCallback onClusterRemoved;
+  final VoidCallback? onClusterRemoved;
 
   const _ClusterWrapperForGird(
     this.files,
@@ -260,9 +139,8 @@ class __ClusterWrapperForGirdState extends State<_ClusterWrapperForGird> {
       _logger.info(
         "Removed cluster ${widget.clusterID} from person ${widget.person.remoteID}",
       );
-      Bus.instance.fire(PeopleChangedEvent());
       if (mounted) {
-        widget.onClusterRemoved();
+        widget.onClusterRemoved?.call();
       }
     } catch (e, s) {
       _logger.severe("removing cluster from person", e, s);
@@ -300,7 +178,6 @@ class __ClusterWrapperForGirdState extends State<_ClusterWrapperForGird> {
                 tagPrefix: "person_clusters",
                 clusterID: widget.clusterID,
               ),
-              showNamingBanner: false,
             ),
             useFadeTransition: true,
           );
@@ -325,38 +202,39 @@ class __ClusterWrapperForGirdState extends State<_ClusterWrapperForGird> {
                               ? PersonFaceWidget(clusterID: widget.clusterID)
                               : const NoThumbnailWidget(addBorder: false),
                         ),
-                        Positioned(
-                          top: -5,
-                          right: -5,
-                          child: AbsorbPointer(
-                            absorbing: _isRemoving,
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: _removeClusterFromPerson,
-                              child: AnimatedOpacity(
-                                duration: const Duration(milliseconds: 150),
-                                opacity: _isRemoving ? 0.5 : 1,
-                                child: Container(
-                                  width: 20,
-                                  height: 20,
-                                  decoration: BoxDecoration(
-                                    color: colorScheme.warning500,
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                      color: colorScheme.backgroundColour,
-                                      width: 2,
+                        if (widget.onClusterRemoved != null)
+                          Positioned(
+                            top: -5,
+                            right: -5,
+                            child: AbsorbPointer(
+                              absorbing: _isRemoving,
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: _removeClusterFromPerson,
+                                child: AnimatedOpacity(
+                                  duration: const Duration(milliseconds: 150),
+                                  opacity: _isRemoving ? 0.5 : 1,
+                                  child: Container(
+                                    width: 20,
+                                    height: 20,
+                                    decoration: BoxDecoration(
+                                      color: colorScheme.warning500,
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: colorScheme.backgroundColour,
+                                        width: 2,
+                                      ),
                                     ),
-                                  ),
-                                  child: Icon(
-                                    Icons.remove,
-                                    size: 12,
-                                    color: colorScheme.backgroundColour,
+                                    child: Icon(
+                                      Icons.remove,
+                                      size: 12,
+                                      color: colorScheme.backgroundColour,
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
                       ],
                     ),
                   ),

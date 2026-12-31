@@ -16,8 +16,9 @@ void main() {
 
       expect(person.name, isEmpty);
       expect(person.isIgnored, isTrue);
-      expect(person.assigned.single.id, "cluster-1");
-      expect(person.assigned.single.faces, {"face-1"});
+      expect(person.assigned, ["cluster-1"]);
+      expect(person.toJson()["assigned"], ["cluster-1"]);
+      expect(PersonData.fromJson(person.toJson()).assigned, person.assigned);
     });
   });
 }

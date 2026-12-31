@@ -2,7 +2,6 @@ import "package:ente_components/ente_components.dart";
 import "package:ente_pure_utils/ente_pure_utils.dart";
 import "package:ente_strings/ente_strings.dart";
 import "package:flutter/material.dart";
-import "package:flutter_svg/flutter_svg.dart";
 import "package:intl/intl.dart";
 import "package:photos/models/search/generic_search_result.dart";
 import "package:photos/models/search/recent_searches.dart";
@@ -11,20 +10,15 @@ import "package:photos/models/search/search_result.dart";
 import "package:photos/models/search/search_types.dart";
 import "package:photos/theme/ente_theme.dart";
 import "package:photos/ui/components/thumbnail_list_item.dart";
-import "package:photos/ui/viewer/search/result/contact_result_page.dart";
+import "package:photos/ui/viewer/location/add_location_sheet.dart";
+import "package:photos/ui/viewer/location/pick_center_point_widget.dart";
 import "package:photos/ui/viewer/search/result/search_result_page.dart";
 import "package:photos/ui/viewer/search/result/search_thumbnail_widget.dart";
 
 class SearchableItemWidget extends StatelessWidget {
   final SearchResult searchResult;
-  final Future<int>? resultCount;
   final Function? onResultTap;
-  const SearchableItemWidget(
-    this.searchResult, {
-    super.key,
-    this.resultCount,
-    this.onResultTap,
-  });
+  const SearchableItemWidget(this.searchResult, {super.key, this.onResultTap});
 
   @override
   Widget build(BuildContext context) {
@@ -34,6 +28,7 @@ class SearchableItemWidget extends StatelessWidget {
     final colors = context.componentColors;
     final colorScheme = getEnteColorScheme(context);
     final result = searchResult;
+    final noOfMemories = result.resultFiles().length;
     final bool isCluster =
         result.type() == ResultType.faces &&
         result is GenericSearchResult &&
@@ -46,36 +41,22 @@ class SearchableItemWidget extends StatelessWidget {
         if (onResultTap != null) {
           onResultTap!();
         } else {
-          if (searchResult.type() == ResultType.shared) {
-            routeToPage(
-              context,
-              ContactResultPage(searchResult, tagPrefix: additionalPrefix),
-            );
-          } else {
-            routeToPage(
-              context,
-              SearchResultPage(searchResult, tagPrefix: additionalPrefix),
-              useFadeTransition:
-                  searchResult.type() == ResultType.location ||
-                  searchResult.type() == ResultType.locationSuggestion,
-            );
-          }
+          routeToPage(
+            context,
+            SearchResultPage(searchResult, tagPrefix: additionalPrefix),
+            useFadeTransition:
+                searchResult.type() == ResultType.location ||
+                searchResult.type() == ResultType.locationSuggestion,
+          );
         }
       },
-      leading: searchResult.type() == ResultType.shared
-          ? ContactSearchThumbnailWidget(
-              heroTagPrefix,
-              searchResult: searchResult as GenericSearchResult,
-              size: ThumbnailListItem.defaultLeadingSize,
-              borderRadius: ThumbnailListItem.defaultLeadingRadius,
-            )
-          : SearchThumbnailWidget(
-              searchResult.previewThumbnail(),
-              heroTagPrefix,
-              searchResult: searchResult,
-              size: ThumbnailListItem.defaultLeadingSize,
-              borderRadius: ThumbnailListItem.defaultLeadingRadius,
-            ),
+      leading: SearchThumbnailWidget(
+        searchResult.previewThumbnail(),
+        heroTagPrefix,
+        searchResult: searchResult,
+        size: ThumbnailListItem.defaultLeadingSize,
+        borderRadius: ThumbnailListItem.defaultLeadingRadius,
+      ),
       title: isCluster
           ? const SizedBox.shrink()
           : Text(
@@ -83,24 +64,16 @@ class SearchableItemWidget extends StatelessWidget {
               style: TextStyles.body.copyWith(color: colors.textBase),
               overflow: TextOverflow.ellipsis,
             ),
-      subtitle: FutureBuilder<int>(
-        future: resultCount ?? Future.value(searchResult.resultFiles().length),
-        builder: (context, snapshot) {
-          if (snapshot.hasData && snapshot.data! > 0) {
-            final noOfMemories = snapshot.data!;
-            return Text(
+      subtitle: noOfMemories == 0
+          ? null
+          : Text(
               context.strings.memoryCount(
                 count: noOfMemories,
                 formattedCount: NumberFormat().format(noOfMemories),
               ),
               style: TextStyles.mini.copyWith(color: colors.textLight),
               overflow: TextOverflow.ellipsis,
-            );
-          } else {
-            return const SizedBox.shrink();
-          }
-        },
-      ),
+            ),
       trailing: Padding(
         padding: const EdgeInsets.only(right: 8),
         child: Icon(
@@ -113,22 +86,20 @@ class SearchableItemWidget extends StatelessWidget {
 }
 
 class SearchableItemPlaceholder extends StatelessWidget {
-  static const _inviteAsset = "assets/invite_contact.svg";
-
-  final SectionType sectionType;
-  const SearchableItemPlaceholder(this.sectionType, {super.key});
+  const SearchableItemPlaceholder({super.key});
 
   @override
   Widget build(BuildContext context) {
-    if (sectionType.isCTAVisible == false) {
-      return const SizedBox.shrink();
-    }
-
     final colorScheme = getEnteColorScheme(context);
     final colors = context.componentColors;
     return ThumbnailListItem(
       backgroundColor: thumbnailListItemBackgroundColor(context),
-      onTap: sectionType.ctaOnTap(context),
+      onTap: () async {
+        final centerPoint = await showPickCenterPointSheet(context);
+        if (centerPoint != null && context.mounted) {
+          await showAddLocationSheet(context, centerPoint);
+        }
+      },
       leading: ClipRRect(
         borderRadius: BorderRadius.circular(
           ThumbnailListItem.defaultLeadingRadius,
@@ -136,17 +107,15 @@ class SearchableItemPlaceholder extends StatelessWidget {
         child: Container(
           color: colorScheme.fillFaint,
           child: Center(
-            child: sectionType == SectionType.contacts
-                ? SvgPicture.asset(_inviteAsset, width: 20, height: 20)
-                : Icon(
-                    sectionType.getCTAIcon(),
-                    color: colorScheme.strokeMuted,
-                  ),
+            child: Icon(
+              Icons.add_location_alt_outlined,
+              color: colorScheme.strokeMuted,
+            ),
           ),
         ),
       ),
       title: Text(
-        sectionType.getCTAText(context),
+        context.strings.addNew,
         style: TextStyles.body.copyWith(color: colors.textBase),
       ),
     );

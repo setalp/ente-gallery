@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::helpers::pair;
+use crate::db;
 
-use super::clusters::file_id_to_cluster_ids;
+use super::clusters::{UPSERT_FACE_CLUSTER, file_id_to_cluster_ids};
 use crate::ml_db::schema::{
     CREATE_CLUSTER_PERSON_TABLE, CREATE_NOT_PERSON_FEEDBACK_TABLE, DELETE_CLUSTER_PERSON,
     DELETE_NOT_PERSON_FEEDBACK,
@@ -15,6 +16,11 @@ const INSERT_CLUSTER_PERSON: &str = r#"
     INSERT INTO cluster_person (person_id, cluster_id)
     VALUES (?, ?)
     ON CONFLICT (person_id, cluster_id) DO NOTHING
+"#;
+const ONLY_PERSON_CLUSTERS: &str = r#"
+    SELECT cluster_id FROM cluster_person WHERE person_id = ?1
+    EXCEPT
+    SELECT cluster_id FROM cluster_person WHERE person_id != ?1
 "#;
 const INSERT_NOT_PERSON_FEEDBACK: &str = r#"
     INSERT INTO not_person_feedback (person_id, cluster_id)
@@ -168,9 +174,100 @@ impl MlDb {
             .map_err(Into::into)
     }
 
+    pub(crate) fn ungroup_person(&self, person_id: &str) -> Result<Vec<String>> {
+        self.write_transaction(|transaction| {
+            let cluster_ids = transaction
+                .prepare_cached(ONLY_PERSON_CLUSTERS)?
+                .query_map([person_id], |row| Ok(row.get(0)?))?
+                .collect::<db::Result<Vec<String>>>()?;
+            for table in [
+                "face_clusters WHERE cluster_id",
+                "cluster_summary WHERE cluster_id",
+                "face_cache WHERE person_or_cluster_id",
+            ] {
+                transaction.execute(
+                    &format!("DELETE FROM {table} IN ({ONLY_PERSON_CLUSTERS})"),
+                    [person_id],
+                )?;
+            }
+            transaction.execute(
+                "DELETE FROM face_cache WHERE person_or_cluster_id = ?",
+                [person_id],
+            )?;
+            transaction.execute(
+                "DELETE FROM cluster_person WHERE person_id = ?",
+                [person_id],
+            )?;
+            transaction.execute(
+                "DELETE FROM not_person_feedback WHERE person_id = ?",
+                [person_id],
+            )?;
+            Ok(cluster_ids)
+        })
+    }
+
     pub fn assign_cluster_to_person(&self, person_id: &str, cluster_id: &str) -> Result<()> {
         self.execute(INSERT_CLUSTER_PERSON, [person_id, cluster_id])?;
         Ok(())
+    }
+
+    pub(crate) fn claim_cluster_for_person(
+        &self,
+        person_id: &str,
+        cluster_id: &str,
+        source_cluster_id: &str,
+        face_id: Option<&str>,
+    ) -> Result<Option<Vec<String>>> {
+        self.write_transaction(|tx| {
+            if tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM cluster_person
+                 WHERE cluster_id = ? AND person_id != ?)",
+                [cluster_id, person_id],
+                |row| Ok(row.get::<_, bool>(0)?),
+            )? {
+                return Ok(None);
+            }
+            let faces = if let Some(face) = face_id {
+                // A detection can still be unclustered, or already split by a pending edit.
+                let Some(current) = tx
+                    .prepare_cached(
+                        "SELECT cluster_id FROM faces LEFT JOIN face_clusters USING (face_id)
+                         WHERE face_id = ?",
+                    )?
+                    .query_optional([face], |row| Ok(row.get::<_, Option<String>>(0)?))?
+                else {
+                    return Ok(None);
+                };
+                if current.as_deref() != Some(cluster_id) {
+                    if current.is_some_and(|id| id != source_cluster_id)
+                        || tx.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM cluster_person WHERE cluster_id = ?)
+                             OR EXISTS (SELECT 1 FROM face_clusters WHERE cluster_id = ?)",
+                            [source_cluster_id, cluster_id],
+                            |row| Ok(row.get::<_, bool>(0)?),
+                        )?
+                    {
+                        return Ok(None);
+                    }
+                    tx.execute(UPSERT_FACE_CLUSTER, [face, cluster_id])?;
+                }
+                vec![face.to_owned()]
+            } else {
+                let faces = tx
+                    .prepare_cached(
+                        "SELECT face_id FROM face_clusters JOIN faces USING (face_id)
+                         WHERE cluster_id = ?",
+                    )?
+                    .query_map([cluster_id], |row| Ok(row.get(0)?))?
+                    .collect::<db::Result<Vec<String>>>()?;
+                if cluster_id != source_cluster_id || faces.is_empty() {
+                    return Ok(None);
+                }
+                faces
+            };
+            tx.execute(INSERT_CLUSTER_PERSON, [person_id, cluster_id])?;
+            Ok(Some(faces))
+        })
     }
 
     pub fn bulk_assign_cluster_to_person_id(

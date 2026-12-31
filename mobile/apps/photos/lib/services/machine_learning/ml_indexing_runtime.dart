@@ -4,7 +4,6 @@ import "package:flutter/foundation.dart" show debugPrint, kDebugMode;
 import "package:logging/logging.dart";
 import "package:photos/models/ml/ml_versions.dart"
     show mlIndexFlagCoreML, mlIndexFlagRuntimeRust, mlIndexFlagWebGPU;
-import "package:photos/service_locator.dart" show flagService, localSettings;
 import "package:photos/services/machine_learning/ml_exceptions.dart";
 import "package:photos/services/machine_learning/ml_model_download_service.dart";
 import "package:photos/services/machine_learning/ml_result.dart";
@@ -13,11 +12,7 @@ import "package:photos/src/rust/api/ml_indexing_api.dart" as rust_ml;
 import "package:photos/utils/ml_util.dart";
 import "package:synchronized/synchronized.dart";
 
-typedef _RuntimeArgs = ({
-  String assetsDir,
-  bool preparePets,
-  bool enableWebGpu,
-});
+typedef _RuntimeArgs = ({String assetsDir, bool enableWebGpu});
 
 class MLIndexingRuntime {
   MLIndexingRuntime._privateConstructor();
@@ -29,7 +24,7 @@ class MLIndexingRuntime {
   final _lock = Lock();
   Timer? _idleReleaseTimer;
   _RuntimeArgs? _runtimeArgs;
-  ({String assetsDir, bool preparePets})? _initializedRuntime;
+  String? _initializedAssetsDir;
   final Set<int> _runtimeFlagCombinations = {};
 
   bool shouldPauseIndexingAndClustering = false;
@@ -52,7 +47,6 @@ class MLIndexingRuntime {
             imagePath: filePath,
             runFaces: instruction.shouldRunFaces,
             runClip: instruction.shouldRunClip,
-            runPets: instruction.shouldRunPets,
             assetsDir: runtimeArgs.assetsDir,
             enableWebGpu: enableWebGpu,
           );
@@ -92,22 +86,17 @@ class MLIndexingRuntime {
       await rust_ml.setMlExecutionConfig(
         enableWebgpu: runtimeArgs.enableWebGpu,
       );
-      final runtime = (
-        assetsDir: runtimeArgs.assetsDir,
-        preparePets: runtimeArgs.preparePets,
-      );
-      if (_initializedRuntime != runtime) {
+      if (_initializedAssetsDir != runtimeArgs.assetsDir) {
         try {
           await rust_ml.initMlRuntime(
             assetsDir: runtimeArgs.assetsDir,
             runFaces: true,
             runClip: true,
-            runPets: runtimeArgs.preparePets,
           );
         } on rust_ml.RustMlError_ModelDownloadNetwork catch (e) {
           throw ModelDownloadNetworkException(e.message);
         }
-        _initializedRuntime = runtime;
+        _initializedAssetsDir = runtimeArgs.assetsDir;
       }
       _runtimeArgs = runtimeArgs;
     });
@@ -124,7 +113,7 @@ class MLIndexingRuntime {
           _logger.warning("Could not release Rust runtime", e, s);
         }
         _runtimeArgs = null;
-        _initializedRuntime = null;
+        _initializedAssetsDir = null;
       });
     } finally {
       _logAndResetRuntimeSummary();
@@ -178,8 +167,6 @@ class MLIndexingRuntime {
   Future<_RuntimeArgs> _buildRuntimeArgs() async {
     return (
       assetsDir: await MLModelDownloadService.instance.getAssetsDirectory(),
-      preparePets:
-          flagService.petEnabled && localSettings.petRecognitionEnabled,
       enableWebGpu: await webGpuExecutionPolicy.isEligible(),
     );
   }

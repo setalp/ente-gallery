@@ -78,6 +78,12 @@ pub async fn open_location_index(asset_root: String) -> Result<LocationIndex, Lo
     ))
 }
 
+pub fn open_cached_location_index(
+    asset_root: String,
+) -> Result<Option<LocationIndex>, LocationError> {
+    Ok(ente_photos::location::LocationIndex::open_cached(asset_root)?.map(LocationIndex))
+}
+
 impl LocationIndex {
     pub fn cities(&self) -> Vec<LocationCity> {
         self.0.cities().into_iter().map(Into::into).collect()

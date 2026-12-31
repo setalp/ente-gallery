@@ -5,6 +5,7 @@ import "package:intl/intl.dart";
 import "package:logging/logging.dart";
 import "package:photos/locale.dart";
 import "package:photos/models/base_location.dart";
+import "package:photos/models/file/local_date_time.dart";
 import "package:photos/models/memories/memories_cache.dart";
 import "package:photos/models/memories/smart_memory.dart";
 import "package:photos/service_locator.dart";
@@ -15,29 +16,6 @@ class SmartMemoriesService {
   final _logger = Logger("SmartMemoriesService");
 
   SmartMemoriesService();
-
-  Future<MemoriesResult> calcAllSmartMemories(
-    DateTime now,
-    MemoriesCache oldCache, {
-    required bool mlEnabled,
-  }) async {
-    try {
-      final TimeLogger t = TimeLogger(context: "calcAllSmartMemories");
-      final memoriesResult = await memoriesComputer.computeAll(
-        now,
-        oldCache,
-        mlEnabled: mlEnabled,
-      );
-      final local = await getLocale();
-      final languageCode = local?.languageCode ?? "en";
-      final s = await LanguageService.locals;
-      _logger.info('get locale and S $t');
-      return await _finalizeMemoriesResult(memoriesResult, s, languageCode, t);
-    } catch (e, s) {
-      _logger.severe("Error calculating smart memories", e, s);
-      return _fallbackAfterCalculationError();
-    }
-  }
 
   Future<({MemoriesResult current, MemoriesResult next})>
   calcCurrentAndNextSmartMemories(
@@ -56,6 +34,9 @@ class SmartMemoriesService {
         oldCache,
         mlEnabled: mlEnabled,
       );
+      // Failure is also empty. Let the cache serve existing cards or a
+      // temporary fallback without consuming the first indexed refresh.
+      if (results.current.failed || results.next.failed) return results;
       final local = await getLocale();
       final languageCode = local?.languageCode ?? "en";
       final s = await LanguageService.locals;
@@ -75,14 +56,7 @@ class SmartMemoriesService {
       return (current: currentResult, next: nextResult);
     } catch (e, s) {
       _logger.severe("Error calculating current and next smart memories", e, s);
-      final currentResult = await _fallbackAfterCalculationError();
-      if (currentResult.failed) {
-        return (current: currentResult, next: MemoriesResult.failed());
-      }
-      return (
-        current: currentResult,
-        next: await _fallbackAfterCalculationError(),
-      );
+      return (current: MemoriesResult.failed(), next: MemoriesResult.failed());
     }
   }
 
@@ -92,45 +66,14 @@ class SmartMemoriesService {
     String languageCode,
     TimeLogger t,
   ) async {
-    try {
-      if (isLocalGalleryMode && memoriesResult.isEmpty) {
-        _logger.severe(
-          "Smart memories returned empty in local gallery mode, falling back to simple memories",
-        );
-        final fallbackMemories = await calcSimpleMemories();
-        return MemoriesResult(fallbackMemories, <BaseLocation>[]);
-      }
-      if (memoriesResult.failed) {
-        return memoriesResult;
-      }
-      for (final memory in memoriesResult.memories) {
-        memory.title = memory.createTitle(s, languageCode);
-      }
-      _logger.info('titles created for all memories $t');
-      return memoriesResult;
-    } catch (e, s) {
-      _logger.severe("Error finalizing smart memories", e, s);
-      return _fallbackAfterCalculationError();
+    if (memoriesResult.isEmpty) {
+      return MemoriesResult(await calcSimpleMemories(), <BaseLocation>[]);
     }
-  }
-
-  Future<MemoriesResult> _fallbackAfterCalculationError() async {
-    if (isLocalGalleryMode) {
-      try {
-        _logger.warning(
-          "Falling back to simple memories after smart memories failure in local gallery mode",
-        );
-        final fallbackMemories = await calcSimpleMemories();
-        return MemoriesResult(fallbackMemories, <BaseLocation>[]);
-      } catch (fallbackError, fallbackStackTrace) {
-        _logger.severe(
-          "Offline fallback to simple memories failed",
-          fallbackError,
-          fallbackStackTrace,
-        );
-      }
+    for (final memory in memoriesResult.memories) {
+      memory.title = memory.createTitle(s, languageCode);
     }
-    return MemoriesResult.failed();
+    _logger.info('titles created for all memories $t');
+    return memoriesResult;
   }
 
   Future<List<SmartMemory>> calcSimpleMemories() async {
@@ -145,36 +88,19 @@ class SmartMemoriesService {
     return memories;
   }
 
-  Future<List<SmartMemory>> debugCalcAllTripMemories(
-    DateTime now, {
-    required bool improved,
-  }) async {
-    final memories = await rustMemoriesComputer.computeAllTrips(
-      now,
-      improved: improved,
-    );
-    final local = await getLocale();
-    final languageCode = local?.languageCode ?? "en";
-    final s = await LanguageService.locals;
-    for (final memory in memories) {
-      memory.title = memory.createTitle(s, languageCode);
-    }
-    return memories;
-  }
-
   static Future<String> getDateFormattedLocale({
-    required int creationTime,
+    required int localDateTime,
   }) async {
     final locale = await getLocale();
 
     return getDateFormatted(
-      creationTime: creationTime,
+      localDateTime: localDateTime,
       languageCode: locale!.languageCode,
     );
   }
 
   static String getDateFormatted({
-    required int creationTime,
+    required int localDateTime,
     BuildContext? context,
     String? languageCode,
   }) {
@@ -182,6 +108,6 @@ class SmartMemoriesService {
       context != null
           ? Localizations.localeOf(context).languageCode
           : languageCode ?? "en",
-    ).format(DateTime.fromMicrosecondsSinceEpoch(creationTime));
+    ).format(wallClockDateTime(localDateTime));
   }
 }

@@ -7,20 +7,21 @@ import "package:flutter/material.dart";
 import "package:photos/models/file_load_result.dart";
 import "package:photos/models/memories/memory.dart";
 import "package:photos/models/selected_files.dart";
-import "package:photos/service_locator.dart";
 import "package:photos/ui/viewer/gallery/gallery.dart";
 import "package:photos/ui/viewer/gallery/state/boundary_reporter_mixin.dart";
 import "package:photos/ui/viewer/gallery/state/gallery_boundaries_provider.dart";
 import "package:photos/ui/viewer/gallery/state/gallery_files_inherited_widget.dart";
 
-enum MemoryShareSheetAction { shareMemory, shareVideo, shareItems }
+enum MemoryShareSheetAction { shareVideo, shareItems }
 
 class MemoryShareSheetResult {
   final MemoryShareSheetAction action;
   final List<Memory> selectedMemories;
+  final SelectionIdentities? identities;
 
   MemoryShareSheetResult({
     required this.action,
+    required this.identities,
     required List<Memory> selectedMemories,
   }) : selectedMemories = List.unmodifiable(selectedMemories);
 }
@@ -29,14 +30,12 @@ Future<MemoryShareSheetResult?> showMemoryShareSelectionSheet(
   BuildContext context, {
   required List<Memory> memories,
   required int initialIndex,
-  required bool canShareMemoryLink,
 }) {
   return showBottomSheetComponent<MemoryShareSheetResult>(
     context: context,
     builder: (_) => _MemoryShareSelectionSheet(
       memories: memories,
       initialIndex: initialIndex,
-      canShareMemoryLink: canShareMemoryLink,
     ),
   );
 }
@@ -44,12 +43,10 @@ Future<MemoryShareSheetResult?> showMemoryShareSelectionSheet(
 class _MemoryShareSelectionSheet extends StatefulWidget {
   final List<Memory> memories;
   final int initialIndex;
-  final bool canShareMemoryLink;
 
   const _MemoryShareSelectionSheet({
     required this.memories,
     required this.initialIndex,
-    required this.canShareMemoryLink,
   });
 
   @override
@@ -60,19 +57,15 @@ class _MemoryShareSelectionSheet extends StatefulWidget {
 class _MemoryShareSelectionSheetState
     extends State<_MemoryShareSelectionSheet> {
   late final List<Memory> _memories = List.unmodifiable(widget.memories);
-  late final _files = _memories
-      .map((memory) => memory.file)
-      .toList(growable: false);
+  late final _files = Memory.filesFromMemories(_memories);
   late final SelectedFiles _selectedFiles;
 
   bool get _startsOnLastItem => widget.initialIndex == _memories.length - 1;
 
   bool get _hasSelection => _selectedFiles.files.isNotEmpty;
 
-  bool get _areAllSelected => _files.every(_selectedFiles.isFileSelected);
-
   List<Memory> get _orderedSelection => _memories
-      .where((memory) => _selectedFiles.isFileSelected(memory.file))
+      .where((memory) => _selectedFiles.files.contains(memory.file))
       .toList(growable: false);
 
   @override
@@ -137,6 +130,7 @@ class _MemoryShareSelectionSheetState
   }
 
   Widget _buildSelectionControls(StringsLocalizations l10n) {
+    final allSelected = _selectedFiles.areAllSelected(_files);
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
@@ -148,8 +142,8 @@ class _MemoryShareSelectionSheetState
             size: IconSizes.small,
           ),
           semanticLabel: l10n.selectAll,
-          isSelected: _areAllSelected,
-          onTap: _areAllSelected ? null : _selectAll,
+          isSelected: allSelected,
+          onTap: allSelected ? null : _selectAll,
         ),
         SelectionSummaryChipComponent(
           key: const ValueKey("memory-share-selected-count"),
@@ -191,7 +185,6 @@ class _MemoryShareSelectionSheetState
     StringsLocalizations l10n, {
     required double maxHeight,
   }) {
-    final canShareVideo = flagService.memoryVideoExportEnabled;
     return [
       _MemoryShareSheetBoundary(
         position: BoundaryPosition.bottom,
@@ -201,37 +194,19 @@ class _MemoryShareSelectionSheetState
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (canShareVideo) ...[
-                  _buildAction(
-                    l10n.shareAsVideo,
-                    MemoryShareSheetAction.shareVideo,
-                    leading: const HugeIcon(
-                      icon: HugeIcons.strokeRoundedVideo01,
-                      size: IconSizes.small,
-                    ),
+                _buildAction(
+                  l10n.shareAsVideo,
+                  MemoryShareSheetAction.shareVideo,
+                  leading: const HugeIcon(
+                    icon: HugeIcons.strokeRoundedVideo01,
+                    size: IconSizes.small,
                   ),
-                  const SizedBox(height: Spacing.md),
-                ],
-                if (widget.canShareMemoryLink) ...[
-                  _buildAction(
-                    l10n.shareMemory,
-                    MemoryShareSheetAction.shareMemory,
-                    variant: canShareVideo
-                        ? ButtonComponentVariant.secondary
-                        : ButtonComponentVariant.primary,
-                    leading: const HugeIcon(
-                      icon: HugeIcons.strokeRoundedLink02,
-                      size: IconSizes.small,
-                    ),
-                  ),
-                  const SizedBox(height: Spacing.md),
-                ],
+                ),
+                const SizedBox(height: Spacing.md),
                 _buildAction(
                   l10n.shareItemCount(count: _selectedFiles.files.length),
                   MemoryShareSheetAction.shareItems,
-                  variant: canShareVideo || widget.canShareMemoryLink
-                      ? ButtonComponentVariant.secondary
-                      : ButtonComponentVariant.primary,
+                  variant: ButtonComponentVariant.secondary,
                 ),
               ],
             ),
@@ -269,6 +244,7 @@ class _MemoryShareSelectionSheetState
     Navigator.of(context).pop(
       MemoryShareSheetResult(
         action: action,
+        identities: _selectedFiles.identities,
         selectedMemories: _orderedSelection,
       ),
     );

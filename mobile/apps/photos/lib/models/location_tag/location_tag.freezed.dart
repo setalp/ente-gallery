@@ -15,7 +15,7 @@ T _$identity<T>(T value) => value;
 /// @nodoc
 mixin _$LocationTag {
 
- String get name; double get radius; double get aSquare; double get bSquare; Location get centerPoint;
+ String get name; double get radius; Location get centerPoint;
 /// Create a copy of LocationTag
 /// with the given fields replaced by the non-null parameter values.
 @JsonKey(includeFromJson: false, includeToJson: false)
@@ -28,16 +28,16 @@ $LocationTagCopyWith<LocationTag> get copyWith => _$LocationTagCopyWithImpl<Loca
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is LocationTag&&(identical(other.name, name) || other.name == name)&&(identical(other.radius, radius) || other.radius == radius)&&(identical(other.aSquare, aSquare) || other.aSquare == aSquare)&&(identical(other.bSquare, bSquare) || other.bSquare == bSquare)&&(identical(other.centerPoint, centerPoint) || other.centerPoint == centerPoint));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is LocationTag&&(identical(other.name, name) || other.name == name)&&(identical(other.radius, radius) || other.radius == radius)&&(identical(other.centerPoint, centerPoint) || other.centerPoint == centerPoint));
 }
 
 @JsonKey(includeFromJson: false, includeToJson: false)
 @override
-int get hashCode => Object.hash(runtimeType,name,radius,aSquare,bSquare,centerPoint);
+int get hashCode => Object.hash(runtimeType,name,radius,centerPoint);
 
 @override
 String toString() {
-  return 'LocationTag(name: $name, radius: $radius, aSquare: $aSquare, bSquare: $bSquare, centerPoint: $centerPoint)';
+  return 'LocationTag(name: $name, radius: $radius, centerPoint: $centerPoint)';
 }
 
 
@@ -48,7 +48,7 @@ abstract mixin class $LocationTagCopyWith<$Res>  {
   factory $LocationTagCopyWith(LocationTag value, $Res Function(LocationTag) _then) = _$LocationTagCopyWithImpl;
 @useResult
 $Res call({
- String name, double radius, double aSquare, double bSquare, Location centerPoint
+ String name, double radius, Location centerPoint
 });
 
 
@@ -65,12 +65,10 @@ class _$LocationTagCopyWithImpl<$Res>
 
 /// Create a copy of LocationTag
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') @override $Res call({Object? name = null,Object? radius = null,Object? aSquare = null,Object? bSquare = null,Object? centerPoint = null,}) {
+@pragma('vm:prefer-inline') @override $Res call({Object? name = null,Object? radius = null,Object? centerPoint = null,}) {
   return _then(_self.copyWith(
 name: null == name ? _self.name : name // ignore: cast_nullable_to_non_nullable
 as String,radius: null == radius ? _self.radius : radius // ignore: cast_nullable_to_non_nullable
-as double,aSquare: null == aSquare ? _self.aSquare : aSquare // ignore: cast_nullable_to_non_nullable
-as double,bSquare: null == bSquare ? _self.bSquare : bSquare // ignore: cast_nullable_to_non_nullable
 as double,centerPoint: null == centerPoint ? _self.centerPoint : centerPoint // ignore: cast_nullable_to_non_nullable
 as Location,
   ));
@@ -166,10 +164,10 @@ return $default(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>(TResult Function( String name,  double radius,  double aSquare,  double bSquare,  Location centerPoint)?  $default,{required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>(TResult Function( String name,  double radius,  Location centerPoint)?  $default,{required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case _LocationTag() when $default != null:
-return $default(_that.name,_that.radius,_that.aSquare,_that.bSquare,_that.centerPoint);case _:
+return $default(_that.name,_that.radius,_that.centerPoint);case _:
   return orElse();
 
 }
@@ -187,10 +185,10 @@ return $default(_that.name,_that.radius,_that.aSquare,_that.bSquare,_that.center
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>(TResult Function( String name,  double radius,  double aSquare,  double bSquare,  Location centerPoint)  $default,) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>(TResult Function( String name,  double radius,  Location centerPoint)  $default,) {final _that = this;
 switch (_that) {
 case _LocationTag():
-return $default(_that.name,_that.radius,_that.aSquare,_that.bSquare,_that.centerPoint);case _:
+return $default(_that.name,_that.radius,_that.centerPoint);case _:
   throw StateError('Unexpected subclass');
 
 }
@@ -207,10 +205,10 @@ return $default(_that.name,_that.radius,_that.aSquare,_that.bSquare,_that.center
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>(TResult? Function( String name,  double radius,  double aSquare,  double bSquare,  Location centerPoint)?  $default,) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>(TResult? Function( String name,  double radius,  Location centerPoint)?  $default,) {final _that = this;
 switch (_that) {
 case _LocationTag() when $default != null:
-return $default(_that.name,_that.radius,_that.aSquare,_that.bSquare,_that.centerPoint);case _:
+return $default(_that.name,_that.radius,_that.centerPoint);case _:
   return null;
 
 }
@@ -221,14 +219,12 @@ return $default(_that.name,_that.radius,_that.aSquare,_that.bSquare,_that.center
 /// @nodoc
 @JsonSerializable()
 
-class _LocationTag extends LocationTag {
-  const _LocationTag({required this.name, required this.radius, required this.aSquare, required this.bSquare, required this.centerPoint}): super._();
+class _LocationTag implements LocationTag {
+  const _LocationTag({required this.name, required this.radius, required this.centerPoint});
   factory _LocationTag.fromJson(Map<String, dynamic> json) => _$LocationTagFromJson(json);
 
 @override final  String name;
 @override final  double radius;
-@override final  double aSquare;
-@override final  double bSquare;
 @override final  Location centerPoint;
 
 /// Create a copy of LocationTag
@@ -244,16 +240,16 @@ Map<String, dynamic> toJson() {
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is _LocationTag&&(identical(other.name, name) || other.name == name)&&(identical(other.radius, radius) || other.radius == radius)&&(identical(other.aSquare, aSquare) || other.aSquare == aSquare)&&(identical(other.bSquare, bSquare) || other.bSquare == bSquare)&&(identical(other.centerPoint, centerPoint) || other.centerPoint == centerPoint));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is _LocationTag&&(identical(other.name, name) || other.name == name)&&(identical(other.radius, radius) || other.radius == radius)&&(identical(other.centerPoint, centerPoint) || other.centerPoint == centerPoint));
 }
 
 @JsonKey(includeFromJson: false, includeToJson: false)
 @override
-int get hashCode => Object.hash(runtimeType,name,radius,aSquare,bSquare,centerPoint);
+int get hashCode => Object.hash(runtimeType,name,radius,centerPoint);
 
 @override
 String toString() {
-  return 'LocationTag(name: $name, radius: $radius, aSquare: $aSquare, bSquare: $bSquare, centerPoint: $centerPoint)';
+  return 'LocationTag(name: $name, radius: $radius, centerPoint: $centerPoint)';
 }
 
 
@@ -264,7 +260,7 @@ abstract mixin class _$LocationTagCopyWith<$Res> implements $LocationTagCopyWith
   factory _$LocationTagCopyWith(_LocationTag value, $Res Function(_LocationTag) _then) = __$LocationTagCopyWithImpl;
 @override @useResult
 $Res call({
- String name, double radius, double aSquare, double bSquare, Location centerPoint
+ String name, double radius, Location centerPoint
 });
 
 
@@ -281,12 +277,10 @@ class __$LocationTagCopyWithImpl<$Res>
 
 /// Create a copy of LocationTag
 /// with the given fields replaced by the non-null parameter values.
-@override @pragma('vm:prefer-inline') $Res call({Object? name = null,Object? radius = null,Object? aSquare = null,Object? bSquare = null,Object? centerPoint = null,}) {
+@override @pragma('vm:prefer-inline') $Res call({Object? name = null,Object? radius = null,Object? centerPoint = null,}) {
   return _then(_LocationTag(
 name: null == name ? _self.name : name // ignore: cast_nullable_to_non_nullable
 as String,radius: null == radius ? _self.radius : radius // ignore: cast_nullable_to_non_nullable
-as double,aSquare: null == aSquare ? _self.aSquare : aSquare // ignore: cast_nullable_to_non_nullable
-as double,bSquare: null == bSquare ? _self.bSquare : bSquare // ignore: cast_nullable_to_non_nullable
 as double,centerPoint: null == centerPoint ? _self.centerPoint : centerPoint // ignore: cast_nullable_to_non_nullable
 as Location,
   ));

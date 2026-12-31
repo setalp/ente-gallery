@@ -2,13 +2,11 @@ import "dart:async";
 import "dart:convert";
 import "dart:io";
 
-import "package:dio/dio.dart";
 import "package:ente_strings/ente_strings.dart";
 import "package:flutter/material.dart";
 import "package:flutter/services.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:image/image.dart" as img;
-import "package:package_info_plus/package_info_plus.dart";
 import "package:photos/core/cache/image_cache.dart";
 import "package:photos/core/cache/thumbnail_in_memory_cache.dart";
 import "package:photos/core/configuration.dart";
@@ -25,10 +23,12 @@ import "package:photos/services/memories/memory_music_controller.dart";
 import "package:photos/services/memories/memory_music_player.dart";
 import "package:photos/ui/home/memories/full_screen_memory.dart";
 import "package:photos/ui/home/memories/memory_music_session.dart";
-import "package:photos/ui/notification/update/change_log_page.dart";
+import "package:photos/ui/home/memories/memory_share_sheet.dart";
 import "package:photos/ui/viewer/file/file_widget.dart";
 import "package:photos/ui/viewer/file/image_zoom/image_zoom_viewer.dart";
 import "package:photos/ui/viewer/file/image_zoom/viewer_jpeg_image.dart";
+import "package:photos/ui/viewer/file_details/favorite_widget.dart";
+import "package:photos/ui/viewer/gallery/gallery.dart";
 import "package:shared_preferences/shared_preferences.dart";
 
 void main() {
@@ -51,18 +51,7 @@ void main() {
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({});
     final preferences = await SharedPreferences.getInstance();
-    ServiceLocator.instance.init(
-      preferences,
-      Dio(),
-      Dio(),
-      Dio(),
-      PackageInfo(
-        appName: "Photos",
-        packageName: "photos",
-        version: "1.0.0",
-        buildNumber: "1",
-      ),
-    );
+    ServiceLocator.instance.init(preferences);
     // Configuration stores preferences before initializing native plugins.
     try {
       await Configuration.instance.init(preferences);
@@ -81,10 +70,11 @@ void main() {
       ..localID = "memory-photo"
       ..fileType = FileType.image
       ..title = "photo.png"
-      ..creationTime = DateTime(2026).microsecondsSinceEpoch;
+      ..creationTime = DateTime(2026).microsecondsSinceEpoch
+      ..localDateTime = DateTime.utc(2026).microsecondsSinceEpoch;
     ThumbnailInMemoryLruCache.put(file, imageBytes, thumbnailSmallSize);
     ThumbnailInMemoryLruCache.put(file, imageBytes, thumbnailLargeSize);
-    FileLruCache.put("${file.tag}falsefalse", imageFile);
+    FileLruCache.put(file.cacheKey(), imageFile);
     indexNotifier = ValueNotifier(0);
     player = _MemoryMusicPlayer();
     music = MemoryMusicController(
@@ -118,9 +108,6 @@ void main() {
           child: FullScreenMemoryData(
             memories: [Memory(file, -1)],
             indexNotifier: indexNotifier,
-            removeCurrentMemory: () {},
-            preloadThumbnail: (_) {},
-            preloadVideos: (_) {},
             child: FullScreenMemory(
               "Memory",
               0,
@@ -154,6 +141,63 @@ void main() {
   FileWidget media(WidgetTester tester) =>
       tester.widget<FileWidget>(find.byType(FileWidget));
 
+  testWidgets("both share actions preserve memory order after reselection", (
+    tester,
+  ) async {
+    final memories = <Memory>[];
+    for (final id in [4, 1, 2, 3]) {
+      final photo = file.copyWith(
+        generatedID: id,
+        localID: "$id",
+        title: "$id.png",
+        creationTime: DateTime(2026, 1, id).microsecondsSinceEpoch,
+      )..localDateTime = DateTime.utc(2026, 1, id).microsecondsSinceEpoch;
+      ThumbnailInMemoryLruCache.put(photo, imageBytes, thumbnailSmallSize);
+      ThumbnailInMemoryLruCache.put(photo, imageBytes, thumbnailLargeSize);
+      memories.add(Memory(photo, -1));
+    }
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: lightThemeData,
+        localizationsDelegates: StringsLocalizations.localizationsDelegates,
+        supportedLocales: StringsLocalizations.supportedLocales,
+        home: const Scaffold(),
+      ),
+    );
+    for (final action in MemoryShareSheetAction.values) {
+      final context = tester.element(find.byType(Scaffold));
+      final strings = context.strings;
+      final result = showMemoryShareSelectionSheet(
+        context,
+        memories: memories,
+        initialIndex: memories.length - 1,
+      );
+      await tester.pumpAndSettle();
+      final selected = tester
+          .widget<Gallery>(find.byType(Gallery))
+          .selectedFiles!;
+      expect(selected.files, hasLength(4));
+      selected.clearAll(fireEvent: false);
+      for (final i in [3, 2, 0]) {
+        selected.toggleSelection(memories[i].file);
+      }
+      await tester.pumpAndSettle();
+      final label = switch (action) {
+        MemoryShareSheetAction.shareVideo => strings.shareAsVideo,
+        MemoryShareSheetAction.shareItems => strings.shareItemCount(count: 3),
+      };
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+      final returned = await result;
+      expect(returned!.action, action);
+      expect(returned.selectedMemories.map((m) => m.file.localID), [
+        "4",
+        "2",
+        "3",
+      ]);
+    }
+  });
+
   testWidgets("a held memory pinch sharpens until the last finger lifts", (
     tester,
   ) async {
@@ -164,9 +208,14 @@ void main() {
     final jpeg = File("${directory.path}/portrait.jpg")
       ..writeAsBytesSync(img.encodeJpg(img.Image(width: 1200, height: 1600)));
     file.title = "portrait.jpg";
-    FileLruCache.put("${file.tag}falsefalse", jpeg);
-    final fit = ViewerJpegImage.fit(jpeg, const Size(720, 1440) * 1.15);
-    final detail = FileImage(jpeg);
+    FileLruCache.put(file.cacheKey(), jpeg);
+    final fit = ViewerJpegImage.fit(
+      jpeg,
+      const Size(720, 1440) * 1.15,
+      maxSide: 6000,
+      cacheKey: file.cacheKey(),
+    );
+    final detail = ViewerFileImage(jpeg, file.cacheKey());
     final viewerFinder = find.byType(ImageZoomViewer);
     ImageZoomViewer viewer() => tester.widget<ImageZoomViewer>(viewerFinder);
     Future<void> waitFor(ImageProvider expected) async {
@@ -245,7 +294,17 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
   });
 
-  testWidgets("What's New pauses memories and resumes from the same point", (
+  testWidgets("local memories expose the viewer favorite action", (
+    tester,
+  ) async {
+    await openMemory(tester);
+    expect(find.byType(FavoriteWidget), findsOneWidget);
+    expect(find.bySemanticsLabel("Favorite"), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 20));
+  });
+
+  testWidgets("a modal pauses memories and resumes from the same point", (
     tester,
   ) async {
     await openMemory(tester);
@@ -253,9 +312,7 @@ void main() {
     expect(progress(tester), greaterThan(0));
     expect(player.playing, isTrue);
 
-    unawaited(
-      showChangeLogSheet(tester.element(find.byType(FullScreenMemory))),
-    );
+    unawaited(_showTestSheet(tester.element(find.byType(FullScreenMemory))));
     await tester.pump();
     final pausedProgress = progress(tester);
     final pausedZoom = zoom(tester);
@@ -266,7 +323,9 @@ void main() {
     expect(progress(tester), pausedProgress);
     expect(zoom(tester), pausedZoom);
 
-    Navigator.of(tester.element(find.byType(ChangeLogPage))).pop();
+    Navigator.of(
+      tester.element(find.byKey(const ValueKey("test-sheet"))),
+    ).pop();
     await tester.pump();
     expect(progress(tester), pausedProgress);
     expect(media(tester).isActive, isTrue);
@@ -286,9 +345,7 @@ void main() {
     final loadCompleted = Completer<void>();
     player.loadCompleted = loadCompleted.future;
     await openMemory(tester);
-    unawaited(
-      showChangeLogSheet(tester.element(find.byType(FullScreenMemory))),
-    );
+    unawaited(_showTestSheet(tester.element(find.byType(FullScreenMemory))));
     await tester.pump();
 
     media(tester).onFinalFileLoad!(memoryDuration: 5);
@@ -307,7 +364,9 @@ void main() {
       ),
     );
     await tester.pump();
-    Navigator.of(tester.element(find.byType(ChangeLogPage))).pop();
+    Navigator.of(
+      tester.element(find.byKey(const ValueKey("test-sheet"))),
+    ).pop();
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
     expect(progress(tester), 0);
@@ -362,3 +421,8 @@ class _MemoryMusicPlayer implements MemoryMusicPlayer {
   @override
   Future<void> dispose() async {}
 }
+
+Future<void> _showTestSheet(BuildContext context) => showModalBottomSheet<void>(
+  context: context,
+  builder: (_) => const SizedBox(key: ValueKey("test-sheet"), height: 200),
+);

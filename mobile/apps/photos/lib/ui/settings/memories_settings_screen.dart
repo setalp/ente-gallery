@@ -38,7 +38,7 @@ class _MemoriesSettingsScreenState extends State<MemoriesSettingsScreen> {
             },
           ),
         ),
-        if (memoriesCacheService.curatedMemoriesOption) ...[
+        if (memoriesCacheService.showAnyMemories) ...[
           const SizedBox(height: 8),
           MenuComponent(
             title: l10n.curatedMemories,

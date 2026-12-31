@@ -1,10 +1,8 @@
-import "dart:async";
 import "dart:io";
 
 import "package:logging/logging.dart";
 import "package:photos/core/event_bus.dart";
 import "package:photos/db/files_db.dart";
-import "package:photos/events/files_updated_event.dart";
 import "package:photos/events/local_photos_updated_event.dart";
 import "package:photos/main.dart" show isProcessBg;
 import "package:photos/models/file/file.dart";
@@ -14,88 +12,73 @@ import "package:photos/module/metadata/exif.dart";
 import "package:photos/module/metadata/local_file.dart";
 import 'package:photos/module/metadata/location.dart';
 import "package:photos/module/metadata/photo.dart";
-import "package:photos/service_locator.dart";
 import "package:photos/services/process_activity.dart";
 
 class OfflineImportMetadataService {
-  static const kProcessingVersion = 3;
-  static const kDefaultBatchSize = 25;
+  static const kProcessingVersion = 4;
 
   final _logger = Logger("OfflineImportMetadataService");
   final _db = FilesDB.instance;
-
-  Completer<void>? _running;
 
   OfflineImportMetadataService._privateConstructor();
 
   static final instance = OfflineImportMetadataService._privateConstructor();
 
-  Future<void> processPendingFiles({int batchSize = kDefaultBatchSize}) async {
-    if (!Platform.isAndroid || !isLocalGalleryMode) {
-      return;
-    }
-    if (_running != null) {
-      _logger.info("Offline import metadata processing already in progress");
-      return _running!.future;
-    }
-
-    _running = Completer<void>();
-    try {
-      ({int creationTime, int generatedID})? cursor;
-      while (isLocalGalleryMode) {
-        if (isProcessBg && await isForegroundEngineActive()) {
-          _logger.info("Foreground active, stopping background processing");
-          return;
-        }
-        final files = await _db.getUnUploadedLocalFilesPendingOfflineProcessing(
-          kProcessingVersion,
-          limit: batchSize,
-          cursor: cursor,
-        );
-        if (files.isEmpty) {
-          return;
-        }
-        cursor = (
-          creationTime: files.last.creationTime!,
-          generatedID: files.last.generatedID!,
-        );
-
-        final updatedFiles = <EnteFile>[];
-        for (final file in files) {
-          if (!isLocalGalleryMode) {
-            _logger.info(
-              "Offline mode disabled during per-file processing, stopping",
-            );
-            return;
-          }
-          if ((file.localID ?? "").isEmpty) {
-            continue;
-          }
-          final processed = await _processFile(file);
-          if (processed) {
-            updatedFiles.add(file);
-          }
-        }
-
-        if (updatedFiles.isNotEmpty) {
-          Bus.instance.fire(
-            LocalPhotosUpdatedEvent(
-              updatedFiles,
-              type: EventType.coverChanged,
-              source: "offlineImportMetadata",
-            ),
-          );
-        }
-
-        if (files.length < batchSize) {
-          return;
-        }
+  Future<void> processPendingFiles() async {
+    final batchSize = isProcessBg ? 10 : 25;
+    ({int creationTime, int generatedID})? cursor;
+    while (true) {
+      if (isProcessBg && await isForegroundEngineActive()) {
+        _logger.info("Foreground active, stopping background processing");
+        return;
       }
-      _logger.info("Offline mode disabled, stopping metadata processing");
-    } finally {
-      _running?.complete();
-      _running = null;
+      final files = await _db.getPendingLocalFiles(
+        kProcessingVersion,
+        limit: batchSize,
+        cursor: cursor,
+      );
+      if (files.isEmpty) {
+        return;
+      }
+      cursor = (
+        creationTime: files.last.creationTime!,
+        generatedID: files.last.generatedID!,
+      );
+
+      final event = await processBatch(files, _processFile);
+      if (event.updatedFiles.isNotEmpty) Bus.instance.fire(event);
+
+      if (files.length < batchSize) {
+        return;
+      }
     }
+  }
+
+  static Future<LocalPhotosUpdatedEvent> processBatch(
+    List<EnteFile> files,
+    Future<bool> Function(EnteFile) processFile,
+  ) async {
+    final updatedFiles = <EnteFile>[];
+    final changedDateIDs = <String>{};
+    var locationsChanged = false;
+    for (final file in files) {
+      final id = file.localID;
+      if (id == null || id.isEmpty) continue;
+      final previousTime = (file.creationTime, file.galleryWallClock);
+      final previousLocation = file.hasLocation ? file.location : null;
+      if (!await processFile(file)) continue;
+      if (previousTime != (file.creationTime, file.galleryWallClock)) {
+        changedDateIDs.add(id);
+      }
+      locationsChanged |=
+          previousLocation != (file.hasLocation ? file.location : null);
+      updatedFiles.add(file);
+    }
+    return LocalPhotosUpdatedEvent.metadata(
+      updatedFiles,
+      changedDateIDs: changedDateIDs,
+      locationsChanged: locationsChanged,
+    );
   }
 
   Future<bool> _processFile(EnteFile file) async {
@@ -120,20 +103,24 @@ class OfflineImportMetadataService {
         metadata?.embeddedLocation,
       );
 
-      applyCreationTimeMetadata(file, metadata?.creationDateTime);
+      final captureTime = metadata?.creationDateTime;
+      applyCreationTimeMetadata(file, captureTime);
       if (metadata != null) {
         applyMediaTypeMetadata(
           file,
           metadata.isPanorama,
           metadata.motionVideoStart?.toInt(),
+          dateTime: captureTime?.dateTime,
         );
       }
 
-      final updated = await _db.updateOfflineImportMetadataForLocalID(
-        file.localID!,
+      final updated = await _db.updateOfflineImportMetadata(
+        file.generatedID!,
         processingVersion: kProcessingVersion,
         modificationTime: file.modificationTime!,
+        mediaRevision: file.mediaRevision,
         creationTime: file.creationTime,
+        dateTime: file.pubMagicMetadata?.dateTime,
         location: file.location,
         fileSize: fileSize,
         mediaType: metadata == null ? null : file.pubMagicMetadata!.mediaType,
@@ -144,6 +131,9 @@ class OfflineImportMetadataService {
       );
       if (!updated) return false;
 
+      if (file.localDateTime != null) {
+        file.localDateTime = file.metadataWallClock;
+      }
       file.fileSize = fileSize;
       file.metadataVersion = kProcessingVersion;
       return true;

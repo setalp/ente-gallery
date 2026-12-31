@@ -1,29 +1,24 @@
-# Rust
+# Gallery Rust workspace
 
-Cargo workspace for Ente's Rust code.
+This workspace retains the Photos Flutter bridge, its transitive libraries and
+the binding generator. CLI, Ensu, web, desktop and native Apple app bindings are
+removed. The shared Flutter bridge exposes only the local lock policy.
 
-## Development
-
-```sh
-cargo fmt        # Format
-cargo clippy     # Lint
-cargo build      # Build
-cargo test --workspace --exclude ente-cli  # Test libraries with SQLite
-cargo test -p ente-cli                     # Test CLI with SQLCipher
-
-cargo run -p ente-cli -- --help   # Run the Ente Rust CLI
-```
-
-CI runs with `RUSTFLAGS="-D warnings"` so warnings will cause checks to fail.
-
-Other useful commands:
+From this directory:
 
 ```sh
-cargo codegen native  # Regenerate bindings used by native apps
-cargo codegen frb     # Regenerate bindings used by Flutter apps
-cargo codegen napi    # Regenerate bindings used by Desktop (Electron) apps
-
-# Run integration tests against a local Museum
-cargo test --workspace --exclude ente-cli --features museum,ente-ml/ml-assets
-cargo test -p ente-cli --features museum
+cargo metadata --locked --no-deps --format-version 1
+cargo codegen frb photos
+cargo test --locked -p ente-assets
+cargo test --locked -p ente-ml --features ml-assets --test ml_indexing
 ```
+
+Code generation only targets the gallery. It does not generate iOS notification,
+Auth/Locker, UniFFI or desktop bindings. Flutter, Dart and cargo-expand must be
+available as described in [the Android build notes](../docs/local-gallery-build.md).
+ML test fixture URLs and checksums live in `crates/ml/tests/fixtures/assets.json`.
+The tests download public fixtures/models and then execute the local ML pipeline.
+
+Museum/server integration tests were removed with the server product. Local
+library and HTTP asset-transfer tests remain. See `AGENTS.md` for contribution
+and end-to-end testing requirements.

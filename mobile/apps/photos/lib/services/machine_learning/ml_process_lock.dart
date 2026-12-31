@@ -4,15 +4,7 @@ import "package:ente_photos_platform/ente_photos_platform.dart";
 import "package:logging/logging.dart";
 import "package:synchronized/synchronized.dart";
 
-enum MlOperation {
-  fullRun,
-  indexing,
-  clustering,
-  startupRemoteHydration,
-  clipVectorMigration,
-  clusterCentroidVectorMigration,
-  clearData,
-}
+enum MlOperation { fullRun, clustering, clipVectorMigration, discover }
 
 enum MlLockAttempt {
   ran,
@@ -142,20 +134,6 @@ class MlProcessLock {
         _activeOperation = null;
       }
     });
-  }
-
-  Future<String> describeState() async {
-    String native;
-    try {
-      final owner = await ProcessLockClient.instance.state(name: _lockName);
-      native = owner == null
-          ? "free"
-          : "held by ${owner.origin}/${owner.operation} "
-                "for ${owner.heldFor.inSeconds}s";
-    } catch (e) {
-      native = "unavailable ($e)";
-    }
-    return "Lock: $native · funnel: ${_activeOperation?.name ?? 'idle'}";
   }
 
   Future<void> _logOwner(MlOperation denied) async {

@@ -1,9 +1,6 @@
-import "dart:async";
-
 import "package:ente_components/ente_components.dart";
 import "package:figma_squircle/figma_squircle.dart";
 import "package:flutter/material.dart";
-import "package:photos/events/event.dart";
 import "package:photos/models/search/generic_search_result.dart";
 import "package:photos/models/search/recent_searches.dart";
 import "package:photos/models/search/search_types.dart";
@@ -13,7 +10,7 @@ import "package:photos/ui/viewer/file/thumbnail_widget.dart";
 import "package:photos/ui/viewer/search_tab/search_tab_horizontal_scroll.dart";
 import "package:photos/ui/viewer/search_tab/section_header.dart";
 
-class MagicSection extends StatefulWidget {
+class MagicSection extends StatelessWidget {
   final List<GenericSearchResult> magicSearchResults;
   final int resultLimit;
 
@@ -24,58 +21,12 @@ class MagicSection extends StatefulWidget {
   });
 
   @override
-  State<MagicSection> createState() => _MagicSectionState();
-}
-
-class _MagicSectionState extends State<MagicSection> {
-  late List<GenericSearchResult> _magicSearchResults;
-  final streamSubscriptions = <StreamSubscription>[];
-
-  @override
-  void initState() {
-    super.initState();
-    _magicSearchResults = widget.magicSearchResults;
-
-    final streamsToListenTo = SectionType.magic.sectionUpdateEvents();
-    for (Stream<Event> stream in streamsToListenTo) {
-      streamSubscriptions.add(
-        stream.listen((event) async {
-          if (!mounted) return;
-          final results = await SectionType.magic.getData(
-            context,
-            limit: widget.resultLimit + 1,
-          );
-          if (!mounted) return;
-          _magicSearchResults = results as List<GenericSearchResult>;
-          setState(() {});
-        }),
-      );
-    }
-  }
-
-  @override
-  void dispose() {
-    for (var subscriptions in streamSubscriptions) {
-      subscriptions.cancel();
-    }
-    super.dispose();
-  }
-
-  @override
-  void didUpdateWidget(covariant MagicSection oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.magicSearchResults.isNotEmpty) {
-      _magicSearchResults = widget.magicSearchResults;
-    }
-  }
-
-  @override
   Widget build(BuildContext context) {
-    if (_magicSearchResults.isEmpty) {
+    if (magicSearchResults.isEmpty) {
       return const SizedBox.shrink();
     } else {
-      final visibleResults = _magicSearchResults
-          .take(widget.resultLimit)
+      final visibleResults = magicSearchResults
+          .take(resultLimit)
           .toList(growable: false);
       return Padding(
         padding: const EdgeInsets.only(bottom: 20),
@@ -84,7 +35,7 @@ class _MagicSectionState extends State<MagicSection> {
           children: [
             SectionHeader(
               SectionType.magic,
-              hasMore: _magicSearchResults.length > widget.resultLimit,
+              hasMore: magicSearchResults.length > resultLimit,
             ),
             const SizedBox(height: 4),
             SearchTabHorizontalRow(
@@ -141,10 +92,7 @@ class MagicRecommendation extends StatelessWidget {
                   width: _thumbnailSize,
                   height: _thumbnailSize,
                   child: magicSearchResult.previewThumbnail() != null
-                      ? ThumbnailWidget(
-                          magicSearchResult.previewThumbnail()!,
-                          shouldShowSyncStatus: false,
-                        )
+                      ? ThumbnailWidget(magicSearchResult.previewThumbnail()!)
                       : const NoThumbnailWidget(),
                 ),
               ),

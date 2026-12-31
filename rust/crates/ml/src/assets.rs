@@ -105,6 +105,16 @@ pub fn clip_text_asset() -> Asset {
     model_asset(Model::ClipText)
 }
 
+/// Inference must never implicitly download models. The host prepares them
+/// through the cancellable downloader after applying its connection policy.
+pub fn require_cached_models(store: &AssetStore, assets: &[Asset]) -> Result<(), DownloadError> {
+    if assets.iter().all(|asset| store.is_downloaded(asset)) {
+        Ok(())
+    } else {
+        Err(DownloadError::Cancelled)
+    }
+}
+
 pub async fn ensure_indexing_models(
     store: &AssetStore,
     legacy_dir: &Path,
@@ -136,21 +146,36 @@ pub async fn ensure_mobile_models(
     assets: &[Asset],
     on_progress: impl FnMut(AssetDownloadProgress) + Send,
 ) -> Result<(), DownloadError> {
+    ensure_mobile_models_with_cancellation(
+        store,
+        legacy_dir,
+        assets,
+        on_progress,
+        CancellationToken::default(),
+    )
+    .await
+}
+
+pub async fn ensure_mobile_models_with_cancellation(
+    store: &AssetStore,
+    legacy_dir: &Path,
+    assets: &[Asset],
+    on_progress: impl FnMut(AssetDownloadProgress) + Send,
+    cancellation: CancellationToken,
+) -> Result<(), DownloadError> {
+    if require_cached_models(store, assets).is_ok() {
+        return Ok(());
+    }
     store
-        .download_with_staged_import(
-            assets,
-            on_progress,
-            CancellationToken::default(),
-            |asset, staging| {
-                for model in Model::ALL {
-                    if model_asset(model) == *asset {
-                        import_mobile_model(legacy_dir, staging, model_asset_spec(model).files)?;
-                        break;
-                    }
+        .download_with_staged_import(assets, on_progress, cancellation, |asset, staging| {
+            for model in Model::ALL {
+                if model_asset(model) == *asset {
+                    import_mobile_model(legacy_dir, staging, model_asset_spec(model).files)?;
+                    break;
                 }
-                Ok(())
-            },
-        )
+            }
+            Ok(())
+        })
         .await
 }
 
@@ -558,6 +583,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_mobile_download_keeps_staging_and_cached_models_work_offline() {
+        let root = TempDir::new().unwrap();
+        let store = AssetStore::new(root.path());
+        let asset = mobile_test_asset();
+        for (name, bytes) in [
+            (MOBILE_TEST_FILES[0].name, b"model"),
+            (MOBILE_TEST_FILES[1].name, b"vocab"),
+        ] {
+            let path = store.staged_file_path(&asset, name).unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let denied = CancellationToken::default();
+        denied.cancel();
+        assert!(matches!(
+            ensure_mobile_models_with_cancellation(
+                &store,
+                root.path(),
+                std::slice::from_ref(&asset),
+                |_| {},
+                denied.clone(),
+            )
+            .await,
+            Err(DownloadError::Cancelled)
+        ));
+        assert!(!store.is_downloaded(&asset));
+        assert!(
+            store
+                .staged_file_path(&asset, MOBILE_TEST_FILES[0].name)
+                .unwrap()
+                .is_file()
+        );
+        // Reuse the already downloaded bytes and publish through the existing
+        // checksum-verifying installer; the test URLs cannot make HTTP requests.
+        ensure_mobile_models_with_cancellation(
+            &store,
+            root.path(),
+            std::slice::from_ref(&asset),
+            |_| {},
+            CancellationToken::default(),
+        )
+        .await
+        .unwrap();
+        assert!(store.is_downloaded(&asset));
+        ensure_mobile_models_with_cancellation(&store, root.path(), &[asset], |_| {}, denied)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn mobile_legacy_pair_is_renamed_and_validated_without_network() {
         let root = TempDir::new().unwrap();
         let store = AssetStore::new(root.path());
@@ -604,7 +679,7 @@ mod tests {
             store
                 .file_path(&mobile_test_asset(), MOBILE_TEST_FILES[0].name)
                 .unwrap(),
-            b"trusted",
+            b"trust",
         )
         .unwrap();
         acquire_mobile_test_pair(&AssetStore::new(root.path()), root.path())
@@ -617,7 +692,7 @@ mod tests {
                     .unwrap()
             )
             .unwrap(),
-            b"trusted"
+            b"trust"
         );
     }
 
@@ -751,18 +826,21 @@ mod tests {
         fs::write(&retired, b"retired").unwrap();
         for model in models::selected_indexing_models(true, false, false) {
             fs::create_dir_all(store.asset_dir(&model_asset(model))).unwrap();
-            fs::write(model_path(&store, model), b"trusted published bytes").unwrap();
+            create_legacy_file(
+                &store.asset_dir(&model_asset(model)),
+                &model_asset_spec(model).files[0],
+            );
         }
         let paths = ensure_indexing_models(&store, root.path(), true, false, false)
             .await
             .unwrap();
         assert_eq!(
-            fs::read(paths.face_detection).unwrap(),
-            b"trusted published bytes"
+            paths.face_detection,
+            model_path(&store, Model::FaceDetection)
         );
         assert_eq!(
-            fs::read(paths.face_embedding).unwrap(),
-            b"trusted published bytes"
+            paths.face_embedding,
+            model_path(&store, Model::FaceEmbedding)
         );
         assert!(paths.clip_image.is_empty());
         assert!(paths.pet_face_detection.is_empty());
@@ -809,8 +887,7 @@ mod tests {
 
     #[test]
     fn test_model_pins_match_the_catalog() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../infra/ml/test/ml_indexing/assets.json");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/assets.json");
         let contents = fs::read_to_string(&path).unwrap();
         let lock: serde_json::Value = serde_json::from_str(&contents).unwrap();
         for model in lock["models"].as_object().unwrap().values() {

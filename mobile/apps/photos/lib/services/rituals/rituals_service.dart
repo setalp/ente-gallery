@@ -4,18 +4,15 @@ import "dart:math";
 
 import "package:flutter/material.dart";
 import "package:logging/logging.dart";
-import "package:photos/core/configuration.dart";
 import "package:photos/core/event_bus.dart";
-import "package:photos/db/files_db.dart";
-import "package:photos/events/collection_updated_event.dart";
-import "package:photos/events/files_updated_event.dart";
-import "package:photos/models/base/id.dart";
-import "package:photos/models/file/file.dart";
+import "package:photos/events/local_photos_updated_event.dart";
+import "package:photos/models/file/local_date_time.dart";
 import "package:photos/models/rituals/ritual_models.dart";
 import "package:photos/service_locator.dart";
+import "package:photos/services/device_folders/device_folder_service.dart";
 import "package:photos/services/language_service.dart";
 import "package:photos/services/notification_service.dart";
-import "package:shared_preferences/shared_preferences.dart";
+import "package:synchronized/synchronized.dart";
 
 class RitualsService {
   static final RitualsService instance = RitualsService._privateConstructor();
@@ -26,476 +23,211 @@ class RitualsService {
   static const _maxScheduledNotificationsPerRitual = 30;
   final Logger _logger = Logger("RitualsService");
   final ValueNotifier<RitualsState> stateNotifier = ValueNotifier<RitualsState>(
-    RitualsState.loading(),
+    const RitualsState(),
   );
-  late SharedPreferences _preferences;
+  static const _ritualsPrefsKey = "gallery.rituals";
+  final _lock = Lock();
   Timer? _debounce;
-  int _refreshGeneration = 0;
-  StreamSubscription<FilesUpdatedEvent>? _filesUpdatedSubscription;
-  final Set<String> _notificationRescheduleInFlight = <String>{};
+  Timer? _midnight;
+  Set<String> _linkedAssets = {};
+  StreamSubscription<LocalPhotosUpdatedEvent>? _filesUpdatedSubscription;
 
-  static const _ritualsPrefsKey = "activity_rituals_v1";
+  List<Ritual> get rituals {
+    final raw = ServiceLocator.instance.prefs.getStringList(_ritualsPrefsKey);
+    final result = <Ritual>[];
+    for (final value in raw ?? const <String>[]) {
+      try {
+        final ritual = Ritual.fromJson(
+          jsonDecode(value) as Map<String, dynamic>,
+        );
+        if (ritual.daysOfWeek.length == 7) result.add(ritual);
+      } catch (e, s) {
+        _logger.warning("Failed to read ritual", e, s);
+      }
+    }
+    return result;
+  }
+
+  bool isRitualNotification(String? payload) =>
+      payload?.startsWith("ritual_") ?? false;
 
   Future<void> init() async {
-    _preferences = ServiceLocator.instance.prefs;
-    if (!flagService.ritualsFlag) {
-      stateNotifier.value = const RitualsState(
-        loading: false,
-        summary: null,
-        rituals: [],
-        error: null,
-      );
-      return;
-    }
-    _filesUpdatedSubscription = Bus.instance.on<FilesUpdatedEvent>().listen((
-      event,
-    ) {
-      if (event is CollectionUpdatedEvent &&
-          event.collectionID != null &&
-          (event.type == EventType.deletedFromRemote ||
-              event.type == EventType.deletedFromEverywhere)) {
-        unawaited(_handleCollectionDeleted(event.collectionID!));
-        return;
-      }
-      if (event is CollectionUpdatedEvent &&
-          event.collectionID != null &&
-          event.source == "rename_collection") {
-        unawaited(_handleCollectionRenamed(event.collectionID!));
-        return;
-      }
-      unawaited(_handleRitualNotificationsForUpdatedFiles(event));
-      _scheduleRefresh();
-    });
-    _scheduleRefresh(initial: true, scheduleAllRituals: true);
-    try {
-      final rituals = await _loadRituals();
-      stateNotifier.value = stateNotifier.value.copyWith(
-        loading: false,
-        rituals: rituals,
-        error: null,
-      );
-    } catch (e, s) {
-      _logger.severe("Failed to load rituals during init", e, s);
-    }
+    _filesUpdatedSubscription ??= Bus.instance
+        .on<LocalPhotosUpdatedEvent>()
+        .listen((event) {
+          if (stateNotifier.value.rituals.isEmpty) return;
+          if (event.isMetadataUpdate &&
+              !event.updatedFiles.any(
+                (file) => _linkedAssets.contains(file.localID),
+              )) {
+            return;
+          }
+          _debounce?.cancel();
+          _debounce = Timer(
+            const Duration(seconds: 1),
+            () => _lock.synchronized(_refresh),
+          );
+        });
+    await recoverFolderChanges(scheduleAll: true);
   }
 
   void dispose() {
     _filesUpdatedSubscription?.cancel();
+    _filesUpdatedSubscription = null;
     _debounce?.cancel();
+    _midnight?.cancel();
   }
 
-  void _scheduleRefresh({
-    bool initial = false,
-    bool scheduleAllRituals = false,
-  }) {
-    _debounce?.cancel();
-    _debounce = Timer(
-      initial ? const Duration(seconds: 5) : const Duration(seconds: 1),
-      () => unawaited(refresh(scheduleAllRituals: scheduleAllRituals)),
-    );
-  }
-
-  Future<void> refresh({bool scheduleAllRituals = false}) async {
-    if (!flagService.ritualsFlag) {
-      stateNotifier.value = const RitualsState(
-        loading: false,
-        summary: null,
-        rituals: [],
-        error: null,
-      );
-      return;
+  Future<void> saveRitual(Ritual ritual) => _lock.synchronized(() async {
+    final items = rituals;
+    final index = items.indexWhere((r) => r.id == ritual.id);
+    if (index == -1) {
+      items.add(ritual);
+    } else {
+      items[index] = ritual;
     }
-    final generation = ++_refreshGeneration;
-    try {
-      stateNotifier.value = stateNotifier.value.copyWith(
-        loading: true,
-        error: null,
-      );
-      final rituals = await _loadRituals();
-      if (scheduleAllRituals) {
-        _logger.info(
-          "Scheduling ritual reminders for ${rituals.length} rituals (startup refresh)",
-        );
-        for (final ritual in rituals) {
-          await _scheduleRitualNotifications(ritual);
+    await _persistRituals(items);
+    await _refresh(changed: ritual.id);
+  });
+
+  Future<void> deleteRitual(String id) => _lock.synchronized(() async {
+    await _persistRituals(rituals..removeWhere((r) => r.id == id));
+    await _refresh();
+  });
+
+  Future<void> recoverFolderChanges({bool scheduleAll = false}) =>
+      _lock.synchronized(() async {
+        if (_filesUpdatedSubscription == null) return;
+        final client = DeviceFoldersClient.instance;
+        try {
+          final changes = await client.completedFolderChanges();
+          if (changes.isNotEmpty) {
+            final items = rituals;
+            for (final change in changes) {
+              _relinkFolder(items, change.from, change.target);
+            }
+            await _persistRituals(items);
+            await client.acknowledgeMoves(changes.map((r) => r.key).toList());
+          }
+        } catch (e, s) {
+          _logger.warning("Failed to recover ritual folder changes", e, s);
         }
-      }
-      if (generation != _refreshGeneration) {
-        return;
-      }
-      final summary = await _buildSummary(rituals);
-      if (generation != _refreshGeneration) {
-        return;
-      }
-      stateNotifier.value = RitualsState(
-        loading: false,
-        summary: summary,
-        rituals: rituals,
-        error: null,
-      );
-    } catch (e, s) {
-      _logger.severe("Failed to refresh rituals", e, s);
-      if (generation != _refreshGeneration) {
-        return;
-      }
-      stateNotifier.value = stateNotifier.value.copyWith(
-        loading: false,
-        error: e.toString(),
-      );
-    }
-  }
+        await _refresh(scheduleAll: scheduleAll);
+      });
 
-  Future<void> _handleCollectionDeleted(int collectionId) async {
-    final state = stateNotifier.value;
-    if (!state.loading &&
-        !_shouldPruneRitualsForDeletedCollection(collectionId)) {
-      return;
-    }
-
-    _debounce?.cancel();
-    final generation = ++_refreshGeneration;
-    final rituals = await _loadRituals();
-    final summary = _filterSummaryForRituals(state.summary, rituals);
-    if (generation != _refreshGeneration) {
-      return;
-    }
-    stateNotifier.value = RitualsState(
-      loading: false,
-      summary: summary,
-      rituals: rituals,
-      error: null,
-    );
-  }
-
-  bool _shouldPruneRitualsForDeletedCollection(int collectionId) {
-    for (final ritual in stateNotifier.value.rituals) {
-      final albumId = ritual.albumId;
-      if (albumId == null || albumId <= 0) {
-        return true;
-      }
-      if (albumId == collectionId) {
-        return true;
-      }
-      final collection = collectionsService.getCollectionByID(albumId);
-      if (collection == null || collection.isDeleted) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  Future<void> _handleCollectionRenamed(int collectionId) async {
-    final state = stateNotifier.value;
-    if (!state.loading &&
-        !state.rituals.any((ritual) => ritual.albumId == collectionId)) {
-      return;
-    }
-
-    _debounce?.cancel();
-    final generation = ++_refreshGeneration;
-    final rituals = await _loadRituals();
-    final summary = _filterSummaryForRituals(state.summary, rituals);
-    if (generation != _refreshGeneration) {
-      return;
-    }
-    stateNotifier.value = RitualsState(
-      loading: false,
-      summary: summary,
-      rituals: rituals,
-      error: null,
-    );
-  }
-
-  RitualsSummary? _filterSummaryForRituals(
-    RitualsSummary? summary,
-    List<Ritual> rituals,
-  ) {
-    if (summary == null) return null;
-    if (summary.ritualProgress.isEmpty) return summary;
-
-    final ritualIds = rituals.map((ritual) => ritual.id).toSet();
-    if (ritualIds.isEmpty) {
-      return RitualsSummary(
-        ritualProgress: const {},
-        generatedAt: summary.generatedAt,
-      );
-    }
-
-    final filtered = <String, RitualProgress>{};
-    for (final entry in summary.ritualProgress.entries) {
-      if (ritualIds.contains(entry.key)) {
-        filtered[entry.key] = entry.value;
-      }
-    }
-    if (filtered.length == summary.ritualProgress.length) {
-      return summary;
-    }
-    return RitualsSummary(
-      ritualProgress: filtered,
-      generatedAt: summary.generatedAt,
-    );
-  }
-
-  Future<RitualsSummary> _buildSummary(List<Ritual> rituals) async {
-    final userId = Configuration.instance.getUserID();
-    final now = DateTime.now();
-    final todayMidnight = DateTime(now.year, now.month, now.day);
-    final monthStart = DateTime(now.year, now.month, 1);
-    final lastDayOfMonth = DateTime(now.year, now.month + 1, 0);
-    final monthEndInclusive = lastDayOfMonth.isAfter(todayMidnight)
-        ? todayMidnight
-        : lastDayOfMonth;
-    if (userId == null) {
-      return RitualsSummary(ritualProgress: {}, generatedAt: DateTime.now());
-    }
-    final ritualAlbumIds = rituals
-        .map((r) => r.albumId)
-        .whereType<int>()
-        .where((id) => id > 0)
-        .toSet();
-
-    final Map<int, Set<int>> collectionDayKeys = {};
-    final Map<int, Map<int, EnteFile>> collectionRecentFilesByDay = {};
-    final Map<int, Map<int, int>> collectionRecentFileCountsByDay = {};
-
-    if (ritualAlbumIds.isEmpty) {
-      return RitualsSummary(
-        ritualProgress: const {},
-        generatedAt: DateTime.now(),
-      );
-    }
-
-    final files = await FilesDB.instance.getAllFilesFromCollections(
-      ritualAlbumIds,
-    );
-    final recentStart = todayMidnight.subtract(const Duration(days: 42));
-    for (final EnteFile file in files) {
-      final bool ownerMatches = file.ownerID == null
-          ? true
-          : file.ownerID == userId;
-      final bool eligible =
-          (file.uploadedFileID != null && file.uploadedFileID != -1) ||
-          (file.localID != null && file.localID!.isNotEmpty);
-      if (!(ownerMatches && eligible)) {
+  void _relinkFolder(List<Ritual> items, MediaFolder from, String target) {
+    for (var index = items.length - 1; index >= 0; index--) {
+      final ritual = items[index];
+      final folder = ritual.folder;
+      if (folder.volume != from.volume || !folder.path.startsWith(from.path)) {
         continue;
       }
-      if (file.creationTime == null) continue;
-      final int? collectionId = file.collectionID;
-      if (collectionId == null || collectionId <= 0) continue;
-      if (!ritualAlbumIds.contains(collectionId)) continue;
-
-      final date = DateTime.fromMicrosecondsSinceEpoch(
-        file.creationTime!,
-      ).toLocal();
-      final bucket = DateTime(date.year, date.month, date.day);
-      if (bucket.isAfter(todayMidnight)) continue;
-      final dayKey = bucket.millisecondsSinceEpoch;
-      collectionDayKeys.putIfAbsent(collectionId, () => <int>{}).add(dayKey);
-
-      if (bucket.isBefore(recentStart)) continue;
-      final countsByDay = collectionRecentFileCountsByDay.putIfAbsent(
-        collectionId,
-        () => <int, int>{},
-      );
-      countsByDay.update(dayKey, (value) => value + 1, ifAbsent: () => 1);
-      final byDay = collectionRecentFilesByDay.putIfAbsent(
-        collectionId,
-        () => {},
-      );
-      final existing = byDay[dayKey];
-      if (existing == null) {
-        byDay[dayKey] = file;
-        continue;
-      }
-      if ((existing.creationTime ?? -1) < (file.creationTime ?? -1)) {
-        byDay[dayKey] = file;
+      if (target.isEmpty) {
+        items.removeAt(index);
+      } else {
+        items[index] = ritual.withFolder(
+          MediaFolder(
+            volume: from.volume,
+            path: folder.path.replaceFirst(from.path, target),
+          ),
+        );
       }
     }
-
-    final ritualProgress = <String, RitualProgress>{};
-    for (final ritual in rituals) {
-      final albumId = ritual.albumId;
-      if (albumId == null || albumId <= 0) continue;
-      final dates = collectionDayKeys[albumId] ?? <int>{};
-      final ritualLongestOverall = _longestScheduledStreakFromDayKeys(
-        dates,
-        ritual.daysOfWeek,
-        todayMidnight: todayMidnight,
-      );
-      final ritualCurrent = currentScheduledStreakFromDayKeys(
-        dates,
-        ritual.daysOfWeek,
-        todayMidnight: todayMidnight,
-      );
-      final ritualLongestThisMonth = longestScheduledStreakInRange(
-        dates,
-        ritual.daysOfWeek,
-        startDay: monthStart,
-        endDayInclusive: monthEndInclusive,
-      );
-
-      ritualProgress[ritual.id] = RitualProgress(
-        ritualId: ritual.id,
-        completedDayKeys: dates,
-        recentFilesByDay: collectionRecentFilesByDay[albumId] ?? const {},
-        recentFileCountsByDay:
-            collectionRecentFileCountsByDay[albumId] ?? const {},
-        currentStreak: ritualCurrent,
-        longestStreakOverall: ritualLongestOverall,
-        longestStreakThisMonth: ritualLongestThisMonth,
-      );
-    }
-
-    return RitualsSummary(
-      ritualProgress: ritualProgress,
-      generatedAt: DateTime.now(),
-    );
-  }
-
-  Future<List<Ritual>> _loadRituals() async {
-    final raw = _preferences.getStringList(_ritualsPrefsKey) ?? [];
-    final rituals = raw
-        .map((str) => Ritual.fromJson(Map<String, dynamic>.from(_decode(str))))
-        .where((element) => element.id.isNotEmpty)
-        .toList(growable: true);
-    return _pruneOrphanedRituals(rituals);
-  }
-
-  Future<List<Ritual>> _pruneOrphanedRituals(List<Ritual> rituals) async {
-    if (rituals.isEmpty) return rituals;
-
-    final removed = <Ritual>[];
-    final updated = <Ritual>[];
-    bool namesUpdated = false;
-
-    for (final ritual in rituals) {
-      final albumId = ritual.albumId;
-      if (albumId == null || albumId <= 0) {
-        removed.add(ritual);
-        continue;
-      }
-      final collection = collectionsService.getCollectionByID(albumId);
-      if (collection == null || collection.isDeleted) {
-        removed.add(ritual);
-        continue;
-      }
-
-      final currentAlbumName = collection.displayName;
-      if (ritual.albumName != currentAlbumName) {
-        namesUpdated = true;
-        updated.add(ritual.copyWith(albumName: currentAlbumName));
-        continue;
-      }
-
-      updated.add(ritual);
-    }
-
-    if (removed.isEmpty && !namesUpdated) return rituals;
-
-    if (removed.isNotEmpty) {
-      _logger.info(
-        "Pruning ${removed.length} orphaned rituals (missing/deleted album)",
-      );
-    }
-    if (namesUpdated) {
-      _logger.info("Updating ritual album names to match renamed albums");
-    }
-
-    await _persistRituals(updated);
-    for (final ritual in removed) {
-      await NotificationService.instance.clearAllScheduledNotifications(
-        containingPayload: "ritualId=${ritual.id}",
-        logLines: false,
-      );
-    }
-    return updated;
-  }
-
-  Map<String, dynamic> _decode(String value) {
-    try {
-      final decoded = jsonDecode(value);
-      if (decoded is Map<String, dynamic>) {
-        return decoded;
-      }
-      if (decoded is Map) {
-        return Map<String, dynamic>.from(decoded);
-      }
-      return <String, dynamic>{};
-    } catch (_) {
-      return <String, dynamic>{};
-    }
-  }
-
-  String _encode(Ritual ritual) => jsonEncode(ritual.toJson());
-
-  Future<void> saveRitual(Ritual ritual) async {
-    final rituals = await _loadRituals();
-    final existingIndex = rituals.indexWhere((r) => r.id == ritual.id);
-    final bool isNew = existingIndex == -1;
-    final Ritual? previous = isNew ? null : rituals[existingIndex];
-    final bool albumChanged = previous?.albumId != ritual.albumId;
-    if (isNew) {
-      rituals.add(ritual);
-    } else {
-      rituals[existingIndex] = ritual;
-    }
-    await _persistRituals(rituals);
-    unawaited(_scheduleRitualNotifications(ritual));
-
-    if (isNew || albumChanged) {
-      await refresh();
-    } else {
-      stateNotifier.value = stateNotifier.value.copyWith(
-        rituals: rituals,
-        loading: false,
-        error: null,
-      );
-    }
-  }
-
-  Future<void> deleteRitual(String id) async {
-    final rituals = await _loadRituals();
-    rituals.removeWhere((r) => r.id == id);
-    await _persistRituals(rituals);
-    _logger.info("Clearing scheduled notifications for ritual $id (delete)");
-    await NotificationService.instance.clearAllScheduledNotifications(
-      containingPayload: "ritualId=$id",
-      logLines: false,
-    );
-    await refresh();
   }
 
   Future<void> _persistRituals(List<Ritual> rituals) async {
-    final encoded = rituals.map(_encode).toList();
-    await _preferences.setStringList(_ritualsPrefsKey, encoded);
+    final encoded = rituals.map((r) => jsonEncode(r.toJson())).toList();
+    final saved = await ServiceLocator.instance.prefs.setStringList(
+      _ritualsPrefsKey,
+      encoded,
+    );
+    if (!saved) throw StateError("Could not persist rituals");
   }
 
-  Future<void> _scheduleRitualNotifications(Ritual ritual) async {
-    _logger.info(
-      "Clearing scheduled notifications for ritual ${ritual.id} (save path)",
-    );
-    await NotificationService.instance.clearAllScheduledNotifications(
-      containingPayload: ritual.id,
-      logLines: false,
-    );
-    if (!ritual.remindersEnabled) {
-      _logger.info(
-        "Skipping scheduling ritual reminders for ritual ${ritual.id} (reminders disabled)",
-      );
-      return;
-    }
-    _logger.info(
-      "Scheduling ritual reminders for ritual ${ritual.id} (save path)",
-    );
+  Future<void> _refresh({String? changed, bool scheduleAll = false}) async {
+    _debounce?.cancel();
+    final items = rituals;
+    final previous = stateNotifier.value;
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
-    final todayIndex = today.weekday % 7;
-    final shouldCheckToday =
-        ritual.daysOfWeek.length == 7 && ritual.daysOfWeek[todayIndex];
-    final albumId = ritual.albumId;
-    final skipToday = shouldCheckToday && albumId != null && albumId > 0
-        ? await _hasAddedPhotoToday(albumId)
-        : false;
+    final days = <String, Set<int>>{};
+    final linkedAssets = <String>{};
+    final completed = <String>{};
+    final streaks = <String, int>{};
+    for (final ritual in items) {
+      final folder = ritual.folder;
+      if (!days.containsKey(folder.id)) {
+        try {
+          final times = await DeviceFolderService.instance.creationTimes(
+            folder,
+          );
+          linkedAssets.addAll(times.keys);
+          days[folder.id] = times.values
+              .map(wallClockDateTime)
+              .map(
+                (date) => DateTime(
+                  date.year,
+                  date.month,
+                  date.day,
+                ).millisecondsSinceEpoch,
+              )
+              .toSet();
+        } catch (e, s) {
+          _logger.warning("Failed to load ritual dates", e, s);
+          days[folder.id] = {};
+        }
+      }
+      final keys = days[folder.id]!;
+      if (keys.contains(today.millisecondsSinceEpoch)) completed.add(ritual.id);
+      streaks[ritual.id] = currentScheduledStreakFromDayKeys(
+        keys,
+        ritual.daysOfWeek,
+        todayMidnight: today,
+      );
+    }
+    _linkedAssets = linkedAssets;
+    stateNotifier.value = RitualsState(
+      rituals: items,
+      streaks: streaks,
+      completedToday: completed,
+    );
+    _midnight?.cancel();
+    if (items.isNotEmpty) {
+      final tomorrow = DateTime(now.year, now.month, now.day + 1);
+      _midnight = Timer(
+        tomorrow.difference(now),
+        () => _lock.synchronized(() => _refresh(scheduleAll: true)),
+      );
+    }
+    final enabled = items.where((r) => r.remindersEnabled);
+    for (final old in previous.rituals) {
+      if (old.remindersEnabled && !enabled.any((r) => r.id == old.id)) {
+        await _clearReminders(old.id);
+      }
+    }
+    for (final ritual in enabled) {
+      final done = completed.contains(ritual.id);
+      if (scheduleAll ||
+          changed == ritual.id ||
+          done != previous.completedToday.contains(ritual.id)) {
+        try {
+          await _scheduleRitualNotifications(ritual, done);
+        } catch (e, s) {
+          _logger.warning("Failed to schedule ritual reminders", e, s);
+        }
+      }
+    }
+  }
+
+  Future<void> _clearReminders(String id) => NotificationService.instance
+      .clearAllScheduledNotifications(containingPayload: id, logLines: false);
+
+  Future<void> _scheduleRitualNotifications(
+    Ritual ritual,
+    bool skipToday,
+  ) async {
+    await _clearReminders(ritual.id);
+    final now = DateTime.now();
     final baseId = ritual.id.hashCode & 0x7fffffff;
     final l10n = await LanguageService.locals;
     int scheduled = 0;
@@ -505,16 +237,12 @@ class RitualsService {
           scheduled < _maxScheduledNotificationsPerRitual;
       offset++
     ) {
-      final targetDate = today.add(Duration(days: offset));
+      final targetDate = DateTime(now.year, now.month, now.day + offset);
       final dayIndex = targetDate.weekday % 7; // Sunday -> 0
       if (!ritual.daysOfWeek[dayIndex]) continue;
       if (offset == 0 && skipToday) {
         continue;
       }
-      final icon = ritual.icon.isEmpty ? "📸" : ritual.icon;
-      final title = ritual.title.trim().isEmpty
-          ? icon
-          : "$icon ${ritual.title.trim()}";
       final scheduledDate = DateTime(
         targetDate.year,
         targetDate.month,
@@ -525,103 +253,19 @@ class RitualsService {
       if (scheduledDate.isBefore(now)) {
         continue;
       }
-      await NotificationService.instance.scheduleNotification(
-        title,
+      final success = await NotificationService.instance.scheduleNotification(
+        ritual.title,
         message: l10n.ritualNotificationMessage,
-        id: baseId + scheduled,
+        id: (baseId + scheduled) & 0x7fffffff,
         channelID: "ritual_reminders",
         channelName: l10n.ritualsTitle,
-        payload: Uri(
-          scheme: "ente",
-          host: "camera",
-          queryParameters: {
-            "ritualId": ritual.id,
-            "albumId": ritual.albumId?.toString() ?? "",
-          },
-        ).toString(),
+        payload: ritual.id,
         dateTime: scheduledDate,
         logSchedule: false,
       );
+      if (!success) break;
       scheduled += 1;
     }
-  }
-
-  Future<void> _handleRitualNotificationsForUpdatedFiles(
-    FilesUpdatedEvent event,
-  ) async {
-    if (event.type != EventType.addedOrUpdated) return;
-    final updatedCollectionIds = event.updatedFiles
-        .map((file) => file.collectionID)
-        .whereType<int>()
-        .where((id) => id > 0)
-        .toSet();
-    if (updatedCollectionIds.isEmpty) return;
-    final rituals = stateNotifier.value.rituals;
-    if (rituals.isEmpty) return;
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final todayIndex = today.weekday % 7;
-
-    for (final ritual in rituals) {
-      final albumId = ritual.albumId;
-      if (albumId == null || albumId <= 0) continue;
-      if (!updatedCollectionIds.contains(albumId)) continue;
-      if (!ritual.remindersEnabled) continue;
-      if (ritual.daysOfWeek.length != 7 || !ritual.daysOfWeek[todayIndex]) {
-        continue;
-      }
-      if (_notificationRescheduleInFlight.contains(ritual.id)) {
-        continue;
-      }
-      _notificationRescheduleInFlight.add(ritual.id);
-      try {
-        final hasAddedToday = await _hasAddedPhotoToday(albumId);
-        if (hasAddedToday) {
-          await _scheduleRitualNotifications(ritual);
-        }
-      } finally {
-        _notificationRescheduleInFlight.remove(ritual.id);
-      }
-    }
-  }
-
-  Future<bool> _hasAddedPhotoToday(int albumId) async {
-    final userId = Configuration.instance.getUserID();
-    if (userId == null) return false;
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final tomorrow = today.add(const Duration(days: 1));
-    final start = today.microsecondsSinceEpoch;
-    final end = tomorrow.microsecondsSinceEpoch;
-    try {
-      final lowerBound = max(start - 1, 0);
-      final files = await FilesDB.instance.getNewFilesInCollection(
-        albumId,
-        lowerBound,
-      );
-      for (final file in files) {
-        final createdTime = file.creationTime;
-        if (createdTime == null || createdTime < start || createdTime >= end) {
-          continue;
-        }
-        final ownerMatches = file.ownerID == null
-            ? true
-            : file.ownerID == userId;
-        if (!ownerMatches) continue;
-        final eligible =
-            (file.uploadedFileID != null && file.uploadedFileID != -1) ||
-            (file.localID != null && file.localID!.isNotEmpty);
-        if (!eligible) continue;
-        return true;
-      }
-    } catch (e, s) {
-      _logger.warning(
-        "Failed to check ritual album additions for $albumId",
-        e,
-        s,
-      );
-    }
-    return false;
   }
 
   int currentScheduledStreakFromDayKeys(
@@ -630,13 +274,13 @@ class RitualsService {
     required DateTime todayMidnight,
   }) {
     if (dayKeys.isEmpty) return 0;
-    if (daysOfWeek.length != 7) return 0;
+    if (daysOfWeek.length != 7 || !daysOfWeek.contains(true)) return 0;
 
     final start = _streakStartDateFromDayKeys(dayKeys, todayMidnight);
     int current = 0;
     for (var day = todayMidnight; !day.isBefore(start); day = _prevDay(day)) {
       final dayIndex = day.weekday % 7; // Sunday -> 0
-      if (!_isScheduledDay(daysOfWeek, dayIndex)) continue;
+      if (!daysOfWeek[dayIndex]) continue;
 
       final key = DateTime(day.year, day.month, day.day).millisecondsSinceEpoch;
       if (dayKeys.contains(key)) {
@@ -651,63 +295,6 @@ class RitualsService {
     return current;
   }
 
-  int _longestScheduledStreakFromDayKeys(
-    Set<int> dayKeys,
-    List<bool> daysOfWeek, {
-    required DateTime todayMidnight,
-  }) {
-    if (dayKeys.isEmpty) return 0;
-    if (daysOfWeek.length != 7) return 0;
-
-    final start = _streakStartDateFromDayKeys(dayKeys, todayMidnight);
-    int longest = 0;
-    int rolling = 0;
-    for (var day = start; !day.isAfter(todayMidnight); day = _nextDay(day)) {
-      final dayIndex = day.weekday % 7; // Sunday -> 0
-      if (!_isScheduledDay(daysOfWeek, dayIndex)) continue;
-
-      final key = DateTime(day.year, day.month, day.day).millisecondsSinceEpoch;
-      if (dayKeys.contains(key)) {
-        rolling += 1;
-        longest = max(longest, rolling);
-      } else {
-        rolling = 0;
-      }
-    }
-    return longest;
-  }
-
-  int longestScheduledStreakInRange(
-    Set<int> dayKeys,
-    List<bool> daysOfWeek, {
-    required DateTime startDay,
-    required DateTime endDayInclusive,
-  }) {
-    if (dayKeys.isEmpty) return 0;
-    if (daysOfWeek.length != 7) return 0;
-    if (endDayInclusive.isBefore(startDay)) return 0;
-
-    int longest = 0;
-    int rolling = 0;
-    for (
-      var day = startDay;
-      !day.isAfter(endDayInclusive);
-      day = _nextDay(day)
-    ) {
-      final dayIndex = day.weekday % 7; // Sunday -> 0
-      if (!_isScheduledDay(daysOfWeek, dayIndex)) continue;
-
-      final key = DateTime(day.year, day.month, day.day).millisecondsSinceEpoch;
-      if (dayKeys.contains(key)) {
-        rolling += 1;
-        longest = max(longest, rolling);
-      } else {
-        rolling = 0;
-      }
-    }
-    return longest;
-  }
-
   DateTime _streakStartDateFromDayKeys(
     Set<int> dayKeys,
     DateTime todayMidnight,
@@ -718,35 +305,5 @@ class RitualsService {
     return start.isAfter(todayMidnight) ? todayMidnight : start;
   }
 
-  bool _hasAnyEnabledRitualDays(List<bool> daysOfWeek) {
-    if (daysOfWeek.length != 7) return false;
-    for (final enabled in daysOfWeek) {
-      if (enabled) return true;
-    }
-    return false;
-  }
-
-  bool _isScheduledDay(List<bool> daysOfWeek, int dayIndex) {
-    if (daysOfWeek.length != 7) return false;
-    if (!_hasAnyEnabledRitualDays(daysOfWeek)) return true;
-    return daysOfWeek[dayIndex];
-  }
-
-  DateTime _nextDay(DateTime day) => DateTime(day.year, day.month, day.day + 1);
-
   DateTime _prevDay(DateTime day) => DateTime(day.year, day.month, day.day - 1);
-
-  Ritual createEmptyRitual() {
-    return Ritual(
-      id: newID("ritual"),
-      title: "",
-      daysOfWeek: List<bool>.filled(7, true),
-      timeOfDay: const TimeOfDay(hour: 9, minute: 0),
-      remindersEnabled: true,
-      albumId: null,
-      albumName: null,
-      icon: "📸",
-      createdAt: DateTime.now(),
-    );
-  }
 }

@@ -9,17 +9,15 @@ import "package:flutter_animate/flutter_animate.dart";
 import "package:logging/logging.dart";
 import "package:photos/data/months.dart";
 import "package:photos/models/file/file_type.dart";
-import "package:photos/models/search/album_search_result.dart";
 import "package:photos/models/search/device_album_search_result.dart";
 import "package:photos/models/search/generic_search_result.dart";
 import "package:photos/models/search/index_of_indexed_stack.dart";
 import 'package:photos/models/search/search_result.dart';
 import "package:photos/models/search/search_types.dart";
-import "package:photos/services/collections_service.dart";
 import "package:photos/services/date_parse_service.dart";
 import "package:photos/theme/ente_theme.dart";
 import "package:photos/ui/components/thumbnail_list_item.dart";
-import "package:photos/ui/viewer/gallery/collection_page.dart";
+import "package:photos/ui/device_folders/folder_page.dart";
 import "package:photos/ui/viewer/gallery/device/device_folder_page.dart";
 import "package:photos/ui/viewer/search/result/search_result_widget.dart";
 import "package:photos/ui/viewer/search/search_query_utils.dart";
@@ -36,82 +34,92 @@ class SearchSuggestionsWidget extends StatefulWidget {
 }
 
 class _SearchSuggestionsWidgetState extends State<SearchSuggestionsWidget> {
-  Stream<List<SearchResult>>? resultsStream;
-  final queueOfSearchResults = <List<SearchResult>>[];
   final Map<_SearchResultsSection, List<SearchResult>> _sectionedResults = {};
-  StreamSubscription<List<SearchResult>>? subscription;
-  Timer? timer;
-  late final VoidCallback _searchResultsStreamNotifierListener;
+  final _scrollController = ScrollController(keepScrollOffset: false);
+  double? _pendingOffset;
+  StreamSubscription<List<SearchResult>>? _subscription;
+  Timer? _timer;
   String? _cachedSectionOrderQuery;
   Locale? _cachedSectionOrderLocale;
   List<_SearchResultsSection>? _cachedSectionOrder;
 
-  static const _surfaceNewResultsInterval = 50;
-
   @override
   void initState() {
     super.initState();
-    _searchResultsStreamNotifierListener = () {
-      IndexOfStackNotifier().searchState = SearchState.searching;
-      final resultsStream = SearchWidgetState.searchResultsStreamNotifier.value;
-
-      _sectionedResults.clear();
-      releaseResources();
-
-      subscription = resultsStream!.listen(
-        (searchResults) {
-          // Empty results clear the suggestions when the query is cleared.
-          if (searchResults.isNotEmpty) {
-            IndexOfStackNotifier().searchState = SearchState.notEmpty;
-          }
-          queueOfSearchResults.add(searchResults);
-        },
-        onDone: () {
-          Future.delayed(
-            const Duration(milliseconds: _surfaceNewResultsInterval + 20),
-            () {
-              if (_resultsCount == 0) {
-                IndexOfStackNotifier().searchState = SearchState.empty;
-              }
-            },
-          );
-          SearchWidgetState.isLoading.value = false;
-        },
-      );
-
-      generateResultWidgetsInIntervalsFromQueue();
-    };
-    SearchWidgetState.searchResultsStreamNotifier.addListener(
-      _searchResultsStreamNotifierListener,
-    );
+    // Scrolling the partial results takes precedence over restoration.
+    _scrollController.addListener(() => _pendingOffset = null);
+    SearchWidgetState.searchResultsStreamNotifier.addListener(_onSearchChanged);
   }
 
-  void releaseResources() {
-    subscription?.cancel();
-    timer?.cancel();
-    queueOfSearchResults.clear();
+  void _restoreScroll(Duration _) {
+    final offset = _pendingOffset;
+    if (offset == null || !mounted || !_scrollController.hasClients) return;
+    final position = _scrollController.position;
+    if (_subscription != null && offset > position.maxScrollExtent) return;
+    _pendingOffset = null;
+    position.jumpTo(offset.clamp(0.0, position.maxScrollExtent).toDouble());
   }
 
-  void generateResultWidgetsInIntervalsFromQueue() {
-    timer = Timer.periodic(
-      const Duration(milliseconds: _surfaceNewResultsInterval),
-      (timer) {
-        if (queueOfSearchResults.isNotEmpty) {
-          for (List<SearchResult> event in queueOfSearchResults) {
-            _addResultsToSections(_sectionedResults, event);
-          }
-          queueOfSearchResults.clear();
-          setState(() {});
+  void _stopSearch() {
+    _subscription?.cancel();
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  void _onSearchChanged() {
+    _stopSearch();
+    final stream = SearchWidgetState.searchResultsStreamNotifier.value;
+    final query = SearchWidgetState.query;
+    if (query.isEmpty || query != _cachedSectionOrderQuery) {
+      _pendingOffset = null;
+    } else if (_sectionedResults.isNotEmpty &&
+        _scrollController.hasClients &&
+        _scrollController.offset > 0) {
+      // An interrupted refresh may still be too short for the original offset.
+      _pendingOffset ??= _scrollController.offset;
+    }
+    setState(_sectionedResults.clear);
+    SearchWidgetState.isLoading.value = true;
+    IndexOfStackNotifier().searchState = SearchState.searching;
+    if (stream == null) return;
+    final pending = <SearchResult>[];
+    void flush() {
+      _timer?.cancel();
+      _timer = null;
+      if (pending.isEmpty && _pendingOffset == null) return;
+      setState(() => _addResultsToSections(_sectionedResults, pending));
+      pending.clear();
+      if (_pendingOffset != null) {
+        WidgetsBinding.instance.addPostFrameCallback(_restoreScroll);
+      }
+    }
+
+    _subscription = stream.listen(
+      (results) {
+        if (results.isEmpty) return;
+        pending.addAll(results);
+        _timer ??= Timer(const Duration(milliseconds: 50), flush);
+      },
+      onDone: () {
+        _subscription = null;
+        flush();
+        if (_sectionedResults.isEmpty) {
+          _pendingOffset = null;
         }
+        IndexOfStackNotifier().searchState = _sectionedResults.isEmpty
+            ? SearchState.empty
+            : SearchState.notEmpty;
+        SearchWidgetState.isLoading.value = false;
       },
     );
   }
 
   @override
   void dispose() {
-    releaseResources();
+    _stopSearch();
+    _scrollController.dispose();
     SearchWidgetState.searchResultsStreamNotifier.removeListener(
-      _searchResultsStreamNotifierListener,
+      _onSearchChanged,
     );
     super.dispose();
   }
@@ -145,18 +153,18 @@ class _SearchSuggestionsWidgetState extends State<SearchSuggestionsWidget> {
       backgroundColor: resultsBackground,
       body: Padding(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: ListView(
+        // Unmount stale rows while refreshing without scrolling an empty list.
+        child: sectionWidgets.isEmpty
+            ? const SizedBox.shrink()
+            : ListView(
+                key: ObjectKey(
+                  SearchWidgetState.searchResultsStreamNotifier.value,
+                ),
+                controller: _scrollController,
                 physics: const BouncingScrollPhysics(),
                 padding: const EdgeInsets.only(bottom: bottomPadding),
                 children: sectionWidgets,
               ),
-            ),
-          ],
-        ),
       ),
     );
   }
@@ -268,42 +276,26 @@ class SearchResultsWidgetGenerator extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (result is AlbumSearchResult) {
-      final AlbumSearchResult albumSearchResult = result as AlbumSearchResult;
-      return SearchResultWidget(
-        result,
-        resultCount: CollectionsService.instance.getFileCount(
-          albumSearchResult.collectionWithThumbnail.collection,
-        ),
-        showTypeLabel: showTypeLabel,
-        onResultTap:
-            onResultTap ??
-            () => routeToPage(
-              context,
-              CollectionPage(
-                albumSearchResult.collectionWithThumbnail,
-                tagPrefix: result.heroTag(),
-              ),
-              useFadeTransition: true,
-            ),
-      );
-    } else if (result is DeviceAlbumSearchResult) {
+    if (result is DeviceAlbumSearchResult) {
       final deviceResult = result as DeviceAlbumSearchResult;
       return SearchResultWidget(
         result,
-        resultCount: Future.value(deviceResult.deviceCollection.count),
         showTypeLabel: showTypeLabel,
         onResultTap:
             onResultTap ??
-            () => routeToPage(
-              context,
-              DeviceFolderPage(
-                deviceResult.deviceCollection,
-                coverHeroTag:
-                    result.heroTag() + (result.previewThumbnail()?.tag ?? ""),
-              ),
-              useFadeTransition: true,
-            ),
+            () async {
+              final collection = deviceResult.deviceCollection;
+              final heroTag =
+                  result.heroTag() + (collection.thumbnail?.tag ?? "");
+              final folder = collection.folder;
+              await routeToPage(
+                context,
+                folder != null
+                    ? FolderPage(folder, coverHeroTag: heroTag)
+                    : DeviceFolderPage(collection, coverHeroTag: heroTag),
+                useFadeTransition: true,
+              );
+            },
       );
     } else if (result is GenericSearchResult) {
       return SearchResultWidget(
@@ -322,15 +314,7 @@ class SearchResultsWidgetGenerator extends StatelessWidget {
   }
 }
 
-enum _SearchResultsSection {
-  people,
-  shared,
-  albums,
-  magic,
-  files,
-  locations,
-  moments,
-}
+enum _SearchResultsSection { people, albums, magic, files, locations, moments }
 
 const List<_SearchResultsSection> _defaultSectionOrder = [
   _SearchResultsSection.magic,
@@ -338,7 +322,6 @@ const List<_SearchResultsSection> _defaultSectionOrder = [
   _SearchResultsSection.locations,
   _SearchResultsSection.moments,
   _SearchResultsSection.albums,
-  _SearchResultsSection.shared,
   _SearchResultsSection.files,
 ];
 
@@ -494,9 +477,6 @@ _SearchResultsSection _sectionForResult(SearchResult result) {
   switch (result.type()) {
     case ResultType.faces:
       return _SearchResultsSection.people;
-    case ResultType.shared:
-      return _SearchResultsSection.shared;
-    case ResultType.collection:
     case ResultType.deviceCollection:
       return _SearchResultsSection.albums;
     case ResultType.magic:
@@ -512,7 +492,6 @@ _SearchResultsSection _sectionForResult(SearchResult result) {
     case ResultType.fileType:
     case ResultType.fileExtension:
     case ResultType.fileCaption:
-    case ResultType.uploader:
     case ResultType.cameraMake:
     case ResultType.cameraModel:
       return _SearchResultsSection.files;
@@ -523,10 +502,8 @@ String _sectionTitle(BuildContext context, _SearchResultsSection section) {
   switch (section) {
     case _SearchResultsSection.people:
       return context.strings.people;
-    case _SearchResultsSection.shared:
-      return context.strings.shared;
     case _SearchResultsSection.albums:
-      return context.strings.albums;
+      return context.strings.galleryFolders;
     case _SearchResultsSection.magic:
       return context.strings.magic;
     case _SearchResultsSection.files:
@@ -542,8 +519,6 @@ List<List<dynamic>> _sectionIcon(_SearchResultsSection section) {
   switch (section) {
     case _SearchResultsSection.people:
       return HugeIcons.strokeRoundedUserMultiple;
-    case _SearchResultsSection.shared:
-      return HugeIcons.strokeRoundedShare08;
     case _SearchResultsSection.albums:
       return HugeIcons.strokeRoundedImage01;
     case _SearchResultsSection.magic:

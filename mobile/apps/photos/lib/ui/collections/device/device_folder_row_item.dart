@@ -4,78 +4,72 @@ import "package:ente_strings/ente_strings.dart";
 import "package:figma_squircle/figma_squircle.dart";
 import 'package:flutter/material.dart';
 import 'package:photos/models/device_collection.dart';
-import "package:photos/service_locator.dart";
-import "package:photos/ui/components/collection_share_badge.dart";
 import 'package:photos/ui/viewer/file/thumbnail_widget.dart';
 import 'package:photos/ui/viewer/gallery/device/device_folder_page.dart';
 
 class DeviceFolderRowItem extends StatelessWidget {
   final DeviceCollection deviceCollection;
+  final Widget? coverWidget;
+  final VoidCallback? onTap;
   final double sideOfThumbnail;
 
   static const _cornerRadius = 20.0;
   static const _cornerSmoothing = 0.6;
-  static const _overlayPadding = 8.0;
   static const _thumbnailToTextSpacing = 8.0;
   static const _titleToSubtitleSpacing = 2.0;
 
   const DeviceFolderRowItem(
     this.deviceCollection, {
     this.sideOfThumbnail = 120,
+    this.coverWidget,
+    this.onTap,
     super.key,
   });
 
   @override
   Widget build(BuildContext context) {
-    final isBackedUp = deviceCollection.shouldBackup;
     final colors = context.componentColors;
     return GestureDetector(
+      onTap:
+          onTap ??
+          () {
+            routeToPage(
+              context,
+              DeviceFolderPage(deviceCollection),
+              useFadeTransition: true,
+            );
+          },
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           SizedBox(
             height: sideOfThumbnail,
             width: sideOfThumbnail,
-            child: Stack(
-              clipBehavior: Clip.none,
-              alignment: Alignment.center,
-              children: [
-                Hero(
-                  tag: "device_folder:${deviceCollection.id}",
-                  createRectTween: (begin, end) =>
-                      RectTween(begin: begin, end: end),
-                  transitionOnUserGestures: true,
-                  child: ClipSmoothRect(
-                    radius: SmoothBorderRadius(
-                      cornerRadius: _cornerRadius,
-                      cornerSmoothing: _cornerSmoothing,
-                    ),
-                    child: SizedBox(
-                      height: sideOfThumbnail,
-                      width: sideOfThumbnail,
-                      child: Stack(
-                        children: [
-                          ThumbnailWidget(
-                            deviceCollection.thumbnail!,
-                            shouldShowSyncStatus: false,
-                            key: Key(
-                              "device_folder:" +
-                                  deviceCollection.name +
-                                  deviceCollection.thumbnail!.tag,
-                            ),
-                          ),
-                          if (!isBackedUp && !isLocalGalleryMode)
-                            const Positioned(
-                              right: _overlayPadding,
-                              bottom: _overlayPadding,
-                              child: CollectionUnSyncedBadge(),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
+            child: Hero(
+              tag: "device_folder:${deviceCollection.id}",
+              createRectTween: (begin, end) =>
+                  RectTween(begin: begin, end: end),
+              transitionOnUserGestures: true,
+              child: ClipSmoothRect(
+                radius: SmoothBorderRadius(
+                  cornerRadius: _cornerRadius,
+                  cornerSmoothing: _cornerSmoothing,
                 ),
-              ],
+                child: SizedBox(
+                  height: sideOfThumbnail,
+                  width: sideOfThumbnail,
+                  child:
+                      coverWidget ??
+                      ThumbnailWidget(
+                        deviceCollection.thumbnail!,
+                        key: Key(
+                          "device_folder:" +
+                              deviceCollection.name +
+                              deviceCollection.thumbnail!.tag,
+                        ),
+                      ),
+                ),
+              ),
             ),
           ),
           const SizedBox(height: _thumbnailToTextSpacing),
@@ -104,13 +98,6 @@ class DeviceFolderRowItem extends StatelessWidget {
           ),
         ],
       ),
-      onTap: () {
-        routeToPage(
-          context,
-          DeviceFolderPage(deviceCollection),
-          useFadeTransition: true,
-        );
-      },
     );
   }
 }

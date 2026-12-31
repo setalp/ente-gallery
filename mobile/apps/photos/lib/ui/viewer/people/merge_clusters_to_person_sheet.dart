@@ -9,13 +9,12 @@ import "package:ente_ui/components/loading_widget.dart";
 import "package:flutter/material.dart";
 import "package:logging/logging.dart";
 import "package:photos/core/event_bus.dart";
+import "package:photos/db/ml/db.dart";
 import "package:photos/events/people_sort_order_change_event.dart";
 import "package:photos/models/ml/face/person.dart";
 import "package:photos/models/search/generic_search_result.dart";
 import "package:photos/models/search/search_constants.dart";
 import "package:photos/service_locator.dart";
-import "package:photos/services/machine_learning/face_ml/face_filtering/face_filtering_constants.dart";
-import "package:photos/services/machine_learning/face_ml/feedback/face_distances.dart";
 import "package:photos/services/search_service.dart";
 import "package:photos/settings/local_settings.dart";
 import "package:photos/theme/ente_theme.dart";
@@ -52,10 +51,7 @@ Future<MergePersonSelectionResult?> showMergeClustersToPersonPage(
 }
 
 Future<List<GenericSearchResult>> loadMergeablePersons() async {
-  final results = await SearchService.instance.getAllFace(
-    null,
-    minClusterSize: kMinimumClusterSizeAllFaces,
-  );
+  final results = await SearchService.instance.getAllFace(null);
   return results
       .where(
         (result) =>
@@ -631,9 +627,9 @@ class _MergeClustersToPersonPageState extends State<MergeClustersToPersonPage> {
     if (personIds.isEmpty) {
       return {};
     }
-    return FaceDistances.instance.maxSimilaritiesToPersons(
-      seedClusterId,
-      personIds,
+    return (await MLDataDB.instance.store).maxSimilaritiesToPersons(
+      clusterId: seedClusterId,
+      personIds: personIds.toList(growable: false),
     );
   }
 }

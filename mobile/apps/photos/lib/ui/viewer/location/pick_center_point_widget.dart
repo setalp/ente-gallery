@@ -1,15 +1,11 @@
 import "package:ente_strings/ente_strings.dart";
 import "package:flutter/material.dart";
 import "package:modal_bottom_sheet/modal_bottom_sheet.dart";
-import "package:photos/core/constants.dart";
 import "package:photos/core/event_bus.dart";
 import "package:photos/db/files_db.dart";
 import "package:photos/events/local_photos_updated_event.dart";
-import "package:photos/models/file_load_result.dart";
 import "package:photos/models/location/location.dart";
 import "package:photos/models/selected_files.dart";
-import "package:photos/services/collections_service.dart";
-import "package:photos/services/filter/db_filters.dart";
 import "package:photos/theme/colors.dart";
 import "package:photos/theme/ente_theme.dart";
 import "package:photos/ui/components/bottom_of_title_bar_widget.dart";
@@ -40,19 +36,26 @@ Future<Location?> showPickCenterPointSheet(
   );
 }
 
-class PickCenterPointWidget extends StatelessWidget {
+class PickCenterPointWidget extends StatefulWidget {
   final String? locationTagName;
 
   const PickCenterPointWidget(this.locationTagName, {super.key});
 
   @override
-  Widget build(BuildContext context) {
-    final ValueNotifier<bool> isFileSelected = ValueNotifier(false);
-    final selectedFiles = SelectedFiles();
-    selectedFiles.addListener(() {
-      isFileSelected.value = selectedFiles.files.isNotEmpty;
-    });
+  State<PickCenterPointWidget> createState() => _PickCenterPointWidgetState();
+}
 
+class _PickCenterPointWidgetState extends State<PickCenterPointWidget> {
+  final selectedFiles = SelectedFiles.forPicker();
+
+  @override
+  void dispose() {
+    selectedFiles.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(0, 32, 0, 8),
       child: SizedBox(
@@ -67,7 +70,8 @@ class PickCenterPointWidget extends StatelessWidget {
                     title: TitleBarTitleWidget(
                       title: context.strings.pickCenterPoint,
                     ),
-                    caption: locationTagName ?? context.strings.newLocation,
+                    caption:
+                        widget.locationTagName ?? context.strings.newLocation,
                     showCloseButton: true,
                   ),
                   Expanded(
@@ -79,24 +83,12 @@ class PickCenterPointWidget extends StatelessWidget {
                               creationEndTime, {
                               limit,
                               asc,
-                            }) async {
-                              final collectionsToHide = CollectionsService
-                                  .instance
-                                  .archivedOrHiddenCollectionIds();
-                              FileLoadResult result;
-                              result = await FilesDB.instance
-                                  .fetchAllUploadedAndSharedFilesWithLocation(
-                                    galleryLoadStartTime,
-                                    galleryLoadEndTime,
-                                    limit: null,
-                                    asc: false,
-                                    filterOptions: DBFilterOptions(
-                                      ignoredCollectionIDs: collectionsToHide,
-                                      hideIgnoredForUpload: true,
-                                    ),
-                                  );
-                              return result;
-                            },
+                            }) => FilesDB.instance.fetchLocalFilesWithLocation(
+                              creationStartTime,
+                              creationEndTime,
+                              limit: limit,
+                              asc: asc,
+                            ),
                         reloadEvent: Bus.instance.on<LocalPhotosUpdatedEvent>(),
                         tagPrefix: "pick_center_point_gallery",
                         selectedFiles: selectedFiles,
@@ -131,9 +123,10 @@ class PickCenterPointWidget extends StatelessWidget {
                     child: Padding(
                       // The 1 pixel inner stroke completes the 16 pixel inset.
                       padding: const EdgeInsets.fromLTRB(16, 15, 16, 8),
-                      child: ValueListenableBuilder(
-                        valueListenable: isFileSelected,
-                        builder: (context, bool value, _) {
+                      child: ListenableBuilder(
+                        listenable: selectedFiles,
+                        builder: (context, _) {
+                          final value = selectedFiles.files.isNotEmpty;
                           return AnimatedSwitcher(
                             duration: const Duration(milliseconds: 300),
                             switchInCurve: Curves.easeInOutExpo,

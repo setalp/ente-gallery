@@ -19,6 +19,16 @@ void main() {
     await tempDir.delete(recursive: true);
   });
 
+  test("single and bulk imports share one local ID under contention", () async {
+    final db = OfflineFilesDB.instance;
+    final results = await Future.wait([
+      db.getOrCreateLocalIntId("same"),
+      db.getOrCreateLocalIntId("same"),
+      db.ensureLocalIntIds(["same"]).then((ids) => ids["same"]!),
+    ]);
+    expect(results.toSet(), hasLength(1));
+  });
+
   test(
     "handles local ID lookups larger than a single SQL bind batch",
     () async {

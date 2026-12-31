@@ -215,7 +215,8 @@ fn environment() -> MlResult<Environment> {
     if let Some(environment) = current.as_ref() {
         return Ok(environment.clone());
     }
-    let environment = ort::init().build()?;
+    // Explicitly disable runtime telemetry for every model/session.
+    let environment = ort::init().with_telemetry(false).build()?;
     *current = Some(environment.clone());
     Ok(environment)
 }

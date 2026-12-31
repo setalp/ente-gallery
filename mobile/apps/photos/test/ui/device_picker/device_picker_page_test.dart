@@ -1,7 +1,6 @@
 import "dart:async";
 import "dart:io";
 
-import "package:dio/dio.dart";
 import "package:ente_components/components/buttons/button_component.dart";
 import "package:ente_strings/ente_strings.dart";
 import "package:flutter/material.dart";
@@ -10,15 +9,17 @@ import "package:flutter/services.dart";
 import "package:flutter_easyloading/flutter_easyloading.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:media_extension/media_extension_action_types.dart";
-import "package:package_info_plus/package_info_plus.dart";
 import "package:path_provider_platform_interface/path_provider_platform_interface.dart";
 import "package:photo_manager/photo_manager.dart";
 import "package:photos/app_mode.dart";
 import "package:photos/core/cache/image_cache.dart";
-import "package:photos/core/cache/thumbnail_in_memory_cache.dart";
 import "package:photos/core/configuration.dart";
 import "package:photos/core/constants.dart";
+import "package:photos/core/event_bus.dart";
 import "package:photos/ente_theme_data.dart";
+import "package:photos/events/local_photos_updated_event.dart";
+import "package:photos/models/file/file.dart";
+import "package:photos/models/selected_files.dart";
 import "package:photos/module/metadata/local_file.dart";
 import "package:photos/service_locator.dart";
 import "package:photos/settings/local_settings.dart";
@@ -28,12 +29,14 @@ import "package:photos/ui/components/selection_preview_button.dart";
 import "package:photos/ui/device_picker/device_picker_gallery.dart";
 import "package:photos/ui/device_picker/device_picker_page.dart";
 import "package:photos/ui/picker/external_media_picker_page.dart";
+import "package:photos/ui/picker/local_media_picker_search.dart";
 import "package:photos/ui/viewer/file/detail_page.dart";
 import "package:photos/ui/viewer/file/file_widget.dart";
 import "package:photos/ui/viewer/file/image_zoom/image_zoom_viewer.dart";
 import "package:photos/ui/viewer/gallery/component/gallery_file_widget.dart";
-import "package:photos/ui/viewer/gallery/gallery.dart";
 import "package:photos/ui/viewer/gallery/state/gallery_boundaries_provider.dart";
+import "package:photos/ui/viewer/search/search_suggestions.dart";
+import "package:photos/utils/device_info.dart";
 import "package:shared_preferences/shared_preferences.dart";
 
 import "device_picker_test_helpers.dart";
@@ -44,23 +47,13 @@ void main() {
   late FakeDeviceLibrary library;
   late Future<List<AssetEntity>?> result;
   var firstPhotoTrashed = false;
+  var filenameSearches = 0;
   Completer<void>? pendingPickerUri;
 
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({});
     final preferences = await SharedPreferences.getInstance();
-    ServiceLocator.instance.init(
-      preferences,
-      Dio(),
-      Dio(),
-      Dio(),
-      PackageInfo(
-        appName: 'Photos',
-        packageName: 'photos',
-        version: '1',
-        buildNumber: '1',
-      ),
-    );
+    ServiceLocator.instance.init(preferences);
     try {
       await Configuration.instance.init(preferences);
     } catch (_) {}
@@ -85,6 +78,15 @@ void main() {
             }
             if (call.method == 'getAssetPathList') {
               expect((args as Map)['type'], RequestType.image.value);
+            }
+            if ((call.method, args) case (
+              'getAssetListPaged',
+              {'option': {'child': {'where': final String where}}},
+            ) when where.contains('0.jpg')) {
+              filenameSearches++;
+              return {
+                'data': [if (!firstPhotoTrashed) _assetData('0')],
+              };
             }
             return switch (call.method) {
               'requestPermissionExtend' => PermissionState.authorized.index,
@@ -115,6 +117,7 @@ void main() {
 
   setUp(() async {
     firstPhotoTrashed = false;
+    filenameSearches = 0;
     pendingPickerUri = null;
     await localSettings.setGalleryLayoutType(GalleryLayoutType.grid);
     await localSettings.setPhotoGridSize(5);
@@ -204,6 +207,134 @@ void main() {
     FileLruCache.clearAll();
   });
 
+  testWidgets('picker pins live revisions across same-second edits', (
+    tester,
+  ) async {
+    final previous = supportsDeviceFolders;
+    supportsDeviceFolders = true;
+    addTearDown(() => supportsDeviceFolders = previous);
+    library.items = [media('0'), media('1'), media('2')];
+    final indexed = fileFromAsset('Camera', library.items.first)
+      ..mediaRevision = 1
+      ..creationTime = 1500000000000000;
+    library.knownFiles['0'] = indexed;
+    final reads = <List<String>>[];
+    var revision = 2;
+    final bytes = File('assets/memories.jpg').readAsBytesSync();
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('io.ente.photos.platform/local_media'),
+      (call) async {
+        if (call.method == 'localMedia.thumbnail') return bytes;
+        final ids = (call.arguments['localIDs'] as List).cast<String>();
+        reads.add(ids);
+        return [
+          {
+            for (final id in ids)
+              if (id != '2') id: 'photo$id',
+          },
+          {
+            for (final id in ids)
+              if (id != '2') id: revision,
+          },
+        ];
+      },
+    );
+    final selected = SelectedFiles(identities: SelectionIdentities());
+    addTearDown(selected.dispose);
+    await mount(
+      tester,
+      picker: DevicePickerPage(
+        library: library,
+        contentBuilder: (local) => GalleryBoundariesProvider(
+          child: Scaffold(body: local.media(selected)),
+        ),
+      ),
+    );
+    final model = tester
+        .widget<DevicePickerGallery>(find.byType(DevicePickerGallery))
+        .model;
+    List<EnteFile> tiles() => tester
+        .widgetList<GalleryFileWidget>(find.byType(GalleryFileWidget))
+        .map((tile) => tile.file)
+        .toList();
+    final displayed = tiles();
+    expect(reads.single, ['0', '1', '2']);
+    expect(displayed.map((file) => file.mediaRevision), [2, 2]);
+    expect(displayed.first.creationTime, 1700000000000000);
+    final matches = <String, EnteFile?>{};
+    await resolveLocalSearchFiles(model, [indexed], matches, () => true);
+    final match = matches['0']!;
+    expect(match.creationTime, 1700000000000000);
+    expect(match.mediaRevision, 2);
+
+    revision = 3;
+    selected.selectAll(displayed.toSet());
+    expect(await selected.identities!.changed(displayed), displayed.toSet());
+    selected.clearAll(fireEvent: false);
+    await model.refresh();
+    await _settleImages(tester);
+    final fresh = tiles();
+    expect(fresh.map((file) => file.mediaRevision), [3, 3]);
+    selected.selectAll(fresh.toSet());
+    expect(await selected.identities!.changed(fresh), isEmpty);
+    expect(indexed.mediaRevision, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('picker clears the last filename match on same-query refresh', (
+    tester,
+  ) async {
+    const channel = MethodChannel(
+      'dev.fluttercommunity.plus/connectivity_status',
+    );
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final consent = localSettings.localGalleryMLConsent;
+    addTearDown(() => localSettings.setLocalGalleryMLConsent(consent));
+    await localSettings.setLocalGalleryMLConsent(false);
+    capturePickerResults(tester);
+    await mount(
+      tester,
+      picker: const ExternalMediaPickerPage(
+        requestedType: MediaType.image,
+        allowMultiple: true,
+      ),
+    );
+    await tester.tap(find.byType(GalleryFileWidget).at(2));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(SelectionPreviewButton, '1'), findsOneWidget);
+    final input = find.byType(EditableText);
+    await tester.enterText(input, '0.jpg');
+    await tester.pump(const Duration(milliseconds: 400));
+    await _settleImages(tester);
+    expect(find.byType(SearchResultsSectionsWidget), findsOneWidget);
+    final searches = filenameSearches;
+    expect(searches, greaterThan(0));
+
+    firstPhotoTrashed = true;
+    Bus.instance.fire(LocalPhotosUpdatedEvent.backgroundSync());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 140));
+    expect(filenameSearches, searches);
+    expect(find.byType(SearchResultsSectionsWidget), findsNothing);
+    await tester.pump(const Duration(milliseconds: 260));
+    await _settleImages(tester);
+    expect(filenameSearches, greaterThan(searches));
+    expect(tester.widget<EditableText>(input).controller.text, '0.jpg');
+    expect(find.byType(SearchResultsSectionsWidget), findsNothing);
+    expect(
+      find.text(tester.element(input).strings.noResultsFound),
+      findsOneWidget,
+    );
+    expect(find.widgetWithText(SelectionPreviewButton, '1'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    // The first search also starts LocationService's delayed index warmup.
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+  });
+
   testWidgets(
     'local external picker shares selection across Photos and folders',
     (tester) async {
@@ -212,7 +343,7 @@ void main() {
       addTearDown(tester.view.resetSystemGestureInsets);
       final localFile = File('assets/memories.jpg').absolute;
       final file = fileFromAsset('', media('1'));
-      FileLruCache.put('${file.tag}falsefalse', localFile);
+      FileLruCache.put(file.cacheKey(), localFile);
       for (final allowMultiple in [false, true]) {
         await mount(
           tester,
@@ -241,7 +372,7 @@ void main() {
           expect(find.widgetWithText(SelectionPreviewButton, '1'), findsOne);
           await tester.tap(tiles.at(1));
         }
-        await tester.tap(find.text('Albums'));
+        await tester.tap(find.text('Folders'));
         await _settleImages(tester);
         await tester.tap(find.text('Camera'));
         await _settleImages(tester);
@@ -275,6 +406,25 @@ void main() {
       ]);
     },
   );
+
+  testWidgets('external picker rejects a stale filename before handoff', (
+    tester,
+  ) async {
+    final calls = capturePickerResults(tester);
+    await mount(
+      tester,
+      picker: const ExternalMediaPickerPage(requestedType: MediaType.image),
+    );
+    final tile = find.byType(GalleryFileWidget).first;
+    tester.widget<GalleryFileWidget>(tile).file.title = 'before-rename.jpg';
+    await tester.tap(tile);
+    await tester.pump();
+    await tester.tap(find.text('Add selected'));
+    await _settleImages(tester);
+    expect(calls, isEmpty);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets(
     'external picker prepares inside Add and recovers from a handoff failure',
@@ -410,60 +560,6 @@ void main() {
     expect(tapCount, 0);
   });
 
-  testWidgets('Device shares and submits the external picker selection', (
-    tester,
-  ) async {
-    final calls = capturePickerResults(tester);
-    await localSettings.setAppMode(AppMode.enteGallery);
-    final cloud = fileFromAsset('', media('cloud'))..uploadedFileID = 42;
-    final cached = File('assets/memories.jpg').absolute;
-    FileLruCache.put('${cloud.tag}falsefalse', cached);
-    final deviceFile = fileFromAsset('', media('2'));
-    FileLruCache.put('${deviceFile.tag}falsefalse', cached);
-    final bytes = cached.readAsBytesSync();
-    ThumbnailInMemoryLruCache.put(cloud, bytes, thumbnailSmallSize);
-    ThumbnailInMemoryLruCache.put(cloud, bytes);
-    addTearDown(() => ThumbnailInMemoryLruCache.clearCache(cloud));
-    await mount(
-      tester,
-      picker: const ExternalMediaPickerPage(
-        requestedType: MediaType.image,
-        allowMultiple: true,
-      ),
-    );
-    tester.widget<Gallery>(find.byType(Gallery)).selectedFiles!.selectAll({
-      cloud,
-    });
-    await tester.pump();
-    Future<void> tap(Finder target) async {
-      await tester.tap(target);
-      await _settleImages(tester);
-    }
-
-    await tap(find.text('Device'));
-    expect(find.widgetWithText(SelectionPreviewButton, '1'), findsOneWidget);
-    await tap(find.byType(GalleryFileWidget).last);
-    await tap(find.byTooltip('Back'));
-    expect(find.widgetWithText(SelectionPreviewButton, '2'), findsOneWidget);
-    await tap(find.text('Device'));
-    await tap(find.byTooltip('Preview'));
-    expect(find.text('2 selected'), findsOneWidget);
-    await tap(find.text('Add selected'));
-    expect(calls, [
-      isMethodCall(
-        'setResults',
-        arguments: {
-          'uris': [
-            cached.uri.toString(),
-            'content://media/external/images/media/2',
-          ],
-        },
-      ),
-    ]);
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pumpAndSettle();
-  });
-
   testWidgets('Back cancels the local picker during a media refresh', (
     tester,
   ) async {
@@ -536,7 +632,7 @@ void main() {
       greaterThanOrEqualTo(tester.getRect(preview).left),
     );
     final file = fileFromAsset('', initial.last);
-    FileLruCache.put('${file.tag}falsefalse', File('assets/memories.jpg'));
+    FileLruCache.put(file.cacheKey(), File('assets/memories.jpg'));
     await tester.tap(find.byTooltip('Preview'));
     await _settleImages(tester);
     expect(find.text('100 selected'), findsOneWidget);
@@ -560,7 +656,7 @@ void main() {
     await tester.tap(find.byType(GalleryFileWidget).at(1));
     await tester.pumpAndSettle();
     final file = fileFromAsset('', library.items[1]);
-    FileLruCache.put('${file.tag}falsefalse', File('assets/memories.jpg'));
+    FileLruCache.put(file.cacheKey(), File('assets/memories.jpg'));
     await tester.tap(find.byTooltip('Preview'));
     await _settleImages(tester);
     expect(find.text('1/1 selected'), findsOneWidget);
@@ -693,7 +789,7 @@ void main() {
     final tiles = find.byType(GalleryFileWidget);
     for (final index in [1, 4, 7]) {
       final file = fileFromAsset('', library.items[index]);
-      FileLruCache.put('${file.tag}falsefalse', File('assets/memories.jpg'));
+      FileLruCache.put(file.cacheKey(), File('assets/memories.jpg'));
       await tester.tap(tiles.at(index));
       await tester.pumpAndSettle();
     }
@@ -746,7 +842,7 @@ void main() {
       model.replaceSelection(library.items.take(2));
       for (final asset in model.selection) {
         final file = fileFromAsset('', asset);
-        FileLruCache.put('${file.tag}falsefalse', File('assets/memories.jpg'));
+        FileLruCache.put(file.cacheKey(), File('assets/memories.jpg'));
       }
       await _settleImages(tester);
       await tester.tap(find.byTooltip('Preview'));

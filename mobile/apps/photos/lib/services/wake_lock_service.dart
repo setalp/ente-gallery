@@ -4,11 +4,8 @@ enum WakeLockFor {
   videoPlayback,
   externalVideoPlayback,
   machineLearningSettingsScreen,
-  largeBackupStandbyScreen,
   albumSlideshow,
   mlProgressBanner,
-  rewindVideoExport,
-  rewindViewer,
   memoryVideoExport,
 }
 

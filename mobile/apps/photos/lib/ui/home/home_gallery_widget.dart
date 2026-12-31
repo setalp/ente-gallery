@@ -1,24 +1,10 @@
-import "dart:async";
-
-import "package:ente_pure_utils/ente_pure_utils.dart";
 import 'package:flutter/material.dart';
-import 'package:photos/core/configuration.dart';
 import 'package:photos/core/event_bus.dart';
-import "package:photos/core/user_config.dart";
-import 'package:photos/db/device_files_db.dart';
 import 'package:photos/db/files_db.dart';
-import 'package:photos/events/files_updated_event.dart';
-import 'package:photos/events/force_reload_home_gallery_event.dart';
-import "package:photos/events/hide_shared_items_from_home_gallery_event.dart";
 import 'package:photos/events/local_photos_updated_event.dart';
 import 'package:photos/models/file/file.dart';
-import 'package:photos/models/file_load_result.dart';
 import 'package:photos/models/gallery_type.dart';
 import 'package:photos/models/selected_files.dart';
-import "package:photos/service_locator.dart";
-import 'package:photos/services/collections_service.dart';
-import "package:photos/services/filter/db_filters.dart";
-import "package:photos/services/sync/sync_service.dart";
 import 'package:photos/ui/viewer/actions/file_selection_overlay_bar.dart';
 import "package:photos/ui/viewer/gallery/component/group/type.dart";
 import 'package:photos/ui/viewer/gallery/gallery.dart';
@@ -26,7 +12,7 @@ import "package:photos/ui/viewer/gallery/state/gallery_boundaries_provider.dart"
 import "package:photos/ui/viewer/gallery/state/gallery_files_inherited_widget.dart";
 import "package:photos/ui/viewer/gallery/state/selection_state.dart";
 
-class HomeGalleryWidget extends StatefulWidget {
+class HomeGalleryWidget extends StatelessWidget {
   final Widget? header;
   final Widget? footer;
   final SelectedFiles selectedFiles;
@@ -40,35 +26,10 @@ class HomeGalleryWidget extends StatefulWidget {
     required this.selectedFiles,
   });
 
-  @override
-  State<HomeGalleryWidget> createState() => _HomeGalleryWidgetState();
-}
-
-class _HomeGalleryWidgetState extends State<HomeGalleryWidget> {
-  static const _maxFastAddFiles = 50;
-  late final StreamSubscription<HideSharedItemsFromHomeGalleryEvent>
-  _hideSharedFilesFromHomeSubscription;
-  bool _shouldHideSharedItems = localSettings.hideSharedItemsFromHomeGallery;
-
-  // Delay the gallery rebuild so the settings toggle stays smooth.
-  final _hideSharedItemsToggleDebouncer = Debouncer(
-    const Duration(milliseconds: 500),
-  );
-
-  DBFilterOptions get _filterOptions => DBFilterOptions(
-    hideIgnoredForUpload: true,
-    dedupeUploadID: true,
-    ignoredCollectionIDs: CollectionsService.instance
-        .archivedOrHiddenCollectionIds(),
-    ignoreSavedFiles: true,
-    ignoreSharedItems: _shouldHideSharedItems,
-  );
-
   Future<List<EnteFile>?> _resolveNewLocalFiles(
     LocalPhotosAddedEvent event,
   ) async {
     final files = event.updatedFiles;
-    final filterOptions = _filterOptions;
     if (files.any(
       (file) =>
           file.localID == null ||
@@ -78,127 +39,46 @@ class _HomeGalleryWidgetState extends State<HomeGalleryWidget> {
       return null;
     }
 
-    var candidates = files;
-    if (!isLocalGalleryMode) {
-      if (files.length > _maxFastAddFiles ||
-          !event.hasRecentNewLocalDiscovery) {
-        return null;
-      }
-      if (!backupPreferenceService.hasSelectedAllFoldersForBackup) {
-        final onlyNewSince = backupPreferenceService.onlyNewSinceEpoch;
-        if (onlyNewSince != null) {
-          candidates = candidates
-              .where((file) => file.creationTime! >= onlyNewSince)
-              .toList(growable: false);
-        }
-        final localIDs = candidates.map((file) => file.localID!).toSet();
-        final selectedLocalIDs = await FilesDB.instance
-            .getLocalIDsInBackupFolders(
-              localIDs,
-              filterOptions.ignoredCollectionIDs ?? {},
-            );
-        candidates = candidates
-            .where((file) => selectedLocalIDs.contains(file.localID))
-            .toList(growable: false);
+    if (await FilesDB.instance.ordersByLocalDateTime()) {
+      for (final file in files) {
+        file.localDateTime = file.metadataWallClock;
       }
     }
-    return applyDBFilters(candidates, filterOptions);
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    _hideSharedFilesFromHomeSubscription = Bus.instance
-        .on<HideSharedItemsFromHomeGalleryEvent>()
-        .listen((event) {
-          localSettings.setHideSharedItemsFromHomeGallery(event.shouldHide);
-          _hideSharedItemsToggleDebouncer.run(() async {
-            _shouldHideSharedItems = event.shouldHide;
-            Bus.instance.fire(
-              ForceReloadHomeGalleryEvent("hideSharedItemsChanged"),
-            );
-          });
-        });
-  }
-
-  @override
-  void dispose() {
-    super.dispose();
-    _hideSharedFilesFromHomeSubscription.cancel();
-    _hideSharedItemsToggleDebouncer.cancelDebounceTimer();
+    return files;
   }
 
   @override
   Widget build(BuildContext context) {
-    final largeBackupSession = SyncService.instance.largeBackupSessionTracker;
     final gallery = Gallery(
-      asyncLoader: (creationStartTime, creationEndTime, {limit, asc}) async {
-        final ownerID = Configuration.instance.getUserIDV2();
-        final hasSelectedAllForBackup =
-            backupPreferenceService.hasSelectedAllFoldersForBackup ||
-            isLocalGalleryMode;
-        FileLoadResult result;
-        final filterOptions = _filterOptions;
-        if (hasSelectedAllForBackup) {
-          result = await FilesDB.instance.getAllLocalAndUploadedFiles(
+      asyncLoader: (creationStartTime, creationEndTime, {limit, asc}) =>
+          FilesDB.instance.getHomeFiles(
             creationStartTime,
             creationEndTime,
-            ownerID,
             limit: limit,
             asc: asc,
-            filterOptions: filterOptions,
-          );
-        } else {
-          result = await FilesDB.instance.getAllPendingOrUploadedFiles(
-            creationStartTime,
-            creationEndTime,
-            ownerID,
-            limit: limit,
-            asc: asc,
-            filterOptions: filterOptions,
-          );
-        }
-
-        return result;
-      },
-      reloadEvent: Bus.instance.on<LocalPhotosUpdatedEvent>().where(
-        (_) => !largeBackupSession.isStandbyScreenActive,
-      ),
-      removalEventTypes: const {
-        EventType.deletedFromRemote,
-        EventType.deletedFromEverywhere,
-        EventType.archived,
-        EventType.hide,
-      },
-      forceReloadEvents: [
-        Bus.instance.on<ForceReloadHomeGalleryEvent>().where(
-          (_) => !largeBackupSession.isStandbyScreenActive,
-        ),
-      ],
+          ),
+      reloadEvent: Bus.instance.on<LocalPhotosUpdatedEvent>(),
       tagPrefix: "home_gallery",
-      selectedFiles: widget.selectedFiles,
-      header: widget.header,
-      footer: widget.footer,
+      selectedFiles: selectedFiles,
+      header: header,
+      footer: footer,
       reloadDebounceTime: const Duration(seconds: 2),
       reloadDebounceExecutionInterval: const Duration(seconds: 5),
       priorityReloadDebounceTime: const Duration(milliseconds: 200),
       newLocalFilesResolver: _resolveNewLocalFiles,
       galleryType: GalleryType.homepage,
-      groupType: widget.groupType,
+      groupType: groupType,
       showGallerySettingsCTA: true,
     );
     return GalleryBoundariesProvider(
       child: GalleryFilesState(
         child: SelectionState(
-          selectedFiles: widget.selectedFiles,
+          selectedFiles: selectedFiles,
           child: Stack(
             alignment: Alignment.bottomCenter,
             children: [
               gallery,
-              FileSelectionOverlayBar(
-                GalleryType.homepage,
-                widget.selectedFiles,
-              ),
+              FileSelectionOverlayBar(GalleryType.homepage, selectedFiles),
             ],
           ),
         ),

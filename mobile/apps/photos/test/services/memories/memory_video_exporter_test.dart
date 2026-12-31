@@ -3,7 +3,6 @@ import "dart:math";
 import "dart:typed_data" show Uint8List;
 import "dart:ui" show Locale, TextDirection;
 
-import "package:flutter/services.dart" show PlatformException;
 import "package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart"
     show PlatformInt64;
 import "package:flutter_test/flutter_test.dart";
@@ -120,8 +119,10 @@ void main() {
     const locale = Locale("en", "US");
     const savedDate = "2026-07-04T00:15:00";
     final timestamp = DateTime(2026, 7, 3, 15, 15).microsecondsSinceEpoch;
+    final localTime = DateTime.utc(2026, 7, 4, 0, 15).microsecondsSinceEpoch;
     final photo = makeFile(1, FileType.image)
       ..creationTime = timestamp
+      ..localDateTime = localTime
       ..pubMagicMetadata = PubMagicMetadata(dateTime: savedDate);
     final openingApi = _OpeningPlanApi();
     EntePhotosRust.initMock(api: openingApi);
@@ -167,7 +168,7 @@ void main() {
     );
 
     final request = requests.single;
-    expect(openingApi.input, (5000, savedDate, timestamp));
+    expect(openingApi.input, (5000, localTime));
     expect(opening.formatCaptureDay(openingApi.captureDay), "JUL 4, 2026");
     expect(request.opening!.hold, const Duration(seconds: 2));
     expect(request.opening!.fade, const Duration(milliseconds: 600));
@@ -209,8 +210,6 @@ void main() {
   test("renders RAW photos from their thumbnail", () async {
     final exporter = MemoryVideoExporter(
       resolveThumbnail: (file) async => Uint8List.fromList([1, 2, 3]),
-      resolveThumbnailFromServer: (_) async =>
-          fail("An available thumbnail should not be downloaded again"),
       export: (request, {onProgress}) async {
         requests.add(request);
         expect(await File(request.items.single.path).readAsBytes(), [1, 2, 3]);
@@ -220,9 +219,7 @@ void main() {
     );
 
     final video = await exporter.export(
-      files: [
-        makeFile(1, FileType.image, title: "shot.DNG")..uploadedFileID = 1,
-      ],
+      files: [makeFile(1, FileType.image, title: "shot.DNG")],
       musicTrack: null,
       muteVideos: false,
     );
@@ -233,15 +230,9 @@ void main() {
     ]);
   });
 
-  test("cleans up cloud fallback after local decoding fails", () async {
-    var remoteDownloads = 0;
+  test("cleans up the temporary thumbnail after export fails", () async {
     final exporter = MemoryVideoExporter(
-      resolveThumbnail: (_) async =>
-          throw PlatformException(code: "Thumbnail request error"),
-      resolveThumbnailFromServer: (_) async {
-        remoteDownloads++;
-        return Uint8List.fromList([1, 2, 3]);
-      },
+      resolveThumbnail: (_) async => Uint8List.fromList([1, 2, 3]),
       export: (request, {onProgress}) async {
         expect(await File(request.items.single.path).readAsBytes(), [1, 2, 3]);
         throw StateError("Export failed");
@@ -251,116 +242,32 @@ void main() {
 
     await expectLater(
       exporter.export(
-        files: [
-          makeFile(1, FileType.image, title: "shot.DNG")..uploadedFileID = 1,
-        ],
+        files: [makeFile(1, FileType.image, title: "shot.DNG")],
         musicTrack: null,
         muteVideos: false,
       ),
       throwsStateError,
     );
 
-    expect(remoteDownloads, 1);
     expect(await directory.list().toList(), isEmpty);
   });
 
-  test(
-    "does not download thumbnails for files that were never uploaded",
-    () async {
-      final exporter = MemoryVideoExporter(
-        resolveThumbnail: (_) async => null,
-        resolveThumbnailFromServer: (_) async => fail("File has no cloud copy"),
-        export: (request, {onProgress}) async =>
-            fail("Export requires a thumbnail"),
-        outputDirectory: () => "${directory.path}/",
-      );
-
-      await expectLater(
-        exporter.export(
-          files: [makeFile(1, FileType.image, title: "shot.DNG")],
-          musicTrack: null,
-          muteVideos: false,
-        ),
-        throwsA(isA<MemoryVideoExportException>()),
-      );
-    },
-  );
-
-  for (final extension in ["jpg", "dng"]) {
-    test(
-      "recovers $extension when a thumbnail load clears the local ID",
-      () async {
-        final file = makeFile(1, FileType.image, title: "shot.$extension")
-          ..uploadedFileID = 1;
-        final remoteFile = await File(
-          "${directory.path}/remote.jpg",
-        ).writeAsBytes([1]);
-        var remoteDownloads = 0;
-        final exporter = MemoryVideoExporter(
-          resolveFile: (file) async {
-            file.localID = null;
-            return null;
-          },
-          resolveThumbnail: (file) async {
-            file.localID = null;
-            return null;
-          },
-          resolveFileFromServer: (_) async {
-            remoteDownloads++;
-            return remoteFile;
-          },
-          resolveThumbnailFromServer: (_) async {
-            remoteDownloads++;
-            return remoteFile.readAsBytes();
-          },
-          export: (request, {onProgress}) async {
-            expect(await File(request.items.single.path).readAsBytes(), [1]);
-            return request.outputPath;
-          },
-          outputDirectory: () => "${directory.path}/",
-        );
-
-        final video = await exporter.export(
-          files: [file],
-          musicTrack: null,
-          muteVideos: false,
-        );
-
-        expect(remoteDownloads, 1);
-        expect(
-          await directory.list().map((entry) => entry.path).toList(),
-          unorderedEquals([remoteFile.path, video.parent.path]),
-        );
-      },
-    );
-  }
-
-  test("downloads the uploaded copy when the local path is stale", () async {
-    final remoteFile = await File(
-      "${directory.path}/remote.jpg",
-    ).writeAsBytes([1]);
-    var remoteDownloads = 0;
+  test("fails before export when a RAW thumbnail is unavailable", () async {
     final exporter = MemoryVideoExporter(
-      resolveFile: (_) async => File("${directory.path}/missing.jpg"),
-      resolveFileFromServer: (_) async {
-        remoteDownloads++;
-        return remoteFile;
-      },
-      export: (request, {onProgress}) async {
-        requests.add(request);
-        return request.outputPath;
-      },
+      resolveThumbnail: (_) async => null,
+      export: (request, {onProgress}) async =>
+          fail("Export requires a thumbnail"),
       outputDirectory: () => "${directory.path}/",
     );
 
-    await exporter.export(
-      files: [makeFile(1, FileType.image)..uploadedFileID = 1],
-      musicTrack: null,
-      muteVideos: false,
+    await expectLater(
+      exporter.export(
+        files: [makeFile(1, FileType.image, title: "shot.DNG")],
+        musicTrack: null,
+        muteVideos: false,
+      ),
+      throwsA(isA<MemoryVideoExportException>()),
     );
-
-    expect(remoteDownloads, 1);
-    expect(requests.single.items.single.path, remoteFile.path);
   });
 
   test("cleans up a partially written thumbnail", () async {
@@ -424,16 +331,14 @@ void main() {
 
 class _OpeningPlanApi extends Fake implements EntePhotosRustApi {
   final captureDay = DateTime.utc(2026, 7, 4).microsecondsSinceEpoch;
-  (int?, String?, PlatformInt64?)? input;
+  (int?, PlatformInt64)? input;
 
   @override
   MemoryVideoOpeningPlan? crateApiMetadataApiPlanMemoryVideoOpening({
     int? firstPhotoDurationMs,
-    String? dateTime,
-    PlatformInt64? creationTime,
-    int? utcOffsetSeconds,
+    required PlatformInt64 localTime,
   }) {
-    input = (firstPhotoDurationMs, dateTime, creationTime);
+    input = (firstPhotoDurationMs, localTime);
     return MemoryVideoOpeningPlan(
       holdMs: 2000,
       fadeMs: 600,

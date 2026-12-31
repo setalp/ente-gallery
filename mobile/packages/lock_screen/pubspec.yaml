@@ -7,8 +7,6 @@ environment:
   flutter: ">=1.17.0"
 
 dependencies:
-  ente_accounts:
-    path: ../accounts
   ente_components:
     path: ../ente_components
   ente_frb:

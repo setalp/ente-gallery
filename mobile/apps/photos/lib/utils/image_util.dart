@@ -9,8 +9,6 @@ import 'package:image/image.dart' as img;
 // ignore: implementation_imports
 import 'package:image/src/util/rational.dart' as img_util;
 import 'package:logging/logging.dart';
-import "package:photos/models/file/file.dart";
-import "package:photos/module/metadata/exif.dart" show getExif;
 
 final _logger = Logger("ImageUtil");
 
@@ -70,28 +68,26 @@ Future<Size> getImageSize(ImageProvider imageProvider) {
 
 // dart format off
 const _copiedExifFields = [
-  (ifd: "Image", src: "Make",                    dst: "Make",                    render: false),
-  (ifd: "Image", src: "Model",                   dst: "Model",                   render: false),
-  (ifd: "Image", src: "Orientation",             dst: "Orientation",             render: true),
-  (ifd: "Image", src: "Artist",                  dst: "Artist",                  render: false),
-  (ifd: "Image", src: "Copyright",               dst: "Copyright",               render: false),
-  (ifd: "EXIF",  src: "DateTimeOriginal",        dst: "DateTimeOriginal",        render: false),
-  (ifd: "EXIF",  src: "DateTimeDigitized",       dst: "DateTimeDigitized",       render: false),
-  (ifd: "EXIF",  src: "OffsetTimeOriginal",      dst: "OffsetTimeOriginal",      render: false),
-  (ifd: "EXIF",  src: "LensModel",               dst: "LensModel",               render: false),
-  (ifd: "EXIF",  src: "ExposureTime",            dst: "ExposureTime",            render: false),
-  (ifd: "EXIF",  src: "FNumber",                 dst: "FNumber",                 render: false),
-  (ifd: "EXIF",  src: "ISOSpeedRatings",         dst: "ISOSpeed",                render: false),
-  (ifd: "EXIF",  src: "FocalLength",             dst: "FocalLength",             render: false),
-  (ifd: "EXIF",  src: "FocalLengthIn35mmFilm",   dst: "FocalLengthIn35mmFilm",   render: false),
-  (ifd: "EXIF",  src: "ColorSpace",              dst: "ColorSpace",              render: true),
-  (ifd: "GPS",   src: "GPSLatitudeRef",          dst: "GPSLatitudeRef",          render: false),
-  (ifd: "GPS",   src: "GPSLatitude",             dst: "GPSLatitude",             render: false),
-  (ifd: "GPS",   src: "GPSLongitudeRef",         dst: "GPSLongitudeRef",         render: false),
-  (ifd: "GPS",   src: "GPSLongitude",            dst: "GPSLongitude",            render: false),
-  (ifd: "GPS",   src: "GPSAltitudeRef",          dst: "GPSAltitudeRef",          render: false),
-  (ifd: "GPS",   src: "GPSAltitude",             dst: "GPSAltitude",             render: false),
-  (ifd: "GPS",   src: "GPSMapDatum",             dst: "GPSMapDatum",             render: false),
+  (ifd: "Image", src: "Make",                    dst: "Make"),
+  (ifd: "Image", src: "Model",                   dst: "Model"),
+  (ifd: "Image", src: "Artist",                  dst: "Artist"),
+  (ifd: "Image", src: "Copyright",               dst: "Copyright"),
+  (ifd: "EXIF",  src: "DateTimeOriginal",        dst: "DateTimeOriginal"),
+  (ifd: "EXIF",  src: "DateTimeDigitized",       dst: "DateTimeDigitized"),
+  (ifd: "EXIF",  src: "OffsetTimeOriginal",      dst: "OffsetTimeOriginal"),
+  (ifd: "EXIF",  src: "LensModel",               dst: "LensModel"),
+  (ifd: "EXIF",  src: "ExposureTime",            dst: "ExposureTime"),
+  (ifd: "EXIF",  src: "FNumber",                 dst: "FNumber"),
+  (ifd: "EXIF",  src: "ISOSpeedRatings",         dst: "ISOSpeed"),
+  (ifd: "EXIF",  src: "FocalLength",             dst: "FocalLength"),
+  (ifd: "EXIF",  src: "FocalLengthIn35mmFilm",   dst: "FocalLengthIn35mmFilm"),
+  (ifd: "GPS",   src: "GPSLatitudeRef",          dst: "GPSLatitudeRef"),
+  (ifd: "GPS",   src: "GPSLatitude",             dst: "GPSLatitude"),
+  (ifd: "GPS",   src: "GPSLongitudeRef",         dst: "GPSLongitudeRef"),
+  (ifd: "GPS",   src: "GPSLongitude",            dst: "GPSLongitude"),
+  (ifd: "GPS",   src: "GPSAltitudeRef",          dst: "GPSAltitudeRef"),
+  (ifd: "GPS",   src: "GPSAltitude",             dst: "GPSAltitude"),
+  (ifd: "GPS",   src: "GPSMapDatum",             dst: "GPSMapDatum"),
 ];
 // dart format on
 
@@ -132,18 +128,14 @@ img.IfdValue? _convertExifReaderValueToImageValue(exif.IfdTag? tag) {
 }
 
 // TODO: Move EXIF writes off the Dart image library to a Rust implementation.
-Future<void> copyEXIF(
-  EnteFile src,
-  img.Image dest, {
-  bool copyRenderingFields = true,
-}) async {
-  final srcExif = await getExif(src);
+Uint8List copyEXIF(Map<String, exif.IfdTag> srcExif, Uint8List jpeg) {
+  if (srcExif.isEmpty) return jpeg;
+  final dest = img.ExifData();
   for (final field in _copiedExifFields) {
-    if (!copyRenderingFields && field.render) continue;
     final destIfd = switch (field.ifd) {
-      "Image" => dest.exif.imageIfd,
-      "EXIF" => dest.exif.exifIfd,
-      "GPS" => dest.exif.gpsIfd,
+      "Image" => dest.imageIfd,
+      "EXIF" => dest.exifIfd,
+      "GPS" => dest.gpsIfd,
       _ => throw UnsupportedError("Unknown EXIF IFD: ${field.ifd}"),
     };
     final value = _convertExifReaderValueToImageValue(
@@ -151,6 +143,7 @@ Future<void> copyEXIF(
     );
     if (value != null) destIfd[field.dst] = value;
   }
+  return img.injectJpgExif(jpeg, dest) ?? jpeg;
 }
 
 Future<({int width, int height})?> getImageDimensions({

@@ -4,22 +4,24 @@ import "package:flutter/services.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:photo_manager/photo_manager.dart";
 import "package:photos/core/configuration.dart";
-import "package:photos/db/ml/base.dart";
+import "package:photos/db/files_db.dart";
+import "package:photos/db/ml/db.dart";
 import "package:photos/ente_theme_data.dart";
 import "package:photos/models/device_collection.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/search/device_album_search_result.dart";
 import "package:photos/models/search/generic_search_result.dart";
-import "package:photos/models/search/hierarchical/hierarchical_search_filter.dart";
-import "package:photos/models/search/search_constants.dart";
 import "package:photos/models/search/search_result.dart";
 import "package:photos/models/search/search_types.dart";
+import "package:photos/models/selected_files.dart";
 import "package:photos/module/metadata/local_file.dart";
 import "package:photos/services/entity_service.dart";
 import "package:photos/services/machine_learning/face_ml/person/person_service.dart";
+import "package:photos/services/search_service.dart";
 import "package:photos/ui/device_picker/device_picker_controller.dart";
 import "package:photos/ui/picker/local_media_picker_search.dart";
 import "package:photos/ui/viewer/search/search_suggestions.dart";
+import "package:photos/utils/device_info.dart";
 import "package:shared_preferences/shared_preferences.dart";
 
 import "../../device_picker/device_picker_test_helpers.dart";
@@ -31,7 +33,7 @@ void main() {
     await Configuration.instance
         .init(preferences)
         .onError<MissingPluginException>((_, _) {});
-    PersonService.init(_FakeEntityService(), _FakeMLDataDB(), preferences);
+    PersonService.init(_FakeEntityService(), _FakeMLDataDB());
   });
 
   test('local picker restricts indexed results to accessible media', () async {
@@ -83,6 +85,83 @@ void main() {
     expect(match.pubMmdEncodedJson, indexed.last.pubMmdEncodedJson);
   });
 
+  testWidgets('only current filename matches remain selectable after an edit', (
+    tester,
+  ) async {
+    final previous = supportsDeviceFolders;
+    supportsDeviceFolders = true;
+    addTearDown(() => supportsDeviceFolders = previous);
+    var revision = 1;
+    final reads = <List<String>>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('io.ente.photos.platform/local_media'),
+      (call) async {
+        reads.add((call.arguments['localIDs'] as List).cast<String>());
+        return [
+          {'7': 'current7', '8': 'current8'},
+          {'7': revision, '8': 2},
+        ];
+      },
+    );
+    final library = FakeDeviceLibrary()
+      ..items = [
+        media('7').copyWith(title: 'sunset7.jpg'),
+        media('8').copyWith(title: 'sunset-edited.jpg'),
+      ];
+    final model = DevicePickerController(library: library);
+    addTearDown(model.dispose);
+    await model.refresh();
+    // Rename after the asset snapshot, before the platform reports its revision.
+    library.readOverride = (_, start, end) async {
+      final items = library.items.sublist(start, end);
+      library.items.first = media('7').copyWith(title: 'receipt.jpg');
+      revision = 2;
+      library.readOverride = null;
+      return items;
+    };
+    final search = SearchService(_Index());
+    final result = (await search.getCaptionAndNameResults('sunset')).single;
+    final files = result.resultFiles();
+    final face = GenericSearchResult(ResultType.faces, 'Alex', [
+      files.first.copyWith(mediaRevision: 2),
+      files.last,
+    ]);
+    final eligible = <String, EnteFile?>{};
+    for (final batch in [
+      [result, face],
+      [face, result],
+    ]) {
+      eligible.clear();
+      reads.clear();
+      await resolveLocalSearchFiles(
+        model,
+        batch.expand((item) => item.resultFiles()),
+        eligible,
+        () => true,
+      );
+      expect(reads, [
+        ['7', '8'],
+        ['7'],
+      ]);
+      expect(localPickerMatches(face, eligible).single.localID, '7');
+      expect(localPickerMatches(result, eligible).single.localID, '8');
+    }
+    final byID = (await search.getLocalFileIDsSearchResults('local_ids:7', {
+      '7',
+    })).single;
+    expect(
+      localPickerMatches(byID, eligible).single.displayName,
+      'receipt.jpg',
+    );
+    final selected = localPickerMatches(result, eligible);
+    final identities = SelectionIdentities()..add(selected);
+    final changed = await identities.changed(selected);
+    expect(
+      selected.where((f) => !changed.contains(f)).map((f) => f.displayName),
+      ['sunset-edited.jpg'],
+    );
+  });
+
   for (final theme in [lightThemeData, darkThemeData]) {
     testWidgets(
       "picker search groups keep selection callbacks in ${theme.brightness}",
@@ -98,17 +177,12 @@ void main() {
             (ResultType.faces, "Alex"),
             (ResultType.month, "March"),
             (ResultType.fileCaption, "Birthday"),
-            (ResultType.shared, "Sam shared"),
           ])
             GenericSearchResult(
               type,
               name,
               const [],
-              hierarchicalSearchFilter: _FakeFilter(),
               onResultTap: (_) => normalOpened.add(name),
-              params: type == ResultType.shared
-                  ? {kContactUserId: 2, kContactEmail: "sam@example.com"}
-                  : const {},
             ),
         ];
         final opened = <SearchResult>[];
@@ -136,8 +210,7 @@ void main() {
             "People",
             "Locations",
             "Moments",
-            "Albums",
-            "Shared",
+            "Folders",
             "Files",
           ])
             tester.getTopLeft(find.text(title).first).dy,
@@ -176,6 +249,14 @@ Widget _host(ThemeData theme, Widget child) => MaterialApp(
 
 class _FakeEntityService extends Fake implements EntityService {}
 
-class _FakeMLDataDB extends Fake implements IMLDataDB<int> {}
+class _FakeMLDataDB extends Fake implements MLDataDB {}
 
-class _FakeFilter extends Fake implements HierarchicalSearchFilter {}
+class _Index extends Fake implements FilesDB {
+  @override
+  Future<List<EnteFile>> getAllFilesFromDB() async => [
+    for (final id in ['7', '8'])
+      fileFromAsset('Camera', media(id))
+        ..title = 'sunset$id.jpg'
+        ..mediaRevision = 1,
+  ];
+}

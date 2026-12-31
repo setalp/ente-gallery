@@ -9,7 +9,6 @@ import "package:logging/logging.dart";
 import "package:photos/models/file/extensions/file_props.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/file/file_type.dart";
-import "package:photos/module/download/file.dart";
 import "package:photos/services/machine_learning/ocr/ocr_models.dart"
     show OcrModelComponent, TextRegionDetectionResult;
 import "package:photos/services/machine_learning/ocr_service.dart";
@@ -32,7 +31,11 @@ class InlineTextDetectionController {
 
   void startTextSelectionAt(EnteFile file, Offset globalPosition) {
     final state = _state;
-    if (state == null || state._didFileChange(file, state.widget.file)) return;
+    if (state == null ||
+        file.isTrash ||
+        file.cacheKey() != state.widget.file.cacheKey()) {
+      return;
+    }
     state._handleLongPressAt(globalPosition);
   }
 
@@ -156,7 +159,8 @@ class _InlineTextDetectionState extends State<InlineTextDetection> {
       oldWidget.controller._detach(this);
       widget.controller._attach(this);
     }
-    if (_didFileChange(oldWidget.file, widget.file) ||
+    if (oldWidget.file.isTrash != widget.file.isTrash ||
+        oldWidget.file.cacheKey() != widget.file.cacheKey() ||
         oldWidget.isGuestView != widget.isGuestView) {
       _resetState();
       _evaluateFile();
@@ -199,20 +203,6 @@ class _InlineTextDetectionState extends State<InlineTextDetection> {
       _resolvedImageSizePath = null;
       _resolvedImageSize = null;
     });
-  }
-
-  bool _didFileChange(EnteFile oldFile, EnteFile newFile) {
-    if (oldFile.isTrash != newFile.isTrash) return true;
-    if (oldFile.generatedID != newFile.generatedID) return true;
-    if (oldFile.uploadedFileID != newFile.uploadedFileID) return true;
-    if (oldFile.localID != newFile.localID) return true;
-    return false;
-  }
-
-  String _cacheKey(EnteFile file) {
-    if (file.uploadedFileID != null) return "uploaded_${file.uploadedFileID}";
-    if (file.localID != null) return "local_${file.localID}";
-    return "generated_${file.generatedID}";
   }
 
   static void _cacheRegionResult(String key, _RegionCacheEntry result) {
@@ -263,7 +253,7 @@ class _InlineTextDetectionState extends State<InlineTextDetection> {
       return;
     }
 
-    final String cacheKey = _cacheKey(widget.file);
+    final String cacheKey = widget.file.cacheKey();
     if (!isRetry) {
       final _RegionCacheEntry? cached = _regionCache[cacheKey];
       if (cached != null && File(cached.localPath).existsSync()) {
@@ -283,7 +273,7 @@ class _InlineTextDetectionState extends State<InlineTextDetection> {
     _waitingForFinalStill = false;
     bool resolvingStill = true;
     try {
-      File? localFile = await _resolveRegionStill(generation);
+      File? localFile = await _resolveRegionStill();
       if (!mounted || generation != _evaluationGeneration) return;
       if (localFile == null || !localFile.existsSync()) {
         localFile = _readableFinalStill();
@@ -337,7 +327,7 @@ class _InlineTextDetectionState extends State<InlineTextDetection> {
     return still != null && still.existsSync() ? still : null;
   }
 
-  Future<File?> _resolveRegionStill(int generation) async {
+  Future<File?> _resolveRegionStill() async {
     final still = _readableFinalStill();
     if (still != null) return still;
 
@@ -346,7 +336,7 @@ class _InlineTextDetectionState extends State<InlineTextDetection> {
     try {
       return await Future.any([
         pending.future,
-        _resolveStillImage(generation, pendingFinalStill: pending),
+        _ocrService.resolveImageFile(widget.file),
       ]);
     } finally {
       if (identical(_pendingFinalStill, pending)) {
@@ -465,31 +455,13 @@ class _InlineTextDetectionState extends State<InlineTextDetection> {
     }
   }
 
-  Future<File?> _resolveStillImage(
-    int generation, {
-    Completer<File?>? pendingFinalStill,
-  }) async {
-    final file = widget.file;
-    final canUseUploadedCopy = file.isUploaded && !file.isRemoteOnlyFile;
-    File? localFile = await _ocrService.resolveImageFile(file);
-    if (!mounted ||
-        generation != _evaluationGeneration ||
-        (pendingFinalStill?.isCompleted ?? false)) {
-      return null;
-    }
-    if (canUseUploadedCopy && (localFile == null || !localFile.existsSync())) {
-      localFile = await getFileFromServer(file);
-    }
-    return localFile;
-  }
-
   Future<void> _prepareStillImageOnDemand() async {
     final generation = _evaluationGeneration;
     setState(() {
       _isPreparingOnDemand = true;
     });
     try {
-      final localFile = await _resolveStillImage(generation);
+      final localFile = await _ocrService.resolveImageFile(widget.file);
       if (!mounted || generation != _evaluationGeneration) return;
       if (localFile == null || !localFile.existsSync()) {
         throw StateError("Could not resolve image for OCR");

@@ -9,8 +9,7 @@ import "package:photos/ui/viewer/search/search_query_utils.dart";
 class SearchQueryService {
   SearchQueryService(this._searchService);
 
-  static const _localFileIDsSearchPrefix = "local_ids:";
-  static const _uploadedFileIDsSearchPrefix = "uploaded_ids:";
+  static const localFileIDsSearchPrefix = "local_ids:";
 
   final SearchService _searchService;
   final _logger = Logger("SearchQueryService");
@@ -19,7 +18,6 @@ class SearchQueryService {
     BuildContext context,
     String query, {
     Future<List<SearchResult>> Function()? deviceAlbumSearch,
-    Future<List<SearchResult>> Function()? magicSearch,
   }) {
     if (query.isEmpty) {
       return Stream<List<SearchResult>>.multi((controller) {
@@ -28,27 +26,9 @@ class SearchQueryService {
       });
     }
 
-    if (query.startsWith(_uploadedFileIDsSearchPrefix)) {
-      final uploadedFileIDs = query
-          .substring(_uploadedFileIDsSearchPrefix.length)
-          .split(",")
-          .map((value) => int.tryParse(value.trim()))
-          .whereType<int>()
-          .where((id) => id > 0)
-          .toSet();
-      return Stream.fromFuture(
-        _resultsOrEmpty(
-          _searchService.getUploadedFileIDsSearchResults(
-            query,
-            uploadedFileIDs,
-          ),
-        ),
-      );
-    }
-
-    if (query.startsWith(_localFileIDsSearchPrefix)) {
+    if (query.startsWith(localFileIDsSearchPrefix)) {
       final localFileIDs = query
-          .substring(_localFileIDsSearchPrefix.length)
+          .substring(localFileIDsSearchPrefix.length)
           .split(",")
           .map((value) => value.trim())
           .where((id) => id.isNotEmpty)
@@ -64,27 +44,15 @@ class SearchQueryService {
       if (isYearSearchQuery(query)) _searchService.getYearSearchResults(query),
       _searchService.getHolidaySearchResults(context, query),
       _searchService.getFileTypeResults(context, query),
+      _searchService.getPersonSearchResults(query),
       _searchService.getCaptionAndNameResults(query),
       _searchService.getFileExtensionResults(query),
       _searchService.getLocationResults(context, query),
-      _searchService
-          .getAllFace(null, minClusterSize: 10)
-          .then(
-            (results) => results
-                .where(
-                  (result) =>
-                      result.name().toLowerCase().contains(query.toLowerCase()),
-                )
-                .toList(),
-          ),
-      _searchService.getCollectionSearchResults(query),
       deviceAlbumSearch?.call() ??
           _searchService.getDeviceCollectionSearchResults(query),
       _searchService.getMonthSearchResults(context, query),
       _searchService.getDateResults(context, query),
-      magicSearch?.call() ??
-          _searchService.getMagicSearchResults(context, query),
-      _searchService.getContactSearchResults(query),
+      _searchService.getMagicSearchResults(context, query),
     ];
     final controller = StreamController<List<SearchResult>>();
     var remaining = searches.length;

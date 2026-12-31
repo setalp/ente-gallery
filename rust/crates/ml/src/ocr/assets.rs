@@ -93,6 +93,14 @@ pub async fn ensure_models(
     store: &AssetStore,
     include_recognizer: bool,
 ) -> MlResult<OcrModelPaths> {
+    ensure_models_with_cancellation(store, include_recognizer, CancellationToken::default()).await
+}
+
+pub async fn ensure_models_with_cancellation(
+    store: &AssetStore,
+    include_recognizer: bool,
+    cancellation: CancellationToken,
+) -> MlResult<OcrModelPaths> {
     let files = if include_recognizer {
         &CATALOG[..]
     } else {
@@ -117,7 +125,7 @@ pub async fn ensure_models(
         let start = Instant::now();
         let assets: Vec<Asset> = missing.iter().map(|(_, asset)| asset.clone()).collect();
         store
-            .download(&assets, |_| {}, CancellationToken::default())
+            .download(&assets, |_| {}, cancellation)
             .await
             .map_err(|error| MlError::Runtime(format!("ocr model download failed: {error}")))?;
         log::info!(
@@ -156,7 +164,42 @@ mod tests {
     fn cache_model(store: &AssetStore, model: &OcrModelFile) {
         let asset = model.asset();
         fs::create_dir_all(store.asset_dir(&asset)).unwrap();
-        fs::write(model.path(store), b"cached model").unwrap();
+        fs::File::create(model.path(store))
+            .unwrap()
+            .set_len(model.size)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn denied_ocr_download_can_only_use_published_models() {
+        let root = tempfile::tempdir().unwrap();
+        let store = AssetStore::new(root.path());
+        let denied = CancellationToken::default();
+        denied.cancel();
+        assert!(
+            ensure_models_with_cancellation(&store, true, denied.clone())
+                .await
+                .is_err()
+        );
+        assert!(!is_detector_downloaded(&store));
+        cache_model(&store, &DETECTION);
+        let detector = ensure_models_with_cancellation(&store, false, denied.clone())
+            .await
+            .unwrap();
+        assert_eq!(detector.detection, DETECTION.path(&store));
+        assert!(
+            ensure_models_with_cancellation(&store, true, denied.clone())
+                .await
+                .is_err()
+        );
+        for model in CATALOG {
+            cache_model(&store, model);
+        }
+        assert!(
+            ensure_models_with_cancellation(&store, true, denied)
+                .await
+                .is_ok()
+        );
     }
 
     #[test]
@@ -210,7 +253,10 @@ mod tests {
         assert_eq!(paths.classification, CLASSIFICATION.path(&store));
         assert_eq!(paths.recognition, RECOGNITION.path(&store));
         assert_eq!(paths.dictionary, DICTIONARY.path(&store));
-        assert_eq!(fs::read(&paths.detection).unwrap(), b"cached model");
+        assert_eq!(
+            fs::metadata(&paths.detection).unwrap().len(),
+            DETECTION.size
+        );
     }
 
     #[test]

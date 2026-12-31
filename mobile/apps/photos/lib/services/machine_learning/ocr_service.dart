@@ -203,9 +203,7 @@ class OcrService with WidgetsBindingObserver {
   Future<File?> resolveImageFile(EnteFile file) async {
     final localFile = await getFile(file);
     if (localFile != null && await localFile.exists()) return localFile;
-    if (file.localID == null ||
-        file.isSharedMediaToAppSandbox ||
-        file.isDeviceTrash) {
+    if (file.localID == null || file.isTrash) {
       return null;
     }
     try {

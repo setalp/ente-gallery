@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:logging/logging.dart';
@@ -6,16 +8,65 @@ import 'package:photos/db/common/conflict_algo.dart';
 import 'package:photos/db/files_db.dart';
 import 'package:photos/models/device_collection.dart';
 import 'package:photos/models/file/file.dart';
+import 'package:photos/models/file/local_date_time.dart';
 import 'package:photos/models/file_load_result.dart';
-import 'package:photos/models/freeable_space_info.dart';
-import 'package:photos/models/upload_strategy.dart';
 import "package:photos/services/sync/import/model.dart";
 import 'package:tuple/tuple.dart';
 
 extension DeviceFiles on FilesDB {
   static final Logger _logger = Logger("DeviceFilesDB");
-  static const _sqlBoolTrue = 1;
-  static const _sqlBoolFalse = 0;
+
+  Future<FileLoadResult> getLocalFilesPage(
+    List<String> ids,
+    int start,
+    int end, {
+    int? limit,
+    bool? asc,
+  }) async {
+    final files = await getLocalFiles(
+      ids,
+      dedupeByLocalID: true,
+      creationStartTime: start,
+      creationEndTime: end,
+      limit: limit == null ? null : limit + 1,
+      asc: asc ?? false,
+    );
+    final hasMore = limit != null && files.length > limit;
+    if (hasMore) files.removeLast();
+    return FileLoadResult(files, hasMore);
+  }
+
+  /// The same indexed dates used by the gallery, keyed by current native IDs.
+  /// Folder names cannot identify membership: names can repeat across volumes.
+  Future<Map<String, int>> getLocalCreationTimes(List<String> localIDs) async {
+    if (localIDs.isEmpty) return {};
+    final db = await sqliteAsyncDB;
+    final useLocalTime = await ordersByLocalDateTime();
+    return db.readTransaction(
+      (tx) => tx.computeWithDatabase((database) async {
+        final statement = database.prepare('''
+          SELECT local_id, creation_time, local_datetime FROM files
+          WHERE local_id IN (SELECT value FROM json_each(?))
+          GROUP BY local_id
+        ''');
+        try {
+          final result = <String, int>{};
+          final rows = statement.selectCursor([jsonEncode(localIDs)]);
+          while (rows.moveNext()) {
+            final row = rows.current;
+            final localTime = useLocalTime
+                ? row['local_datetime'] as int?
+                : null;
+            result[row['local_id'] as String] =
+                localTime ?? phoneWallClock(row['creation_time'] as int);
+          }
+          return result;
+        } finally {
+          statement.dispose();
+        }
+      }),
+    );
+  }
 
   Future<void> insertPathIDToLocalIDMapping(
     Map<String, Set<String>> mappingToAdd, {
@@ -69,91 +120,39 @@ extension DeviceFiles on FilesDB {
     }
   }
 
-  Future<Map<String, int>> getDevicePathIDToImportedFileCount() async {
+  Future<({Map<String, Set<String>> paths, Set<String> ambiguousIDs})>
+  getDevicePathMappings() async {
     try {
       final db = await sqliteAsyncDB;
-      final rows = await db.getAll('''
-      SELECT count(*) as count, path_id
-      FROM device_files
-      GROUP BY path_id
-    ''');
-      final result = <String, int>{};
-      for (final row in rows) {
-        result[row['path_id'] as String] = row["count"] as int;
-      }
-      return result;
-    } catch (e) {
-      _logger.severe("failed to getDevicePathIDToImportedFileCount", e);
-      rethrow;
-    }
-  }
-
-  Future<Map<String, Set<String>>> getDevicePathIDToLocalIDMap() async {
-    try {
-      final db = await sqliteAsyncDB;
-      final rows = await db.getAll(
-        ''' SELECT id, path_id FROM device_files; ''',
+      return await db.readTransaction(
+        (tx) => tx.computeWithDatabase((database) async {
+          final statement = database.prepare(
+            'SELECT id, path_id FROM device_files ORDER BY id, path_id',
+          );
+          try {
+            final paths = <String, Set<String>>{};
+            final ambiguousIDs = <String>{};
+            String? previousID;
+            final rows = statement.selectCursor();
+            while (rows.moveNext()) {
+              final row = rows.current;
+              final id = row['id'] as String;
+              final pathID = row['path_id'] as String;
+              (paths[pathID] ??= <String>{}).add(id);
+              // An interrupted move can leave two paths for the same ID.
+              if (id == previousID) ambiguousIDs.add(id);
+              previousID = id;
+            }
+            return (paths: paths, ambiguousIDs: ambiguousIDs);
+          } finally {
+            statement.dispose();
+          }
+        }),
       );
-      final result = <String, Set<String>>{};
-      for (final row in rows) {
-        final String pathID = row['path_id'] as String;
-        if (!result.containsKey(pathID)) {
-          result[pathID] = <String>{};
-        }
-        result[pathID]!.add(row['id'] as String);
-      }
-      return result;
     } catch (e) {
-      _logger.severe("failed to getDevicePathIDToLocalIDMap", e);
+      _logger.severe("failed to getDevicePathMappings", e);
       rethrow;
     }
-  }
-
-  Future<List<String>> getDeviceCollectionNamesForLocalID(
-    String localID,
-  ) async {
-    final db = await sqliteAsyncDB;
-    final rows = await db.getAll(
-      '''
-      SELECT dc.name as name
-      FROM device_files df
-      INNER JOIN device_collections dc ON dc.id = df.path_id
-      WHERE df.id = ?
-      ORDER BY dc.name COLLATE NOCASE ASC
-      ''',
-      [localID],
-    );
-
-    final names = <String>{};
-    for (final row in rows) {
-      final name = (row["name"] as String?)?.trim();
-      if (name != null && name.isNotEmpty) {
-        names.add(name);
-      }
-    }
-
-    return names.toList(growable: false);
-  }
-
-  Future<Set<String>> getLocalIDsInBackupFolders(
-    Set<String> localIDs,
-    Set<int> excludedCollectionIDs,
-  ) async {
-    if (localIDs.isEmpty) return {};
-
-    final db = await sqliteAsyncDB;
-    final localIDPlaceholders = List.filled(localIDs.length, '?').join(',');
-    final rows = await db.getAll('''
-      SELECT DISTINCT df.id, dc.collection_id
-      FROM device_files df
-      INNER JOIN device_collections dc ON dc.id = df.path_id
-      WHERE dc.should_backup = $_sqlBoolTrue
-        AND df.id IN ($localIDPlaceholders)
-      ''', localIDs.toList(growable: false));
-    return rows
-        .where((row) => !excludedCollectionIDs.contains(row['collection_id']))
-        .map((row) => row['id'] as String)
-        .toSet();
   }
 
   Future<Set<String>> getDevicePathIDs() async {
@@ -168,10 +167,7 @@ extension DeviceFiles on FilesDB {
     return result;
   }
 
-  Future<void> insertLocalAssets(
-    List<LocalPathAsset> localPathAssets, {
-    bool shouldAutoBackup = false,
-  }) async {
+  Future<void> insertLocalAssets(List<LocalPathAsset> localPathAssets) async {
     final db = await sqliteAsyncDB;
     final Map<String, Set<String>> pathIDToLocalIDsMap = {};
     try {
@@ -191,13 +187,12 @@ extension DeviceFiles on FilesDB {
           parameterSetsForInsert.add([
             localPathAsset.pathID,
             localPathAsset.pathName,
-            shouldAutoBackup ? _sqlBoolTrue : _sqlBoolFalse,
           ]);
         }
       }
 
       await db.executeBatch('''
-        INSERT OR IGNORE INTO device_collections (id, name, should_backup) VALUES (?, ?, ?);
+        INSERT OR IGNORE INTO device_collections (id, name) VALUES (?, ?);
       ''', parameterSetsForInsert);
 
       await db.executeBatch('''
@@ -214,9 +209,8 @@ extension DeviceFiles on FilesDB {
   }
 
   Future<bool> updateDeviceCoverWithCount(
-    List<Tuple2<AssetPathEntity, String>> devicePathInfo, {
-    bool shouldBackup = false,
-  }) async {
+    List<Tuple2<AssetPathEntity, String>> devicePathInfo,
+  ) async {
     bool hasUpdated = false;
     try {
       final db = await sqliteAsyncDB;
@@ -229,8 +223,8 @@ extension DeviceFiles on FilesDB {
             pathEntity.lastModified?.microsecondsSinceEpoch ?? 0;
         final updatedRows = await db.execute(
           '''
-            INSERT INTO device_collections (id, name, count, cover_id, modified_at, should_backup)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO device_collections (id, name, count, cover_id, modified_at)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               name = excluded.name,
               count = excluded.count,
@@ -242,14 +236,7 @@ extension DeviceFiles on FilesDB {
               OR device_collections.modified_at IS NOT excluded.modified_at
             RETURNING id;
           ''',
-          [
-            pathEntity.id,
-            pathEntity.name,
-            assetCount,
-            localID,
-            modifiedAt,
-            shouldBackup ? _sqlBoolTrue : _sqlBoolFalse,
-          ],
+          [pathEntity.id, pathEntity.name, assetCount, localID, modifiedAt],
         );
         if (updatedRows.isNotEmpty) {
           _logger.info(
@@ -260,26 +247,17 @@ extension DeviceFiles on FilesDB {
       }
       existingPathIds.removeAll(devicePathInfo.map((e) => e.item1.id).toSet());
       if (existingPathIds.isNotEmpty) {
-        _logger.info(
-          'Deleting non-backed up pathIds from local '
-          '$existingPathIds',
-        );
+        _logger.info('Removing missing device folders: $existingPathIds');
+        // The full scan needs both sides of a move before pruning mappings.
         for (String pathID in existingPathIds) {
-          // Keep folder backup settings after Free up space deletes their files.
           final deletedRows = await db.execute(
             '''
-            DELETE FROM device_collections WHERE id = ? AND should_backup = $_sqlBoolFalse
+            DELETE FROM device_collections WHERE id = ?
             RETURNING id;
           ''',
             [pathID],
           );
           hasUpdated |= deletedRows.isNotEmpty;
-          await db.execute(
-            '''
-            DELETE FROM device_files WHERE path_id = ?;
-          ''',
-            [pathID],
-          );
         }
       }
       return hasUpdated;
@@ -289,57 +267,8 @@ extension DeviceFiles on FilesDB {
     }
   }
 
-  Future<Set<int>> getDeviceSyncCollectionIDs() async {
-    final db = await sqliteAsyncDB;
-    final rows = await db.getAll('''
-      SELECT collection_id FROM device_collections where should_backup =
-      $_sqlBoolTrue
-      and collection_id != -1;
-      ''');
-    final Set<int> result = <int>{};
-    for (final row in rows) {
-      result.add(row['collection_id'] as int);
-    }
-    return result;
-  }
-
-  Future<void> updateDevicePathSyncStatus(Map<String, bool> syncStatus) async {
-    final db = await sqliteAsyncDB;
-    int batchCounter = 0;
-    final parameterSets = <List<Object?>>[];
-    for (MapEntry e in syncStatus.entries) {
-      final String pathID = e.key;
-      parameterSets.add([e.value ? _sqlBoolTrue : _sqlBoolFalse, pathID]);
-      batchCounter++;
-
-      if (batchCounter == 400) {
-        await db.executeBatch('''
-          UPDATE device_collections SET should_backup = ? WHERE id = ?;
-        ''', parameterSets);
-        parameterSets.clear();
-        batchCounter = 0;
-      }
-    }
-
-    await db.executeBatch('''
-          UPDATE device_collections SET should_backup = ? WHERE id = ?;
-        ''', parameterSets);
-  }
-
-  Future<void> updateDeviceCollection(String pathID, int collectionID) async {
-    final db = await sqliteAsyncDB;
-    await db.execute(
-      '''
-      UPDATE device_collections SET collection_id = ? WHERE id = ?;
-    ''',
-      [collectionID, pathID],
-    );
-    return;
-  }
-
   Future<FileLoadResult> getFilesInDeviceCollection(
     DeviceCollection deviceCollection,
-    int? ownerID,
     int startTime,
     int endTime, {
     int? limit,
@@ -347,6 +276,13 @@ extension DeviceFiles on FilesDB {
   }) async {
     final db = await sqliteAsyncDB;
     final order = (asc ?? false ? 'ASC' : 'DESC');
+    final byLocalDateTime = await ordersRangeByLocalDateTime(
+      startTime,
+      endTime,
+    );
+    final timeColumn = byLocalDateTime
+        ? FilesDB.columnLocalDateTime
+        : FilesDB.columnCreationTime;
     final String rawQuery =
         '''
     SELECT *
@@ -354,53 +290,16 @@ extension DeviceFiles on FilesDB {
           WHERE ${FilesDB.columnLocalID} IS NOT NULL AND
           ${FilesDB.columnCreationTime} >= $startTime AND
           ${FilesDB.columnCreationTime} <= $endTime AND
-          (${FilesDB.columnOwnerID} IS NULL OR ${FilesDB.columnOwnerID} =
-          $ownerID ) AND
+          ${FilesDB.columnOwnerID} IS NULL AND
           ${FilesDB.columnLocalID} IN
-          (SELECT id FROM device_files where path_id = '${deviceCollection.id}' )
-          ORDER BY ${FilesDB.columnCreationTime} $order , ${FilesDB.columnModificationTime} $order
+          (SELECT id FROM device_files WHERE path_id = ?)
+          ORDER BY $timeColumn $order , ${FilesDB.columnModificationTime} $order
          ''' +
         (limit != null ? ' limit $limit;' : ';');
-    final results = await db.getAll(rawQuery);
+    final results = await db.getAll(rawQuery, [deviceCollection.id]);
     final files = convertToFiles(results);
-    final dedupe = deduplicateByLocalID(files);
+    final dedupe = FilesDB.deduplicateByLocalID(files);
     return FileLoadResult(dedupe, files.length == limit);
-  }
-
-  Future<FreeableFileIDs> getFreeableFileIDsForDeviceCollection(
-    String pathID,
-    int ownerID, {
-    Set<String> excludeLocalIDs = const {},
-  }) async {
-    final db = await sqliteAsyncDB;
-    const String rawQuery =
-        '''
-    SELECT ${FilesDB.columnLocalID}, ${FilesDB.columnUploadedFileID},
-    ${FilesDB.columnFileSize}
-    FROM ${FilesDB.filesTable}
-          WHERE ${FilesDB.columnLocalID} IS NOT NULL AND
-          (${FilesDB.columnOwnerID} IS NULL OR ${FilesDB.columnOwnerID} = ?)
-          AND (${FilesDB.columnUploadedFileID} IS NOT NULL AND ${FilesDB.columnUploadedFileID} IS NOT -1)
-          AND ${FilesDB.columnUpdationTime} IS NOT NULL
-          AND
-          ${FilesDB.columnLocalID} IN
-          (SELECT id FROM device_files where path_id = ?)
-          ''';
-    final results = await db.getAll(rawQuery, [ownerID, pathID]);
-    final localIDs = <String>{};
-    final uploadedIDs = <int>{};
-    int localSize = 0;
-    for (final result in results) {
-      final String localID = result[FilesDB.columnLocalID] as String;
-      if (excludeLocalIDs.contains(localID)) continue;
-      final int? fileSize = result[FilesDB.columnFileSize] as int?;
-      if (!localIDs.contains(localID) && fileSize != null) {
-        localSize += fileSize;
-      }
-      localIDs.add(localID);
-      uploadedIDs.add(result[FilesDB.columnUploadedFileID] as int);
-    }
-    return FreeableFileIDs(localIDs.toList(), uploadedIDs.toList(), localSize);
   }
 
   Future<List<DeviceCollection>> getDeviceCollections({
@@ -430,15 +329,11 @@ extension DeviceFiles on FilesDB {
           row["id"] as String,
           (row['name'] ?? '') as String,
           count: row['count'] as int,
-          collectionID: (row["collection_id"] ?? -1) as int,
-          coverId: row["cover_id"] as String?,
           modifiedAt: (row["modified_at"] ?? 0) as int,
-          shouldBackup: (row["should_backup"] ?? _sqlBoolFalse) == _sqlBoolTrue,
-          uploadStrategy: getUploadType((row["upload_strategy"] ?? 0) as int),
         );
         if (includeCoverThumbnail) {
           deviceCollection.thumbnail = coverFiles.firstWhereOrNull(
-            (element) => element.localID == deviceCollection.coverId,
+            (element) => element.localID == row['cover_id'],
           );
           if (deviceCollection.thumbnail == null) {
             final EnteFile? result = await getDeviceCollectionThumbnail(
@@ -456,8 +351,9 @@ extension DeviceFiles on FilesDB {
       }
       if (includeCoverThumbnail) {
         deviceCollections.sort(
-          (a, b) =>
-              b.thumbnail!.creationTime!.compareTo(a.thumbnail!.creationTime!),
+          (a, b) => b.thumbnail!.galleryWallClock.compareTo(
+            a.thumbnail!.galleryWallClock,
+          ),
         );
       }
       return deviceCollections;
@@ -470,9 +366,12 @@ extension DeviceFiles on FilesDB {
   Future<EnteFile?> getDeviceCollectionThumbnail(String pathID) async {
     debugPrint("Call fallback method to get potential thumbnail");
     final db = await sqliteAsyncDB;
+    final time = await ordersByLocalDateTime()
+        ? FilesDB.columnLocalDateTime
+        : FilesDB.columnCreationTime;
     final fileRows = await db.getAll(
       '''SELECT * FROM FILES  f JOIN device_files df on f.local_id = df.id
-      and df.path_id= ? order by f.creation_time DESC limit 1;
+      and df.path_id= ? order by f.$time DESC limit 1;
           ''',
       [pathID],
     );

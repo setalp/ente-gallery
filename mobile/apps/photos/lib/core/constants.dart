@@ -3,14 +3,7 @@ import "package:flutter/foundation.dart";
 const int thumbnailSmallSize = 256;
 const int thumbnailQuality = 50;
 const int thumbnailLargeSize = 512;
-const int compressedThumbnailResolution = 1080;
-const int thumbnailDataLimit = 100 * 1024;
-const String sentryDSN =
-    "https://2235e5c99219488ea93da34b9ac1cb68@sentry.ente.io/4";
-const String sentryDebugDSN =
-    "https://ca5e686dd7f149d9bf94e620564cceba@sentry.ente.io/3";
-const String sentryTunnel = "https://sentry-reporter.ente.com";
-const String githubDiscussionsUrl = "https://github.com/ente/ente/discussions";
+const String galleryProjectUrl = "https://github.com/setalp/ente-gallery";
 const int microSecondsInDay = 86400000000;
 const int android11SDKINT = 30;
 const int android12SDKINT = 31;
@@ -24,24 +17,11 @@ const photoGridSizeMin = 3;
 const photoGridSizeMax = 6;
 const subGalleryMultiplier = 10;
 
-const String sharedMediaIdentifier = 'ente-shared-media://';
-
 const galleryThumbnailDiskLoadDeferDuration = Duration(milliseconds: 80);
-const galleryThumbnailServerLoadDeferDuration = Duration(milliseconds: 80);
 const mediaManagementHintDismissDuration = Duration(days: 7);
 const mediaManagementHintDeleteAttemptThreshold = 3;
 
 const dragSensitivity = 8;
-
-const supportEmail = 'support@ente.com';
-
-const multipartPartSize = 20 * 1024 * 1024;
-
-const kDefaultProductionEndpoint = 'https://api.ente.com';
-const kLegacyProductionEndpoint = 'https://api.ente.io';
-const kUploadProxyEndpoint = 'https://uploader.ente.com';
-const kPhotosWebDomain = 'photos.ente.com';
-const kFamilyUrl = 'https://family.ente.io';
 
 const int intMaxValue = 9223372036854775807;
 
@@ -49,11 +29,6 @@ const int intMaxValue = 9223372036854775807;
 const double restrictedMaxWidth = 430;
 
 const double mobileSmallThreshold = 336;
-
-// Note: 0 indicates no device limit
-const publicLinkDeviceLimits = [0, 50, 25, 10, 5, 2, 1];
-
-const kilometersPerDegree = 111.16;
 
 const defaultRadiusValues = <double>[1, 2, 10, 20, 40, 80, 200, 400, 1200];
 
@@ -96,11 +71,8 @@ const blackThumbnailBase64 =
     'AKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAo'
     'AKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgAoAKACgD/9k=';
 
-const uploadTempFilePrefix = "upload_file_";
 final tempDirCleanUpInterval = kDebugMode
     ? const Duration(hours: 1).inMicroseconds
     : const Duration(hours: 6).inMicroseconds;
 
 const kMaxAppbarFilters = 14;
-
-const kLivePhotoHashSeparator = ':';

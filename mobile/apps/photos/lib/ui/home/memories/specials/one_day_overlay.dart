@@ -12,7 +12,7 @@ const _dayStartMinute = 4 * 60;
 const _minutesPerDay = 24 * 60;
 
 double _storyMinuteOf(EnteFile file) {
-  final taken = wallClockOf(file);
+  final taken = file.captureDateTime;
   final minute = taken.hour * 60 + taken.minute + taken.second / 60;
   return minute < _dayStartMinute ? minute + _minutesPerDay : minute;
 }
@@ -122,7 +122,7 @@ class _OneDayOverlayState extends State<OneDayOverlay>
   Daylight _daylightOf(EnteFile? file) {
     final creationTime = file?.creationTime;
     if (file == null || creationTime == null) return Daylight.typical;
-    final wallClock = wallClockOf(file);
+    final wallClock = file.captureDateTime;
     final utc = DateTime.fromMicrosecondsSinceEpoch(creationTime, isUtc: true);
     final utcOffset = DateTime.utc(
       wallClock.year,

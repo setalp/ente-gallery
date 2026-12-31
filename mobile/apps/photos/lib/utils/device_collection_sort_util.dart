@@ -39,7 +39,9 @@ int _compareByName(DeviceCollection first, DeviceCollection second) {
 }
 
 int _newestPhotoTime(DeviceCollection deviceCollection) {
-  return deviceCollection.thumbnail?.creationTime ?? -1;
+  return deviceCollection.folder?.newestPhotoTime ??
+      deviceCollection.thumbnail?.creationTime ??
+      -1;
 }
 
 int _updatedTime(DeviceCollection deviceCollection) {

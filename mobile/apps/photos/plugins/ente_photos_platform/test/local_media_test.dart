@@ -63,6 +63,90 @@ void main() {
           .setMockMethodCallHandler(channel, null);
     });
 
+    test(
+      'identity query returns only accessible assets without inventing tokens',
+      () async {
+        final calls = <MethodCall>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, (call) async {
+              calls.add(call);
+              return {'1': 'generation:external:version:17:1'};
+            });
+        final client = LocalMediaClient(
+          methodChannel: channel,
+          isAndroidOverride: true,
+        );
+        expect(await client.assetIdentities([]), isEmpty);
+        expect(calls, isEmpty);
+        expect(await client.assetIdentities(['1', '2']), {
+          '1': 'generation:external:version:17:1',
+        });
+        expect(calls.single.method, 'localMedia.assetIdentities');
+        expect(calls.single.arguments, {
+          'localIDs': ['1', '2'],
+        });
+        await client.assetIdentities(['1'], forSelection: true);
+        expect(calls.last.arguments['forSelection'], isTrue);
+      },
+    );
+
+    test(
+      'null or permission failure cannot masquerade as valid identity data',
+      () async {
+        final client = LocalMediaClient(
+          methodChannel: channel,
+          isAndroidOverride: true,
+        );
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, (_) async => null);
+        await expectLater(client.assetIdentities(['1']), throwsFormatException);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+              channel,
+              (_) async => throw PlatformException(code: 'permission_denied'),
+            );
+        await expectLater(
+          client.assetIdentities(['1']),
+          throwsA(isA<PlatformException>()),
+        );
+      },
+    );
+
+    test('import reads identity and edit generation in one query', () async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            expect(call.arguments['revisions'], isTrue);
+            expect(call.arguments.containsKey('forSelection'), isFalse);
+            return [
+              {'1': 'generation:v:db:123:1'},
+              {'1': 456},
+            ];
+          });
+      final (identities, revisions) = await LocalMediaClient(
+        methodChannel: channel,
+      ).assetVersions(['1']);
+      expect(identities['1'], 'generation:v:db:123:1');
+      expect(revisions['1'], 456);
+    });
+
+    test('availability checks do not request content identities', () async {
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            calls.add(call);
+            return {'2': 'available'};
+          });
+      final client = LocalMediaClient(
+        methodChannel: channel,
+        isAndroidOverride: true,
+      );
+      expect(await client.accessibleAssetIDs(['1', '2']), {'2'});
+      expect(calls.single.arguments, {
+        'localIDs': ['1', '2'],
+        'includeIdentity': false,
+      });
+    });
+
     test('short-circuits empty input without invoking the channel', () async {
       var calls = 0;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger

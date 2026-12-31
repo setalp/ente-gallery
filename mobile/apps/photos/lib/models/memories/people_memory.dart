@@ -6,7 +6,10 @@ enum PeopleMemoryType {
   youAndThem,
   doingSomethingTogether,
   spotlight,
-  lastTimeYouSawThem,
+  lastTimeYouSawThem;
+
+  bool get includesCurrentUser =>
+      this == youAndThem || this == doingSomethingTogether;
 }
 
 const peopleRotationTypes = [

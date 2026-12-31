@@ -18,6 +18,7 @@ import "package:photos/services/app_lifecycle_service.dart";
 import "package:photos/ui/viewer/file/detail_page.dart";
 import "package:photos/ui/viewer/file/external_video_viewer.dart";
 import "package:photos/ui/viewer/file/image_zoom/image_zoom_viewer.dart";
+import "package:photos/utils/gallery_entry_policy.dart";
 import "package:receive_sharing_intent/receive_sharing_intent.dart";
 
 class FileViewer extends StatefulWidget {
@@ -156,7 +157,6 @@ class FileViewerState extends State<FileViewer> {
         files,
         fileSelectedIndex,
         "external_review_gallery",
-        isLocalOnlyContext: true,
         galleryType: GalleryType.localFolder,
         onBackPressed: (_) => _closeViewer(),
       );
@@ -412,8 +412,8 @@ class FileViewerState extends State<FileViewer> {
 
   Widget _buildVideoViewer() {
     final uri = widget.sharedMediaFile?.path ?? action.data;
-    if (uri == null || uri.isEmpty) {
-      _logger.severe("Video URI is missing");
+    if (uri == null || !isLocalGalleryMediaSource(uri)) {
+      _logger.severe("Missing or unsupported video URI");
       return const Icon(Icons.error);
     }
     return ExternalVideoViewer(

@@ -3,11 +3,10 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:logging/logging.dart';
 import 'package:photo_manager/photo_manager.dart';
-import 'package:photos/core/constants.dart';
 import 'package:photos/models/file/file_type.dart';
+import "package:photos/models/file/local_date_time.dart";
 import 'package:photos/models/location/location.dart';
 import "package:photos/models/metadata/file_magic.dart";
-import "package:photos/module/download/file_url.dart";
 
 //Todo: files with no location data have lat and long set to 0.0. This should ideally be null.
 class EnteFile {
@@ -19,8 +18,13 @@ class EnteFile {
   String? title;
   String? deviceFolder;
   int? creationTime;
+  int? localDateTime;
   int? modificationTime;
-  int? updationTime;
+  // Android generation_modified, or file size on pre-Android 11 devices.
+  int? mediaRevision;
+  // A verified move changes the MediaStore generation but preserves pixels.
+  int? movedFromRevision;
+  int? get contentRevision => movedFromRevision ?? mediaRevision;
   int? addedTime;
   Location? location;
   late FileType fileType;
@@ -83,12 +87,6 @@ class EnteFile {
     _dimensionsDecoded = true;
   }
 
-  // in Version 1, live photo hash is stored as zip's hash.
-  // in V2: LivePhoto hash is stored as imgHash:vidHash
-  // in V3: Safeguard for concurrent multipart uploads
-  static const kCurrentMetadataVersion = 3;
-  static const kMetadataSimplifiedEncVersion = 4;
-
   static final _logger = Logger('File');
 
   EnteFile();
@@ -102,8 +100,10 @@ class EnteFile {
     title = file.title;
     deviceFolder = file.deviceFolder;
     creationTime = file.creationTime;
+    localDateTime = file.localDateTime;
     modificationTime = file.modificationTime;
-    updationTime = file.updationTime;
+    mediaRevision = file.mediaRevision;
+    movedFromRevision = file.movedFromRevision;
     addedTime = file.addedTime;
     location = file.location;
     fileType = file.fileType;
@@ -127,73 +127,26 @@ class EnteFile {
     debugCaption = file.debugCaption;
   }
 
+  int get galleryWallClock =>
+      localDateTime ?? phoneWallClock(creationTime ?? 0);
+
+  DateTime get galleryDateTime => wallClockDateTime(galleryWallClock);
+
+  int get captureWallClock => localDateTime ?? metadataWallClock;
+
+  int get metadataWallClock => localDateTimeOf(
+    pubMagicMetadata?.editedTime ?? creationTime ?? 0,
+    pubMagicMetadata?.dateTime,
+  );
+
+  DateTime get captureDateTime => wallClockDateTime(captureWallClock);
+
   Future<AssetEntity?> get getAsset {
     if (localID == null) {
       return Future.value(null);
     }
     return AssetEntity.fromId(localID!);
   }
-
-  void applyMetadata(Map<String, dynamic> metadata) {
-    localID = metadata["localID"];
-    title = metadata["title"];
-    deviceFolder = metadata["deviceFolder"];
-    creationTime = metadata["creationTime"] ?? 0;
-    modificationTime = metadata["modificationTime"] ?? creationTime;
-    final latitude = double.tryParse(metadata["latitude"].toString());
-    final longitude = double.tryParse(metadata["longitude"].toString());
-    if (latitude == null || longitude == null) {
-      location = null;
-    } else {
-      location = Location(latitude: latitude, longitude: longitude);
-    }
-    fileType = getFileType(metadata["fileType"] ?? -1);
-    fileSubType = metadata["subType"] ?? -1;
-    duration = metadata["duration"] ?? 0;
-    exif = metadata["exif"];
-    hash = metadata["hash"];
-    // handle past live photos upload from web client
-    if (hash == null &&
-        fileType == FileType.livePhoto &&
-        metadata.containsKey('imageHash') &&
-        metadata.containsKey('videoHash')) {
-      hash =
-          '${metadata['imageHash']}$kLivePhotoHashSeparator${metadata['videoHash']}';
-    }
-    metadataVersion = metadata["version"] ?? 0;
-  }
-
-  Map<String, dynamic> get metadata {
-    final metadata = <String, dynamic>{};
-    metadata["localID"] = isSharedMediaToAppSandbox ? null : localID;
-    metadata["title"] = title;
-    metadata["deviceFolder"] = deviceFolder;
-    metadata["creationTime"] = creationTime;
-    metadata["modificationTime"] = modificationTime;
-    metadata["fileType"] = fileType.index;
-    if (location != null &&
-        location!.latitude != null &&
-        location!.longitude != null) {
-      metadata["latitude"] = location!.latitude;
-      metadata["longitude"] = location!.longitude;
-    }
-    if (fileSubType != null) {
-      metadata["subType"] = fileSubType;
-    }
-    if (duration != null) {
-      metadata["duration"] = duration;
-    }
-    if (hash != null) {
-      metadata["hash"] = hash;
-    }
-    if (metadataVersion != null) {
-      metadata["version"] = metadataVersion;
-    }
-    return metadata;
-  }
-
-  String get downloadUrl =>
-      FileUrl.getLegacyUrl(uploadedFileID!, FileUrlType.download);
 
   String? get caption {
     return pubMagicMetadata?.caption;
@@ -253,16 +206,6 @@ class EnteFile {
     return height != 0 && width != 0;
   }
 
-  bool get isRemoteOnlyFile => localID == null && uploadedFileID != null;
-
-  bool get isUploaded {
-    return uploadedFileID != null;
-  }
-
-  bool get isSharedMediaToAppSandbox {
-    return localID != null && localID!.startsWith(sharedMediaIdentifier);
-  }
-
   bool get hasLocation {
     return location != null &&
         ((location!.longitude ?? 0) != 0 || (location!.latitude ?? 0) != 0);
@@ -272,30 +215,7 @@ class EnteFile {
   String toString() {
     return '''File(generatedID: $generatedID, localID: $localID, title: $title, 
       type: $fileType, uploadedFileId: $uploadedFileID, modificationTime: $modificationTime, 
-      ownerID: $ownerID, collectionID: $collectionID, updationTime: $updationTime)''';
-  }
-
-  // Soft refreshes mutate in place because gallery groups retain this object.
-  void applyUploadedData(EnteFile uploadedFile) {
-    uploadedFileID = uploadedFile.uploadedFileID;
-    collectionID = uploadedFile.collectionID;
-    updationTime = uploadedFile.updationTime;
-    ownerID = uploadedFile.ownerID;
-    encryptedKey = uploadedFile.encryptedKey;
-    keyDecryptionNonce = uploadedFile.keyDecryptionNonce;
-    fileDecryptionHeader = uploadedFile.fileDecryptionHeader;
-    thumbnailDecryptionHeader = uploadedFile.thumbnailDecryptionHeader;
-    metadataDecryptionHeader = uploadedFile.metadataDecryptionHeader;
-    if (uploadedFile.metadataVersion != null) {
-      metadataVersion = uploadedFile.metadataVersion;
-    }
-    if (uploadedFile.fileSize != null) {
-      fileSize = uploadedFile.fileSize;
-    }
-    if (uploadedFile.pubMmdEncodedJson != null) {
-      pubMmdEncodedJson = uploadedFile.pubMmdEncodedJson;
-      pubMmdVersion = uploadedFile.pubMmdVersion;
-    }
+      ownerID: $ownerID, collectionID: $collectionID, mediaRevision: $mediaRevision)''';
   }
 
   @override
@@ -322,10 +242,13 @@ class EnteFile {
         generatedID.toString();
   }
 
-  String cacheKey() {
-    // todo: Neeraj: 19thJuly'22: evaluate and add fileHash as the key?
-    return localID ?? uploadedFileID?.toString() ?? generatedID.toString();
-  }
+  bool hasSameContentRevision(EnteFile other) =>
+      contentRevision == other.contentRevision &&
+      modificationTime == other.modificationTime;
+
+  // MediaStore can reuse a local ID. Reimports get a fresh database row.
+  String cacheKey() =>
+      '${localID ?? uploadedFileID}-$generatedID-$modificationTime-$mediaRevision';
 
   EnteFile copyWith({
     int? generatedID,
@@ -337,7 +260,7 @@ class EnteFile {
     String? deviceFolder,
     int? creationTime,
     int? modificationTime,
-    int? updationTime,
+    int? mediaRevision,
     int? addedTime,
     Location? location,
     FileType? fileType,
@@ -368,8 +291,10 @@ class EnteFile {
       ..title = title ?? this.title
       ..deviceFolder = deviceFolder ?? this.deviceFolder
       ..creationTime = creationTime ?? this.creationTime
+      ..localDateTime = creationTime == null ? localDateTime : null
       ..modificationTime = modificationTime ?? this.modificationTime
-      ..updationTime = updationTime ?? this.updationTime
+      ..mediaRevision = mediaRevision ?? this.mediaRevision
+      ..movedFromRevision = mediaRevision == null ? movedFromRevision : null
       ..addedTime = addedTime ?? this.addedTime
       ..location = location ?? this.location
       ..fileType = fileType ?? this.fileType

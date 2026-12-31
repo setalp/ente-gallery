@@ -49,10 +49,79 @@ class LocalMediaClient {
 
   bool get _isAndroid => _isAndroidOverride ?? Platform.isAndroid;
 
+  Future<Uint8List?> thumbnail(
+    String localID, {
+    required int revision,
+    required String cacheKey,
+    required bool video,
+    required int size,
+    required int quality,
+  }) => _methodChannel.invokeMethod<Uint8List>('localMedia.thumbnail', {
+    'localID': localID,
+    'revision': revision,
+    'cacheKey': cacheKey,
+    'video': video,
+    'size': size,
+    'quality': quality,
+  });
+
   Future<bool?> assetExists(String localID) {
     return _methodChannel.invokeMethod<bool>('localMedia.assetExists', {
       'localID': localID,
     });
+  }
+
+  /// Only accessible, non-trashed images/videos are returned. Missing access is
+  /// not proof of deletion. Tokens change when MediaStore reuses a numeric ID.
+  Future<Map<String, String>> assetIdentities(
+    List<String> localIDs, {
+    bool forSelection = false,
+  }) async {
+    if (localIDs.isEmpty) return {};
+    if (!_isAndroid) {
+      throw UnsupportedError('Local organization currently requires Android');
+    }
+    final result = await _methodChannel.invokeMapMethod<String, String>(
+      'localMedia.assetIdentities',
+      {'localIDs': localIDs, if (forSelection) 'forSelection': true},
+    );
+    if (result == null) {
+      throw const FormatException('Media identity query returned no result');
+    }
+    return result;
+  }
+
+  /// Fetch both in the same MediaStore query, without reading the originals.
+  Future<(Map<String, String>, Map<String, int>)> assetVersions(
+    List<String> ids,
+  ) async {
+    final result = await _methodChannel.invokeListMethod<Map>(
+      'localMedia.assetIdentities',
+      {'localIDs': ids, 'revisions': true},
+    );
+    if (result == null || result.length != 2) {
+      throw const FormatException('Missing media versions');
+    }
+    return (
+      result.first.cast<String, String>(),
+      result.last.cast<String, int>(),
+    );
+  }
+
+  /// Check access without hashing unorganized media on older Android versions.
+  Future<Set<String>> accessibleAssetIDs(List<String> localIDs) async {
+    if (localIDs.isEmpty) return {};
+    if (!_isAndroid) {
+      throw UnsupportedError('Local organization requires Android');
+    }
+    final result = await _methodChannel.invokeMapMethod<String, String>(
+      'localMedia.assetIdentities',
+      {'localIDs': localIDs, 'includeIdentity': false},
+    );
+    if (result == null) {
+      throw const FormatException('Media access query returned no result');
+    }
+    return result.keys.toSet();
   }
 
   Future<LocalMediaMutationResult> deleteAssets(List<String> localIDs) {

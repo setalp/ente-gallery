@@ -168,7 +168,7 @@ class ExternalVideoViewerState extends State<ExternalVideoViewer>
       if (!mounted || _hasError) return;
       _seekController.updateDuration(_duration);
       setState(() => _isPlaybackReady = true);
-      if (_isForeground) {
+      if (canPlayVideo(context)) {
         await controller.play();
       } else {
         _resumePlayback = true;
@@ -186,7 +186,7 @@ class ExternalVideoViewerState extends State<ExternalVideoViewer>
       _seekController.reset(duration: _duration);
       await controller.seekTo(Duration.zero);
       if (mounted &&
-          _isForeground &&
+          canPlayVideo(context) &&
           controller.playbackStatus == PlaybackStatus.playing) {
         await controller.play();
       }
@@ -231,7 +231,9 @@ class ExternalVideoViewerState extends State<ExternalVideoViewer>
       _isForeground = true;
       if (_resumePlayback && _isPlaybackReady) {
         _resumePlayback = false;
-        unawaited(_run(() async => _controller?.play()));
+        if (canPlayVideo(context)) {
+          unawaited(_run(() async => _controller?.play()));
+        }
       }
     }
   }

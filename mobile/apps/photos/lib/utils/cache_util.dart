@@ -4,6 +4,7 @@ import "dart:io";
 
 import "package:computer/computer.dart";
 import "package:logging/logging.dart";
+import "package:uuid/uuid.dart";
 
 final _computer = Computer.shared();
 
@@ -27,17 +28,25 @@ Future<void> writeToJsonFile<P>(
 }
 
 Future<void> _writeToJsonFile<P>(Map<String, dynamic> args) async {
+  final file = File(args["filePath"] as String);
+  final toJsonString = args["toJsonString"] as String Function(P);
+  await writeJsonAtomically(file, toJsonString(args["data"] as P));
+}
+
+Future<void> writeJsonAtomically(
+  File file,
+  String json, {
+  bool flush = false,
+}) async {
+  // Engines can read and write the same cache concurrently.
+  final temp = File("${file.path}.${const Uuid().v4()}.tmp");
+  await file.parent.create(recursive: true);
   try {
-    final file = File(args["filePath"] as String);
-    if (!file.existsSync()) {
-      file.createSync(recursive: true);
-    }
-    final toJsonStringMethod = args["toJsonString"] as String Function(P);
-    final jsonString = toJsonStringMethod(args["data"] as P);
-    final encodedData = utf8.encode(jsonString);
-    await file.writeAsBytes(encodedData);
-  } catch (e, s) {
-    log("Error writing to JSON file with UTF-8 encoding, $e, \n $s");
+    await temp.writeAsString(json, flush: flush);
+    await temp.rename(file.path);
+  } catch (_) {
+    if (temp.existsSync()) await temp.delete();
+    rethrow;
   }
 }
 
@@ -61,28 +70,23 @@ Future<P?> decodeJsonFile<P>(
 
 Future<P?> _decodeJsonFile<P>(Map<String, dynamic> args) async {
   final file = File(args["filePath"] as String);
-  if (!file.existsSync()) {
-    log("File does not exist: ${args["filePath"]}");
+  final List<int> bytes;
+  try {
+    bytes = await file.readAsBytes();
+  } on PathNotFoundException {
     return null;
   }
+  final decode = args["jsonDecode"] as P Function(String);
   try {
-    final bytes = await file.readAsBytes();
-    final jsonDecodeMethod = args["jsonDecode"] as P Function(String);
-    P decodedData;
+    return decode(utf8.decode(bytes));
+  } catch (_) {
+    // Legacy caches used character codes directly.
     try {
-      final jsonString = utf8.decode(bytes);
-      decodedData = jsonDecodeMethod(jsonString);
-      log("Successfully decoded JSON file as UTF-8");
+      return decode(String.fromCharCodes(bytes));
     } catch (e, s) {
-      log("Failed to decode bytes as UTF-8, trying UTF-16 $e \n $s");
-      final jsonString = String.fromCharCodes(bytes);
-      decodedData = jsonDecodeMethod(jsonString);
-      log("Successfully decoded JSON file as UTF-16");
+      // Another engine may have already replaced the invalid file.
+      log("Error decoding JSON cache $e, \n $s");
+      return null;
     }
-    return decodedData;
-  } catch (e, s) {
-    log("Error decoding JSON file, deleting this cache $e, \n $s");
-    await file.delete();
-    return null;
   }
 }

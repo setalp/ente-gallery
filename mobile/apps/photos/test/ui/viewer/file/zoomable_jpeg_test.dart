@@ -33,6 +33,30 @@ void main() {
     expect((small.width, small.height), (640, 480));
   });
 
+  test("JPEG preview limits survive rounding and isolate cached images", () {
+    final jpeg = File("photo.jpg");
+    const viewport = Size(5900, 9000);
+    const source = Size(8449, 6000);
+    final preview = ViewerJpegImage.fit(jpeg, viewport, maxSide: 6000);
+    final file = EnteFile()..modificationTime = 1;
+    final before = file.cacheKey();
+    file.mediaRevision = 2;
+    final gallery = ViewerJpegImage.fit(jpeg, viewport, cacheKey: before);
+
+    expect(preview, isNot(gallery));
+    expect(
+      ViewerJpegImage.fit(jpeg, viewport, cacheKey: file.cacheKey()),
+      isNot(gallery),
+    );
+    expect(
+      ViewerFileImage(jpeg, file.cacheKey()),
+      isNot(ViewerFileImage(jpeg, before)),
+    );
+    final capped = preview.targetSizeFor(source);
+    expect((capped.width, capped.height), (6000, 4261));
+    expect(gallery.targetSizeFor(source).width, 6337);
+  });
+
   testWidgets(
     "oriented JPEG returns to fit when it loses selection during zoom",
     (tester) async {
@@ -47,7 +71,7 @@ void main() {
         ..localID = "jpeg-viewer-test"
         ..title = "original.MP.JPG"
         ..fileType = FileType.image;
-      FileLruCache.put("${photo.tag}falsefalse", file);
+      FileLruCache.put(photo.cacheKey(), file);
       final thumb = img.encodeJpg(img.Image(width: 3, height: 4));
       ThumbnailInMemoryLruCache.put(photo, thumb, thumbnailLargeSize);
       addTearDown(FileLruCache.clearAll);
@@ -90,14 +114,26 @@ void main() {
       await _pumpUntil(tester, () => loaded.isNotEmpty);
       expect(viewer().sourceImageSize, const Size(600, 800));
       final fit = viewer().imageProvider;
-      expect(fit, ViewerJpegImage.fit(jpeg, const Size(120, 200)));
+      expect(
+        fit,
+        ViewerJpegImage.fit(
+          jpeg,
+          const Size(120, 200),
+          cacheKey: photo.cacheKey(),
+        ),
+      );
       final raw = tester.widget<RawImage>(find.byType(RawImage)).image!;
       expect((raw.width, raw.height), (150, 200));
 
       await doubleTap();
       await tester.pump(viewer().animationDuration ~/ 2);
       expect(viewer().controller!.isZoomed, isTrue);
-      expect(imageCache.statusForKey(FileImage(file)).untracked, isTrue);
+      expect(
+        imageCache
+            .statusForKey(ViewerFileImage(file, photo.cacheKey()))
+            .untracked,
+        isTrue,
+      );
       await tester.pumpAndSettle();
       await _pumpUntil(tester, () => file.loadingDetail);
       expect(viewer().imageProvider, fit);
@@ -105,7 +141,9 @@ void main() {
       file.allowDetail.complete();
       await _pumpUntil(
         tester,
-        () => imageCache.statusForKey(FileImage(file)).keepAlive,
+        () => imageCache
+            .statusForKey(ViewerFileImage(file, photo.cacheKey()))
+            .keepAlive,
       );
       expect(viewer().imageProvider, fit);
       expect(viewer().controller!.isZoomed, isFalse);
@@ -119,12 +157,91 @@ void main() {
       await _pumpUntil(tester, () => viewer().imageProvider == fit);
 
       await show(selected: true, landscape: true);
-      final rotatedFit = ViewerJpegImage.fit(jpeg, const Size(200, 120));
+      final rotatedFit = ViewerJpegImage.fit(
+        jpeg,
+        const Size(200, 120),
+        cacheKey: photo.cacheKey(),
+      );
       await _pumpUntil(tester, () => viewer().imageProvider == rotatedFit);
       expect(loaded, [same(file)]);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets("missing originals and thumbnails let Memories advance", (
+    tester,
+  ) async {
+    final durations = <int>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ZoomableImage(
+          EnteFile()
+            ..title = "missing.jpg"
+            ..fileType = FileType.image,
+          tagPrefix: "missing",
+          isFromMemories: true,
+          onFinalFileLoad: ({required memoryDuration}) =>
+              durations.add(memoryDuration),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(durations, [1]);
+    expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
+  });
+
+  testWidgets("a swipe down closes a zoomed Memories photo", (tester) async {
+    final directory = Directory.systemTemp.createTempSync("viewer_swipe_");
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final jpeg = File("${directory.path}/photo.jpg")
+      ..writeAsBytesSync(img.encodeJpg(img.Image(width: 30, height: 40)));
+    final photo = EnteFile()
+      ..localID = "swipe-viewer-test"
+      ..title = "photo.jpg"
+      ..fileType = FileType.image;
+    FileLruCache.put(photo.cacheKey(), jpeg);
+    ThumbnailInMemoryLruCache.put(
+      photo,
+      jpeg.readAsBytesSync(),
+      thumbnailLargeSize,
+    );
+    addTearDown(FileLruCache.clearAll);
+    addTearDown(ThumbnailInMemoryLruCache.clearAll);
+
+    await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+    unawaited(
+      tester
+          .state<NavigatorState>(find.byType(Navigator))
+          .push(
+            PageRouteBuilder<void>(
+              pageBuilder: (_, _, _) => Transform.scale(
+                scale: 3,
+                child: ZoomableImage(
+                  photo,
+                  tagPrefix: "viewer",
+                  isFromMemories: true,
+                  isSelectedViewerPage: true,
+                ),
+              ),
+            ),
+          ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byType(ZoomableImage), findsOneWidget);
+
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.byType(ZoomableImage)),
+    );
+    for (var i = 0; i < 4; i++) {
+      await gesture.moveBy(const Offset(0, 10));
+    }
+    await gesture.up();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byType(ZoomableImage), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }
 
 Future<void> _pumpUntil(WidgetTester tester, bool Function() ready) async {

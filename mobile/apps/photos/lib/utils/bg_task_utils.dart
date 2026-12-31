@@ -7,11 +7,8 @@ import "package:flutter/foundation.dart";
 import "package:flutter/widgets.dart" show AppLifecycleState, WidgetsBinding;
 import "package:logging/logging.dart";
 import "package:permission_handler/permission_handler.dart";
-import "package:photos/db/upload_locks_db.dart";
 import "package:photos/main.dart";
-import "package:photos/module/upload/service/file_uploader.dart";
 import "package:photos/services/process_activity.dart";
-import "package:photos/utils/background_tasks.dart";
 import "package:shared_preferences/shared_preferences.dart";
 import "package:workmanager/workmanager.dart" as workmanager;
 
@@ -25,7 +22,6 @@ void callbackDispatcher() {
     String? failure = "Task didn't run";
     bool timedOut = false;
     bool ownsPipeline = false;
-    final isPushRefresh = taskName == BgTaskUtils.androidPushRefreshTask;
     final isIOSProcessingTask =
         Platform.isIOS && taskName == BgTaskUtils.iOSBackgroundProcessingTask;
     final prefs = await SharedPreferences.getInstance();
@@ -35,92 +31,73 @@ void callbackDispatcher() {
       taskStopwatch,
     );
 
-    await runWithLogs(
-      () async {
-        try {
-          BgTaskUtils.$.info('Task started $tlog');
-          if (!isPushRefresh && await BackgroundTasks.nativeEnabled(prefs)) {
-            await BackgroundTasks.configure();
-            failure = null;
-            return;
-          }
-          if (isIOSProcessingTask) {
-            await BgTaskUtils.scheduleIOSBackgroundProcessingTask();
-          }
-          ownsPipeline = await BgTaskUtils.acquireBackgroundPipeline(
-            taskName,
-            taskStopwatch,
-            startupElapsed: startupElapsed,
-          );
-          if (!ownsPipeline) {
-            BgTaskUtils.$.info('Skipping $taskName, background pipeline busy');
-            failure = null;
-            return;
-          }
-          if (!isPushRefresh && await BackgroundTasks.nativeEnabled(prefs)) {
-            await BackgroundTasks.configure();
-            failure = null;
-            return;
-          }
-          if (isIOSProcessingTask) {
-            await BgTaskUtils.markProcessingTaskStart(prefs);
-          }
-          final Duration taskBudget = BgTaskUtils.taskTimeoutFor(taskName);
-          final accountForStartup =
-              Platform.isIOS ||
-              taskName == BgTaskUtils.androidBackgroundProcessingTask;
-          final elapsed = startupElapsed + taskStopwatch.elapsed;
-          final Duration remainingBudget = accountForStartup
-              ? taskBudget - elapsed
-              : taskBudget;
-          final mlSelfStop = BgTaskUtils.mlSelfStopFor(taskName);
-          await runBackgroundTask(
-            taskName,
-            tlog,
-            mlSelfStop: accountForStartup ? mlSelfStop - elapsed : mlSelfStop,
-            mlLockWait: BgTaskUtils.mlLockWaitFor(taskName),
-          ).timeout(
-            remainingBudget.isNegative ? Duration.zero : remainingBudget,
-            onTimeout: () async {
-              timedOut = true;
-              BgTaskUtils.$.warning(
-                "TLE, committing seppuku for taskID: $taskName",
-              );
-              await BgTaskUtils.releaseResourcesForKill(taskName, prefs);
-            },
-          );
-          if (timedOut) {
-            failure = "Task timed out";
-          } else {
-            BgTaskUtils.$.info('Task run successful $tlog');
-            failure = null;
-          }
-        } catch (e) {
-          BgTaskUtils.$.warning('Task error: $e');
-          if (ownsPipeline) {
-            await BgTaskUtils.releaseResourcesForKill(taskName, prefs);
-          }
-          failure = e.toString();
-        } finally {
-          // A timed-out run may still be draining, so its marker stays set.
-          if (ownsPipeline && !timedOut && isIOSProcessingTask) {
-            await BgTaskUtils.clearProcessingTaskStart(prefs);
-          }
+    await runWithLogs(() async {
+      try {
+        BgTaskUtils.$.info('Task started $tlog');
+        if (isIOSProcessingTask) {
+          await BgTaskUtils.scheduleIOSBackgroundProcessingTask();
         }
-      },
-      prefix: "[bg]",
-      sentryInitTimeout: const Duration(seconds: 5),
-    ).onError((_, _) {
+        ownsPipeline = await BgTaskUtils.acquireBackgroundPipeline(
+          taskName,
+          taskStopwatch,
+          startupElapsed: startupElapsed,
+        );
+        if (!ownsPipeline) {
+          BgTaskUtils.$.info('Skipping $taskName, background pipeline busy');
+          failure = null;
+          return;
+        }
+        if (isIOSProcessingTask) {
+          await BgTaskUtils.markProcessingTaskStart(prefs);
+        }
+        final Duration taskBudget = BgTaskUtils.taskTimeoutFor(taskName);
+        final accountForStartup =
+            Platform.isIOS ||
+            taskName == BgTaskUtils.androidBackgroundProcessingTask;
+        final elapsed = startupElapsed + taskStopwatch.elapsed;
+        final Duration remainingBudget = accountForStartup
+            ? taskBudget - elapsed
+            : taskBudget;
+        final mlSelfStop = BgTaskUtils.mlSelfStopFor(taskName);
+        await runBackgroundTask(
+          taskName,
+          tlog,
+          shouldStop: () => timedOut,
+          mlSelfStop: accountForStartup ? mlSelfStop - elapsed : mlSelfStop,
+          mlLockWait: BgTaskUtils.mlLockWaitFor(taskName),
+        ).timeout(
+          remainingBudget.isNegative ? Duration.zero : remainingBudget,
+          onTimeout: () async {
+            timedOut = true;
+            BgTaskUtils.$.warning(
+              "TLE, committing seppuku for taskID: $taskName",
+            );
+            await prefs.remove(kLastBGTaskHeartBeatTime);
+          },
+        );
+        if (timedOut) {
+          failure = "Task timed out";
+        } else {
+          BgTaskUtils.$.info('Task run successful $tlog');
+          failure = null;
+        }
+      } catch (e) {
+        BgTaskUtils.$.warning('Task error: $e');
+        if (ownsPipeline) {
+          await prefs.remove(kLastBGTaskHeartBeatTime);
+        }
+        failure = e.toString();
+      } finally {
+        // A timed-out run may still be draining, so its marker stays set.
+        if (ownsPipeline && !timedOut && isIOSProcessingTask) {
+          await BgTaskUtils.clearProcessingTaskStart(prefs);
+        }
+      }
+    }, prefix: "[bg]").onError((_, _) {
       failure = "Didn't finished correctly!";
       return;
     });
 
-    if (!isPushRefresh &&
-        ownsPipeline &&
-        !timedOut &&
-        await BackgroundTasks.nativeEnabled(prefs)) {
-      await BackgroundTasks.configure().catchError((Object _) {});
-    }
     final error = failure;
     if (error != null) {
       return Future.error(error);
@@ -137,7 +114,6 @@ class BgTaskUtils {
   static const iOSBackgroundProcessingTask =
       "io.ente.frame.iOSBackgroundProcessing";
   static const androidPeriodicTask = "io.ente.photos.androidPeriodicTask";
-  static const androidPushRefreshTask = "io.ente.photos.androidPushRefresh";
   static const androidBackgroundProcessingTask =
       "io.ente.photos.androidBackgroundProcessing";
 
@@ -148,8 +124,7 @@ class BgTaskUtils {
 
   static bool isRefreshTask(String taskName) =>
       taskName == iOSBackgroundAppRefreshTask ||
-      taskName == androidPeriodicTask ||
-      taskName == androidPushRefreshTask;
+      taskName == androidPeriodicTask;
 
   static Duration taskStartupElapsedFor(
     String taskName,
@@ -170,6 +145,22 @@ class BgTaskUtils {
         ) -
         taskStopwatch.elapsed;
     return elapsed.isNegative ? Duration.zero : elapsed;
+  }
+
+  static const _pipelineLock = "background_process";
+
+  // The background engine holds this across import, metadata and ML until
+  // detach. Observing it must never acquire or release the worker's lock.
+  static Future<bool?> backgroundPipelineActive() async {
+    try {
+      final holder = await ProcessLockClient.instance.state(
+        name: _pipelineLock,
+      );
+      return holder?.origin == "bg";
+    } catch (error, stack) {
+      $.warning("Could not check the background pipeline", error, stack);
+      return null;
+    }
   }
 
   static Future<bool> acquireBackgroundPipeline(
@@ -193,7 +184,7 @@ class BgTaskUtils {
       do {
         if (taskStopwatch.elapsed >= taskBudget) return false;
         if (await ProcessLockClient.instance.tryAcquire(
-          name: "background_process",
+          name: _pipelineLock,
           origin: "bg",
           operation: taskName,
         )) {
@@ -276,29 +267,6 @@ class BgTaskUtils {
     );
   }
 
-  static Future<void> releaseResourcesForKill(
-    String taskId,
-    SharedPreferences prefs,
-  ) async {
-    await UploadLocksDB.instance.releaseLocksAcquiredByOwnerBefore(
-      ProcessType.background.toString(),
-      DateTime.now().microsecondsSinceEpoch,
-    );
-    await prefs.remove(kLastBGTaskHeartBeatTime);
-  }
-
-  static Future<void> scheduleAndroidBackgroundRefresh() async {
-    await workmanager.Workmanager().initialize(callbackDispatcher);
-    await workmanager.Workmanager().registerOneOffTask(
-      androidPushRefreshTask,
-      androidPushRefreshTask,
-      constraints: workmanager.Constraints(
-        networkType: workmanager.NetworkType.connected,
-      ),
-      existingWorkPolicy: workmanager.ExistingWorkPolicy.keep,
-    );
-  }
-
   static Future<void> configureWorkmanager() async {
     try {
       await workmanager.Workmanager().initialize(callbackDispatcher);
@@ -330,7 +298,7 @@ class BgTaskUtils {
             : const Duration(minutes: 15),
         initialDelay: kDebugMode ? Duration.zero : const Duration(minutes: 10),
         constraints: workmanager.Constraints(
-          networkType: workmanager.NetworkType.connected,
+          networkType: workmanager.NetworkType.notRequired,
           requiresCharging: false,
           requiresStorageNotLow: false,
           requiresDeviceIdle: false,
@@ -359,10 +327,6 @@ class BgTaskUtils {
 
   static bool _processingTaskArmedThisProcess = false;
 
-  static void resetProcessingSchedule() {
-    _processingTaskArmedThisProcess = false;
-  }
-
   static Future<void> scheduleAndroidBackgroundProcessingTask() async {
     await workmanager.Workmanager().registerPeriodicTask(
       androidBackgroundProcessingTask,
@@ -371,7 +335,7 @@ class BgTaskUtils {
       flexInterval: const Duration(hours: 2),
       initialDelay: Duration.zero,
       constraints: workmanager.Constraints(
-        networkType: workmanager.NetworkType.connected,
+        networkType: workmanager.NetworkType.notRequired,
         requiresCharging: true,
         requiresDeviceIdle: true,
       ),
@@ -390,18 +354,13 @@ class BgTaskUtils {
 
   // Workmanager does not resubmit one-shot processing tasks.
   static Future<bool> scheduleIOSBackgroundProcessingTask() async {
-    if (await BackgroundTasks.nativeEnabled(
-      await SharedPreferences.getInstance(),
-    )) {
-      return false;
-    }
     try {
       await workmanager.Workmanager().registerProcessingTask(
         iOSBackgroundProcessingTask,
         iOSBackgroundProcessingTask,
         initialDelay: kDebugMode ? Duration.zero : const Duration(minutes: 30),
         constraints: workmanager.Constraints(
-          networkType: workmanager.NetworkType.connected,
+          networkType: workmanager.NetworkType.notRequired,
           requiresCharging: true,
         ),
       );

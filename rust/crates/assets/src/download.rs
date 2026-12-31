@@ -265,6 +265,29 @@ impl Downloader {
 
 fn build_client() -> Result<Client, Error> {
     Client::builder()
+        // Assets use fixed URLs. The sole redirect exception is GitHub's CDN
+        // for Ente's hash-pinned ONNX runtime archive used by desktop tests.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let target = attempt.url();
+            let allowed = attempt.previous().len() == 1
+                && attempt.previous().first().is_some_and(|source| {
+                    source.scheme() == "https"
+                        && source.host_str() == Some("github.com")
+                        && source
+                            .path()
+                            .starts_with("/ente/ort-packaging/releases/download/")
+                })
+                && target.scheme() == "https"
+                && target.port_or_known_default() == Some(443)
+                && target.username().is_empty()
+                && target.password().is_none()
+                && target.host_str() == Some("release-assets.githubusercontent.com");
+            if allowed {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .build()
@@ -2536,6 +2559,45 @@ mod tests {
         assert!(!range_metadata_path_for(&destination).exists());
         assert!(!partial_metadata_path_for(&destination).exists());
 
+        let _ = fs::remove_dir_all(test_dir);
+    }
+
+    #[tokio::test]
+    async fn asset_download_does_not_follow_redirects() {
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let target = {
+            let forwarded = Arc::clone(&forwarded);
+            TestServer::spawn(move |mut stream| {
+                let _ = read_test_request(&stream);
+                forwarded.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmodel",
+                );
+            })
+        };
+        let destination_url = target.url("/model.bin");
+        let source = TestServer::spawn(move |mut stream| {
+            let _ = read_test_request(&stream);
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {destination_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let test_dir = scratch_dir("no-redirect-download");
+        let result = download(
+            vec![DownloadTarget {
+                label: "model".into(),
+                url: source.url("/model.bin"),
+                expected_size: 5,
+                sha256: sha_hex(b"model"),
+                destination: test_dir.join("model.bin"),
+            }],
+            |_| {},
+            false,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(forwarded.load(Ordering::SeqCst), 0);
         let _ = fs::remove_dir_all(test_dir);
     }
 

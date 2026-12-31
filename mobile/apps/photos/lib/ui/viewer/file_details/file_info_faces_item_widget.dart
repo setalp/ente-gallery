@@ -9,22 +9,20 @@ import "package:ente_ui/components/loading_widget.dart";
 import "package:flutter/material.dart";
 import "package:logging/logging.dart";
 import "package:photos/core/event_bus.dart";
+import "package:photos/db/files_db.dart";
 import "package:photos/db/ml/db.dart";
 import "package:photos/db/offline_files_db.dart";
+import "package:photos/events/local_photos_updated_event.dart";
 import "package:photos/events/people_changed_event.dart";
-import "package:photos/models/base/id.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/ml/face/face_with_embedding.dart";
 import "package:photos/models/ml/face/person.dart";
-import "package:photos/service_locator.dart"
-    show flagService, isLocalGalleryMode;
 import "package:photos/services/machine_learning/face_ml/face_filtering/face_filtering_constants.dart";
-import "package:photos/services/machine_learning/face_ml/feedback/cluster_feedback.dart";
-import "package:photos/services/machine_learning/face_ml/person/person_service.dart"
-    show ManualPersonAssignmentResult, PersonService;
+import "package:photos/services/machine_learning/face_ml/person/person_service.dart";
 import "package:photos/theme/ente_theme.dart";
 import "package:photos/ui/components/buttons/button_widget.dart";
 import "package:photos/ui/components/models/button_type.dart";
+import "package:photos/ui/viewer/file/details_sheet_pager.dart";
 import "package:photos/ui/viewer/file_details/file_info_face_widget.dart";
 import "package:photos/ui/viewer/people/add_files_to_person_page.dart";
 import "package:photos/ui/viewer/people/people_page.dart";
@@ -44,61 +42,78 @@ class FacesItemWidget extends StatefulWidget {
 }
 
 class _FacesItemWidgetState extends State<FacesItemWidget> {
-  static const double _kHeaderActionHeight = 36;
   static const double _kFaceThumbnailSize = 60;
   bool _isEditMode = false;
   bool _showRemainingFaces = false;
   bool _isLoading = true;
-  final Set<String> _selectedFaceIDs = {};
+  bool _removed = false;
   List<_FaceInfo> _defaultFaces = [];
   List<_FaceInfo> _remainingFaces = [];
   List<PersonEntity> _manualPersons = [];
   NoFacesReason? _errorReason;
   late final StreamSubscription<PeopleChangedEvent> _peopleChangedEvent;
+  late final StreamSubscription<LocalPhotosUpdatedEvent> _fileSubscription;
+  int _loadVersion = 0;
 
   @override
   void initState() {
     super.initState();
     loadFaces();
-    _peopleChangedEvent = Bus.instance.on<PeopleChangedEvent>().listen((event) {
-      if (!mounted) {
+    _peopleChangedEvent = Bus.instance.on<PeopleChangedEvent>().listen((_) {
+      unawaited(loadFaces(isRefresh: true));
+    });
+    _fileSubscription = Bus.instance.on<LocalPhotosUpdatedEvent>().listen((
+      event,
+    ) {
+      // Background sync already fires PeopleChangedEvent.
+      if (event.updatedFiles.isEmpty ||
+          !event.affectsContentOf(widget.file.localID)) {
         return;
       }
-      unawaited(loadFaces(isRefresh: true));
+      if (event.isRemoval) {
+        _loadVersion++;
+        setState(() => _removed = true);
+      } else {
+        unawaited(loadFaces());
+      }
     });
   }
 
   Future<void> loadFaces({bool isRefresh = false}) async {
-    if (!isRefresh && mounted) {
-      setState(() => _isLoading = true);
+    if (_removed) return;
+    final version = ++_loadVersion;
+    if (!isRefresh && !_isLoading) {
+      setState(() {
+        _isLoading = true;
+        _defaultFaces = [];
+        _remainingFaces = [];
+      });
     }
 
     try {
-      if (isRefresh) {
-        await PersonService.instance.refreshPersonCache();
+      // A worker can remove the gallery row while its ML key is retained.
+      final row = widget.file.generatedID;
+      if (row != null) {
+        final current = await FilesDB.instance.getFile(row);
+        if (!mounted || version != _loadVersion) return;
+        if (current == null || current.localID != widget.file.localID) {
+          setState(() => _removed = true);
+          return;
+        }
       }
       final result = await _fetchFaceData();
-      if (mounted) {
-        final currentFaceIDs = {
-          ...result.defaultFaces.map((faceInfo) => faceInfo.face.faceID),
-          ...result.remainingFaces.map((faceInfo) => faceInfo.face.faceID),
-        };
+      if (mounted && version == _loadVersion) {
         setState(() {
           _defaultFaces = result.defaultFaces;
           _remainingFaces = result.remainingFaces;
           _manualPersons = result.manualPersons;
           _errorReason = result.errorReason;
-          _selectedFaceIDs.removeWhere(
-            (faceID) => !currentFaceIDs.contains(faceID),
-          );
-          if (!isRefresh) {
-            _isLoading = false;
-          }
+          _isLoading = false;
         });
       }
     } catch (e, s) {
       _logger.severe('Failed to load faces', e, s);
-      if (!isRefresh && mounted) {
+      if (mounted && version == _loadVersion) {
         setState(() => _isLoading = false);
       }
     }
@@ -107,15 +122,13 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
   @override
   void dispose() {
     _peopleChangedEvent.cancel();
+    _fileSubscription.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return _buildContent();
-  }
-
-  Widget _buildContent() {
+    if (_removed) return const SizedBox.shrink();
     if (_isLoading) {
       return const Padding(
         padding: EdgeInsets.only(top: 8),
@@ -185,19 +198,8 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
           clusterID: faceInfo.clusterID,
           width: thumbnailWidth,
           isEditMode: _isEditMode,
-          isSelectionMode: _selectedFaceIDs.isNotEmpty,
-          isSelected: _selectedFaceIDs.contains(faceInfo.face.faceID),
-          onSelected: () => _toggleSelectedFace(faceInfo.face.faceID),
-          onLongPressSelected: () => _startSelectionMode(faceInfo.face.faceID),
-          reloadAllFaces: () => loadFaces(isRefresh: true),
         ),
       );
-    }
-
-    if (!isLocalGalleryMode &&
-        flagService.manualTagFileToPerson &&
-        widget.file.uploadedFileID != null) {
-      children.add(_buildAddFaceThumbnail(onTap: _openAddFilesToPersonPage));
     }
 
     return Padding(
@@ -265,13 +267,11 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
   }
 
   List<PersonEntity> _getManualPersonsForFile(
+    int fileKey,
     Map<String, PersonEntity> persons,
     List<_FaceInfo> defaultFaces,
     List<_FaceInfo> remainingFaces,
   ) {
-    final uploadedFileID = widget.file.uploadedFileID;
-    if (uploadedFileID == null) return [];
-
     final existingPersonIDs = <String>{
       ...defaultFaces.map((face) => face.person?.remoteID).whereType<String>(),
       ...remainingFaces
@@ -283,7 +283,7 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
       if (existingPersonIDs.contains(person.remoteID)) {
         return false;
       }
-      return person.data.manuallyAssigned.contains(uploadedFileID);
+      return person.data.manuallyAssigned.contains(fileKey);
     }).toList();
 
     manualPersons.sort((a, b) => compareNames(a.data.name, b.data.name));
@@ -293,10 +293,7 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
   Widget _buildNoFacesWidget() {
     final l10n = context.strings;
     final reason = _errorReason ?? NoFacesReason.noFacesFound;
-    final showManualTagOption =
-        !isLocalGalleryMode &&
-        flagService.manualTagFileToPerson &&
-        reason == NoFacesReason.noFacesFound;
+    final showManualTagOption = widget.file.localID?.isNotEmpty ?? false;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -305,7 +302,7 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
         const SizedBox(height: Spacing.lg),
         if (showManualTagOption)
           MenuComponent(
-            title: l10n.noFacesFound,
+            title: getNoFaceReasonText(context, reason),
             subtitle: l10n.addPerson,
             leading: const HugeIcon(
               icon: HugeIcons.strokeRoundedUserCircle,
@@ -330,29 +327,6 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
     );
   }
 
-  Widget _buildAddFaceThumbnail({VoidCallback? onTap}) {
-    final colors = context.componentColors;
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: Container(
-        width: _kFaceThumbnailSize,
-        height: _kFaceThumbnailSize,
-        decoration: BoxDecoration(
-          color: colors.fillLight,
-          borderRadius: BorderRadius.circular(Radii.button),
-        ),
-        child: Center(
-          child: HugeIcon(
-            icon: HugeIcons.strokeRoundedUserAdd01,
-            size: IconSizes.medium,
-            color: colors.textLight,
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildFaceGrid(List<_FaceInfo> faceInfoList, double thumbnailWidth) {
     return Padding(
       padding: const EdgeInsets.only(right: 12.0),
@@ -369,12 +343,6 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
                 clusterID: faceInfo.clusterID,
                 width: thumbnailWidth,
                 isEditMode: _isEditMode,
-                isSelectionMode: _selectedFaceIDs.isNotEmpty,
-                isSelected: _selectedFaceIDs.contains(faceInfo.face.faceID),
-                onSelected: () => _toggleSelectedFace(faceInfo.face.faceID),
-                onLongPressSelected: () =>
-                    _startSelectionMode(faceInfo.face.faceID),
-                reloadAllFaces: () => loadFaces(isRefresh: true),
               ),
             )
             .toList(),
@@ -421,29 +389,23 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
   }
 
   Widget _editStateButton() {
-    if (isLocalGalleryMode) {
-      return const SizedBox.shrink();
-    }
     final Widget action;
     if (_isEditMode) {
-      final hasSelection = _selectedFaceInfos().isNotEmpty;
       action = Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (hasSelection) ...[
-            IconButtonComponent(
-              tooltip: context.strings.ignore,
-              icon: HugeIcon(
-                icon: HugeIcons.strokeRoundedUserBlock01,
-                size: IconSizes.small,
-                color: context.componentColors.textLight,
-              ),
-              variant: IconButtonComponentVariant.secondary,
-              shouldSurfaceExecutionStates: false,
-              onTap: _onIgnoreSelectedFaces,
+          IconButtonComponent(
+            tooltip: context.strings.addPerson,
+            icon: HugeIcon(
+              icon: HugeIcons.strokeRoundedAdd01,
+              size: IconSizes.small,
+              color: context.componentColors.textLight,
             ),
-            const SizedBox(width: 8),
-          ],
+            variant: IconButtonComponentVariant.secondary,
+            shouldSurfaceExecutionStates: false,
+            onTap: _openAddFilesToPersonPage,
+          ),
+          const SizedBox(width: 8),
           ButtonComponent(
             label: context.strings.done,
             variant: ButtonComponentVariant.link,
@@ -466,187 +428,47 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
         onTap: _toggleEditMode,
       );
     }
-    return SizedBox(
-      height: _kHeaderActionHeight,
-      child: Align(alignment: Alignment.centerRight, child: action),
-    );
+    return action;
   }
 
-  List<_FaceInfo> _allFaceInfos() => [..._defaultFaces, ..._remainingFaces];
-
-  List<_FaceInfo> _selectedFaceInfos() {
-    return _allFaceInfos()
-        .where((f) => _selectedFaceIDs.contains(f.face.faceID))
-        .toList(growable: false);
-  }
-
-  void _startSelectionMode(String faceID) {
-    setState(() {
-      _isEditMode = true;
-      _selectedFaceIDs.add(faceID);
-    });
-  }
-
-  void _toggleSelectedFace(String faceID) {
-    if (!_isEditMode) return;
-    setState(() {
-      if (_selectedFaceIDs.contains(faceID)) {
-        _selectedFaceIDs.remove(faceID);
-      } else {
-        _selectedFaceIDs.add(faceID);
-      }
-    });
-  }
-
-  void _clearSelectionMode() {
-    if (_selectedFaceIDs.isEmpty) {
-      return;
-    }
-    setState(() {
-      _selectedFaceIDs.clear();
-    });
-  }
-
-  Future<void> _onIgnoreSelectedFaces() async {
-    final selectedFaces = _selectedFaceInfos();
-    if (selectedFaces.isEmpty) return;
-
-    final l10n = context.strings;
-    final multiple = selectedFaces.length > 1;
-    final result = await showChoiceActionSheet(
-      context,
-      title: multiple
-          ? l10n.areYouSureYouWantToIgnoreThesePersons
-          : l10n.areYouSureYouWantToIgnoreThisPerson,
-      body: multiple
-          ? l10n.thePersonGroupsWillNotBeDisplayed
-          : l10n.thePersonWillNotBeDisplayed,
-      firstButtonLabel: l10n.yesIgnore,
-      firstButtonType: ButtonType.critical,
-      secondButtonLabel: l10n.cancel,
-      isCritical: true,
-    );
-    if (!mounted || result?.action != ButtonAction.first) return;
-
-    final mlDataDB = MLDataDB.instance;
-
-    final faceIDToNewClusterID = <String, String>{};
-    final clusterIDs = <String>{};
-    final faceIdToClusterIdResults = await Future.wait(
-      selectedFaces.map((f) async {
-        final clusterID =
-            f.clusterID ?? await mlDataDB.getClusterIDForFaceID(f.face.faceID);
-        return MapEntry(f.face.faceID, clusterID);
-      }),
-    );
-    for (final entry in faceIdToClusterIdResults) {
-      var clusterID = entry.value;
-      if (clusterID == null) {
-        clusterID = newClusterID();
-        faceIDToNewClusterID[entry.key] = clusterID;
-      }
-      clusterIDs.add(clusterID);
-    }
-    if (faceIDToNewClusterID.isNotEmpty) {
-      await mlDataDB.updateFaceIdToClusterId(faceIDToNewClusterID);
-    }
-    if (!mounted) return;
-
-    final total = clusterIDs.length;
-    final dialog = total > 1
-        ? createProgressDialog(
-            context,
-            _bulkIgnoreProgressMessage(l10n, 0, total),
-          )
-        : null;
-    if (dialog != null) {
-      await dialog.show();
-    }
-    var completedAll = false;
-    try {
-      await ClusterFeedbackService.instance.ignoreClusters(
-        clusterIDs,
-        onProgress: (completed, _) => dialog?.update(
-          message: _bulkIgnoreProgressMessage(l10n, completed, total),
-        ),
-      );
-      completedAll = true;
-    } catch (e, s) {
-      _logger.severe('Error while ignoring selected face clusters', e, s);
-    } finally {
-      if (dialog != null) {
-        await dialog.hide();
-      }
-      if (completedAll && mounted) {
-        _clearSelectionMode();
-      }
-    }
-  }
-
-  String _bulkIgnoreProgressMessage(
-    StringsLocalizations l10n,
-    int completed,
-    int total,
-  ) {
-    return "${l10n.pleaseWait} ($completed/$total)";
-  }
+  void _toggleEditMode() => setState(() => _isEditMode = !_isEditMode);
 
   Future<_FaceDataResult> _fetchFaceData() async {
-    final bool isLocalGallery = isLocalGalleryMode;
-    int? fileKey;
-    if (isLocalGallery) {
-      final localId = widget.file.localID;
-      if (localId == null || localId.isEmpty) {
-        return _FaceDataResult(
-          defaultFaces: [],
-          remainingFaces: [],
-          manualPersons: const [],
-          errorReason: NoFacesReason.fileNotUploaded,
-        );
-      }
-      fileKey = await OfflineFilesDB.instance.getOrCreateLocalIntId(localId);
-    } else {
-      if (widget.file.uploadedFileID == null) {
-        return _FaceDataResult(
-          defaultFaces: [],
-          remainingFaces: [],
-          manualPersons: const [],
-          errorReason: NoFacesReason.fileNotUploaded,
-        );
-      }
-      fileKey = widget.file.uploadedFileID!;
+    final localId = widget.file.localID;
+    if (localId == null || localId.isEmpty) {
+      return _FaceDataResult(
+        defaultFaces: [],
+        remainingFaces: [],
+        manualPersons: const [],
+        errorReason: NoFacesReason.fileNotAnalyzed,
+      );
     }
-
-    // Manual assignments can exist even when no faces were detected.
-    final persons = isLocalGallery
-        ? <String, PersonEntity>{}
-        : await PersonService.instance.getPersonsMap();
-
-    final mlDataDB = isLocalGallery
-        ? MLDataDB.localGalleryInstance
-        : MLDataDB.instance;
+    final fileKey = await OfflineFilesDB.instance.getOrCreateLocalIntId(
+      localId,
+    );
+    final persons = await PersonService.instance.getPersonsMap();
+    final mlDataDB = MLDataDB.localGalleryInstance;
     final faces = await mlDataDB.getFacesForGivenFileID(fileKey);
 
-    if (faces == null) {
-      final manualPersons = isLocalGallery
-          ? const <PersonEntity>[]
-          : _getManualPersonsForFile(persons, [], []);
+    _FaceDataResult withoutFaces(NoFacesReason reason) {
+      final manualPersons = _getManualPersonsForFile(fileKey, persons, [], []);
       return _FaceDataResult(
         defaultFaces: [],
         remainingFaces: [],
         manualPersons: manualPersons,
-        errorReason: manualPersons.isEmpty
-            ? NoFacesReason.fileNotAnalyzed
-            : null,
+        errorReason: manualPersons.isEmpty ? reason : null,
       );
+    }
+
+    if (faces == null ||
+        (await FilesDB.instance.pendingEditIds([fileKey])).isNotEmpty) {
+      return withoutFaces(NoFacesReason.fileNotAnalyzed);
     }
 
     final faceIdsToClusterIds = await mlDataDB.getFaceIdsToClusterIds(
       faces.map((face) => face.faceID).toList(),
     );
-    final clusterIDToPerson = isLocalGallery
-        ? <String, String>{}
-        : await mlDataDB.getClusterIDToPersonID();
+    final clusterIDToPerson = await mlDataDB.getClusterIDToPersonID();
     final defaultFaces = <FaceWithoutEmbedding>[];
     final remainingFaces = <FaceWithoutEmbedding>[];
 
@@ -659,24 +481,11 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
       } else if (face.score >= kMinFaceDetectionScore) {
         remainingFaces.add(face);
       } else if (face.score == -1.0) {
-        return _FaceDataResult(
-          defaultFaces: [],
-          remainingFaces: [],
-          manualPersons: const [],
-          errorReason: NoFacesReason.fileAnalysisFailed,
-        );
+        return withoutFaces(NoFacesReason.fileAnalysisFailed);
       }
     }
     if (defaultFaces.isEmpty && remainingFaces.isEmpty) {
-      final manualPersons = isLocalGallery
-          ? const <PersonEntity>[]
-          : _getManualPersonsForFile(persons, [], []);
-      return _FaceDataResult(
-        defaultFaces: [],
-        remainingFaces: [],
-        manualPersons: manualPersons,
-        errorReason: manualPersons.isEmpty ? NoFacesReason.noFacesFound : null,
-      );
+      return withoutFaces(NoFacesReason.noFacesFound);
     }
 
     final facesToRender = [...defaultFaces, ...remainingFaces];
@@ -686,31 +495,9 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
       useTempCache: true,
     );
 
-    if (faceCrops == null) {
-      final manualPersons = isLocalGallery
-          ? const <PersonEntity>[]
-          : _getManualPersonsForFile(persons, [], []);
-      return _FaceDataResult(
-        defaultFaces: [],
-        remainingFaces: [],
-        manualPersons: manualPersons,
-        errorReason: manualPersons.isEmpty
-            ? NoFacesReason.faceThumbnailGenerationFailed
-            : null,
-      );
-    }
-    for (final face in defaultFaces) {
-      if (faceCrops[face.faceID] == null) {
-        final manualPersons = _getManualPersonsForFile(persons, [], []);
-        return _FaceDataResult(
-          defaultFaces: [],
-          remainingFaces: [],
-          manualPersons: manualPersons,
-          errorReason: manualPersons.isEmpty
-              ? NoFacesReason.faceThumbnailGenerationFailed
-              : null,
-        );
-      }
+    if (faceCrops == null ||
+        defaultFaces.any((face) => faceCrops[face.faceID] == null)) {
+      return withoutFaces(NoFacesReason.faceThumbnailGenerationFailed);
     }
 
     final defaultFacesInfo = await _buildFaceInfoList(
@@ -731,6 +518,7 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
       defaultFaces: defaultFacesInfo,
       remainingFaces: remainingFacesInfo,
       manualPersons: _getManualPersonsForFile(
+        fileKey,
         persons,
         defaultFacesInfo,
         remainingFacesInfo,
@@ -738,38 +526,13 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
     );
   }
 
-  void _toggleEditMode() => setState(() {
-    _isEditMode = !_isEditMode;
-    if (!_isEditMode) {
-      _selectedFaceIDs.clear();
-    }
-  });
-
   void _toggleRemainingFaces() =>
       setState(() => _showRemainingFaces = !_showRemainingFaces);
 
   Future<void> _openAddFilesToPersonPage() async {
-    final namedPersons = await AddFilesToPersonPage.prefetchNamedPersons(
-      context,
-    );
-    if (!mounted) {
-      return;
-    }
-    if (namedPersons != null && namedPersons.isEmpty) {
-      return;
-    }
-    final result = await Navigator.of(context)
-        .push<ManualPersonAssignmentResult>(
-          MaterialPageRoute(
-            builder: (context) => AddFilesToPersonPage(
-              files: [widget.file],
-              initialPersons: namedPersons,
-            ),
-          ),
-        );
-    if (result != null) {
-      await loadFaces(isRefresh: true);
-    }
+    await addFilesToPerson(context, [
+      widget.file,
+    ], identities: DetailsSheetPager.maybeOf(context)?.identities);
   }
 
   Future<void> _onRemoveManualPerson(PersonEntity person) async {
@@ -782,12 +545,12 @@ class _FacesItemWidgetState extends State<FacesItemWidget> {
       secondButtonLabel: context.strings.cancel,
       isCritical: true,
     );
-    if (result?.action == ButtonAction.first) {
+    if (mounted && !_removed && result?.action == ButtonAction.first) {
       try {
-        await ClusterFeedbackService.instance.removeFilesFromPerson([
-          widget.file,
-        ], person);
-        await loadFaces(isRefresh: true);
+        await PersonService.instance.removeManualFileAssignment(
+          person.remoteID,
+          widget.file.localID!,
+        );
       } catch (e, s) {
         _logger.severe('Error removing manual person assignment', e, s);
       }
@@ -926,7 +689,6 @@ class _ManualPersonTag extends StatelessWidget {
 }
 
 enum NoFacesReason {
-  fileNotUploaded,
   fileNotAnalyzed,
   noFacesFound,
   faceThumbnailGenerationFailed,
@@ -935,8 +697,6 @@ enum NoFacesReason {
 
 String getNoFaceReasonText(BuildContext context, NoFacesReason reason) {
   switch (reason) {
-    case NoFacesReason.fileNotUploaded:
-      return context.strings.fileNotUploadedYet;
     case NoFacesReason.fileNotAnalyzed:
       return context.strings.imageNotAnalyzed;
     case NoFacesReason.noFacesFound:

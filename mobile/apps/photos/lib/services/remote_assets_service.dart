@@ -2,11 +2,9 @@ import "dart:async";
 import "dart:convert";
 import "dart:io";
 
-import "package:crypto/crypto.dart";
 import "package:dio/dio.dart";
 import "package:ente_pure_utils/ente_pure_utils.dart"
     show deleteFileSystemEntityIfPresent;
-import "package:flutter/foundation.dart";
 import "package:logging/logging.dart";
 import "package:path_provider/path_provider.dart";
 import "package:photos/core/network/network.dart";
@@ -17,35 +15,25 @@ class RemoteAssetsService {
   static const int _resumableThresholdBytes = 10 * 1024 * 1024;
 
   RemoteAssetsService._privateConstructor();
-  final StreamController<(String, int, int)> _progressController =
-      StreamController<(String, int, int)>.broadcast();
   final Map<String, Lock> _assetLocks = {};
-
-  Stream<(String, int, int)> get progressStream => _progressController.stream;
 
   static final RemoteAssetsService instance =
       RemoteAssetsService._privateConstructor();
 
-  Future<File> getAsset(
-    String remotePath, {
-    bool refetch = false,
-    String? expectedSha256,
-    String? cacheFileName,
-  }) async {
+  Future<File> getAsset(String remotePath, {String? cacheFileName}) async {
     return _lockFor(remotePath).synchronized(() async {
       final path = await _getLocalPath(
         remotePath,
         cacheFileName: cacheFileName,
       );
       final file = File(path);
-      if (await file.exists() && !refetch) {
+      if (await file.exists()) {
         _logger.info("Returning cached file for $remotePath");
         return file;
       }
 
       final tempFile = File(_tempPath(path));
       await _downloadFile(remotePath, tempFile.path);
-      await _validateDownloadedFileSha256(tempFile, remotePath, expectedSha256);
       await _replaceFile(tempFile, file);
       await _deleteResumeMetadata(tempFile.path);
       return file;
@@ -59,66 +47,6 @@ class RemoteAssetsService {
         cacheFileName: cacheFileName,
       );
       await _deleteAssetArtifacts(localPath);
-    });
-  }
-
-  Future<String> getAssetPath(
-    String remotePath, {
-    bool refetch = false,
-    String? expectedSha256,
-  }) async {
-    final file = await getAsset(
-      remotePath,
-      refetch: refetch,
-      expectedSha256: expectedSha256,
-    );
-    return file.path;
-  }
-
-  Future<File?> getAssetIfUpdated(
-    String remotePath, {
-    String? expectedSha256,
-  }) async {
-    return _lockFor(remotePath).synchronized(() async {
-      try {
-        final path = await _getLocalPath(remotePath);
-        final file = File(path);
-        final tempFile = File(_tempPath(path));
-
-        if (!await file.exists()) {
-          await _downloadFile(remotePath, tempFile.path);
-          await _validateDownloadedFileSha256(
-            tempFile,
-            remotePath,
-            expectedSha256,
-          );
-          await _replaceFile(tempFile, file);
-          await _deleteResumeMetadata(tempFile.path);
-          return file;
-        }
-
-        final existingFileSize = await file.length();
-        await _downloadFile(remotePath, tempFile.path);
-        await _validateDownloadedFileSha256(
-          tempFile,
-          remotePath,
-          expectedSha256,
-        );
-        final newFileSize = await tempFile.length();
-        if (existingFileSize != newFileSize) {
-          await _replaceFile(tempFile, file);
-          await _deleteResumeMetadata(tempFile.path);
-          return file;
-        }
-
-        await _clearResumeArtifacts(tempFile.path);
-        return null;
-      } on _RemoteAssetHashMismatchException {
-        rethrow;
-      } catch (e) {
-        _logger.warning("Error getting asset if updated", e);
-        return null;
-      }
     });
   }
 
@@ -156,49 +84,21 @@ class RemoteAssetsService {
     bool allowResume = true,
   }) async {
     _logger.info("Downloading " + url);
-    if (!allowResume && _shouldLogProbeDiagnosticsFor(url)) {
-      _logger.info(
-        "Retrying $url with single-shot download after disabling resumable mode",
-      );
-    }
-    final probe = await _probeRemoteAsset(url, savePath);
-    final useResumable = allowResume && _shouldUseResumableDownload(probe);
+    final probe = allowResume ? await _probeRemoteAsset(url, savePath) : null;
     if (probe != null &&
         probe.totalBytes > _resumableThresholdBytes &&
-        _shouldLogProbeDiagnosticsFor(url)) {
-      _logger.info(
-        useResumable
-            ? "Using resumable download for $url (${probe.totalBytes} bytes)"
-            : "Using single-shot download for $url despite resumable "
-                  "downloads being enabled (size: ${probe.totalBytes} bytes, "
-                  "acceptsRanges: ${probe.acceptsRanges}, "
-                  "strongEtag: ${probe.ifRangeValidator != null})",
-      );
-    }
-    if (useResumable) {
-      await _downloadFileResumable(url, savePath, probe!);
+        probe.canResume) {
+      await _downloadFileResumable(url, savePath, probe);
     } else {
-      await _downloadFileSingleShot(url, savePath);
+      await _clearResumeArtifacts(savePath);
+      await _dio.download(url, savePath);
+      if (probe != null) {
+        await _validateDownloadedFileLength(savePath, probe.totalBytes);
+      }
     }
-
-    _logger.info("Downloaded " + url);
   }
 
-  Future<void> _downloadFileSingleShot(String url, String savePath) async {
-    await _clearResumeArtifacts(savePath);
-
-    await _dio.download(
-      url,
-      savePath,
-      onReceiveProgress: (received, total) {
-        _emitProgress(url, received, total);
-      },
-    );
-  }
-
-  Dio get _dio => NetworkClient.instance.downloadDio;
-
-  bool get _resumableDownloadsEnabled => true;
+  Dio get _dio => NetworkClient.instance.assetDio;
 
   Lock _lockFor(String remotePath) =>
       _assetLocks.putIfAbsent(remotePath, Lock.new);
@@ -207,75 +107,19 @@ class RemoteAssetsService {
 
   String _resumeMetadataPath(String tempPath) => "$tempPath.resume.json";
 
-  bool _shouldUseResumableDownload(_RemoteAssetProbe? probe) {
-    if (!_resumableDownloadsEnabled || probe == null) {
-      return false;
-    }
-    return probe.totalBytes > _resumableThresholdBytes && probe.canResume;
-  }
-
   Future<_RemoteAssetProbe?> _probeRemoteAsset(
     String url,
     String savePath,
   ) async {
-    if (!_resumableDownloadsEnabled) {
-      return null;
-    }
-
     try {
       final response = await _dio.head<void>(url);
-      final probe = _RemoteAssetProbe.fromHeaders(url, response.headers);
-      if (_shouldLogProbeDiagnosticsFor(url)) {
-        final contentLength =
-            response.headers.value(HttpHeaders.contentLengthHeader) ??
-            "missing";
-        final acceptRanges =
-            response.headers.value("accept-ranges")?.trim() ?? "missing";
-        final etag = response.headers.value(HttpHeaders.etagHeader)?.trim();
-        if (probe == null) {
-          _logger.info(
-            "HEAD probe did not qualify $url for resumable download "
-            "(contentLength: $contentLength, acceptRanges: $acceptRanges, "
-            "strongEtag: ${_strongETag(etag) != null})",
-          );
-        } else {
-          _logger.info(
-            "HEAD probe succeeded for $url "
-            "(contentLength: ${probe.totalBytes}, "
-            "acceptsRanges: ${probe.acceptsRanges}, "
-            "strongEtag: ${probe.ifRangeValidator != null})",
-          );
-        }
+      return _RemoteAssetProbe.fromHeaders(url, response.headers);
+    } catch (e) {
+      if (_isConnectionFailure(e) &&
+          await _hasCompleteResumeArtifacts(savePath)) {
+        rethrow;
       }
-      return probe;
-    } catch (e, s) {
-      final hasResumeArtifacts = await _hasCompleteResumeArtifacts(savePath);
-      if (_isConnectionFailure(e) && hasResumeArtifacts) {
-        if (_shouldLogProbeDiagnosticsFor(url)) {
-          _logger.warning(
-            "HEAD probe connection failed for $url, preserving resume "
-            "artifacts for retry "
-            "(tempBytes: ${await _safeFileLength(savePath)}, "
-            "metadataExists: ${await _resumeMetadataExists(savePath)})",
-            e,
-            s,
-          );
-        }
-        Error.throwWithStackTrace(e, s);
-      }
-      if (_shouldLogProbeDiagnosticsFor(url)) {
-        _logger.warning(
-          _isConnectionFailure(e)
-              ? "HEAD probe connection failed for $url without complete "
-                    "resume artifacts, falling back to single-shot download"
-              : "HEAD probe failed for $url, falling back to single-shot "
-                    "download",
-          e,
-          s,
-        );
-      } else {
-        _logger.fine("HEAD probe failed for $url: $e");
-      }
+      _logger.fine("HEAD probe failed for $url: $e");
       return null;
     }
   }
@@ -287,40 +131,17 @@ class RemoteAssetsService {
   ) async {
     final tempFile = File(savePath);
     final existingBytes = await _prepareTempFileForResume(tempFile, probe);
-    if (existingBytes > 0 && _shouldLogProbeDiagnosticsFor(url)) {
-      _logger.info(
-        "Resuming download for $url from $existingBytes / ${probe.totalBytes} bytes",
-      );
-    }
-
     await _writeResumeMetadata(savePath, probe);
 
-    if (existingBytes == probe.totalBytes) {
-      _emitProgress(url, existingBytes, probe.totalBytes);
-      return;
-    }
-    if (existingBytes > 0) {
-      _emitProgress(url, existingBytes, probe.totalBytes);
-    }
-
+    if (existingBytes == probe.totalBytes) return;
     try {
       await _startResumableDownload(url, savePath, probe, existingBytes);
-    } on DioException catch (e, s) {
+    } on DioException catch (e) {
       if (existingBytes > 0 && _shouldRestartDownloadFromScratch(e)) {
         _logger.info("Restarting resumable download from scratch for $url");
         await _clearResumeArtifacts(savePath);
         await _downloadFile(url, savePath, allowResume: false);
         return;
-      }
-      if (_shouldLogProbeDiagnosticsFor(url)) {
-        _logger.severe(
-          "Resumable download failed for $url "
-          "(startBytes: $existingBytes, "
-          "tempBytes: ${await _safeFileLength(savePath)}, "
-          "expectedBytes: ${probe.totalBytes})",
-          e,
-          s,
-        );
       }
       rethrow;
     } on _ResumeValidationException catch (e, s) {
@@ -396,9 +217,6 @@ class RemoteAssetsService {
           },
           validateStatus: (status) => status == HttpStatus.partialContent,
         ),
-        onReceiveProgress: (received, _) {
-          _emitProgress(url, existingBytes + received, probe.totalBytes);
-        },
       );
       _validateResumedResponseHeaders(
         response.headers,
@@ -409,18 +227,7 @@ class RemoteAssetsService {
       return;
     }
 
-    await _dio.download(
-      url,
-      savePath,
-      deleteOnError: false,
-      onReceiveProgress: (received, total) {
-        _emitProgress(
-          url,
-          received,
-          probe.totalBytes > 0 ? probe.totalBytes : total,
-        );
-      },
-    );
+    await _dio.download(url, savePath, deleteOnError: false);
     await _validateDownloadedFileLength(savePath, probe.totalBytes);
   }
 
@@ -459,7 +266,7 @@ class RemoteAssetsService {
   }
 
   Future<void> _deleteResumeMetadata(String tempPath) async {
-    await _deleteFileIfExists(File(_resumeMetadataPath(tempPath)));
+    await deleteFileSystemEntityIfPresent(File(_resumeMetadataPath(tempPath)));
   }
 
   Future<void> _validateDownloadedFileLength(
@@ -473,46 +280,6 @@ class RemoteAssetsService {
       );
     }
   }
-
-  Future<void> _validateDownloadedFileSha256(
-    File file,
-    String url,
-    String? expectedSha256,
-  ) async {
-    if (expectedSha256 == null) {
-      return;
-    }
-
-    try {
-      await _validateExpectedSha256(file, url, expectedSha256);
-    } on _RemoteAssetHashMismatchException {
-      await _clearResumeArtifacts(file.path);
-      rethrow;
-    }
-  }
-
-  Future<void> _validateExpectedSha256(
-    File file,
-    String url,
-    String expectedSha256,
-  ) async {
-    final actualSha256 = await _sha256Hex(file);
-    if (!_hashesMatch(actualSha256, expectedSha256)) {
-      throw _RemoteAssetHashMismatchException(
-        url: url,
-        expectedSha256: expectedSha256,
-        actualSha256: actualSha256,
-      );
-    }
-  }
-
-  Future<String> _sha256Hex(File file) async {
-    final digest = await sha256.bind(file.openRead()).first;
-    return digest.toString();
-  }
-
-  bool _hashesMatch(String actualSha256, String expectedSha256) =>
-      actualSha256.toLowerCase() == expectedSha256.toLowerCase();
 
   void _validateResumedResponseHeaders(
     Headers headers, {
@@ -543,29 +310,13 @@ class RemoteAssetsService {
   }
 
   Future<void> _clearResumeArtifacts(String tempPath) async {
-    await _deleteFileIfExists(File(tempPath));
+    await deleteFileSystemEntityIfPresent(File(tempPath));
     await _deleteResumeMetadata(tempPath);
   }
 
   Future<bool> _hasCompleteResumeArtifacts(String tempPath) async {
     return await File(tempPath).exists() &&
         await File(_resumeMetadataPath(tempPath)).exists();
-  }
-
-  Future<bool> _resumeMetadataExists(String tempPath) async {
-    return File(_resumeMetadataPath(tempPath)).exists();
-  }
-
-  Future<int> _safeFileLength(String path) async {
-    try {
-      final file = File(path);
-      if (!await file.exists()) {
-        return 0;
-      }
-      return await file.length();
-    } catch (_) {
-      return -1;
-    }
   }
 
   bool _isConnectionFailure(Object error) {
@@ -594,26 +345,8 @@ class RemoteAssetsService {
   }
 
   Future<void> _deleteAssetArtifacts(String localPath) async {
-    await _deleteFileIfExists(File(localPath));
+    await deleteFileSystemEntityIfPresent(File(localPath));
     await _clearResumeArtifacts(_tempPath(localPath));
-  }
-
-  Future<void> _deleteFileIfExists(File file) async {
-    await deleteFileSystemEntityIfPresent(file);
-  }
-
-  void _emitProgress(String url, int received, int total) {
-    if (received > 0 && total > 0) {
-      final boundedReceived = received > total ? total : received;
-      _progressController.add((url, boundedReceived, total));
-    } else if (kDebugMode) {
-      debugPrint("$url Received: $received, Total: $total");
-    }
-  }
-
-  bool _shouldLogProbeDiagnosticsFor(String url) {
-    final host = Uri.tryParse(url)?.host;
-    return host == "models.ente.com";
   }
 }
 
@@ -684,22 +417,4 @@ class _ResumeValidationException implements Exception {
 
   @override
   String toString() => "ResumeValidationException: $message";
-}
-
-class _RemoteAssetHashMismatchException implements Exception {
-  const _RemoteAssetHashMismatchException({
-    required this.url,
-    required this.expectedSha256,
-    required this.actualSha256,
-  });
-
-  final String url;
-  final String expectedSha256;
-  final String actualSha256;
-
-  @override
-  String toString() {
-    return "RemoteAssetHashMismatchException: Expected SHA-256 "
-        "$expectedSha256 for $url, found $actualSha256";
-  }
 }

@@ -1,7 +1,5 @@
 import 'dart:math';
 import "package:collection/collection.dart";
-import 'package:flutter/material.dart';
-import 'package:fluttertoast/fluttertoast.dart';
 import 'package:logging/logging.dart';
 import 'package:photos/models/file/file.dart';
 import 'package:photos/models/memories/smart_memory.dart';
@@ -56,7 +54,7 @@ class MemoryHomeWidgetService {
 
   Future<void> initMemoryHomeWidget() async {
     await HomeWidgetService.instance.computeLock.synchronized(() async {
-      if (await _hasAnyBlockers()) {
+      if (_hasAnyBlockers) {
         await clearWidget();
         return;
       }
@@ -83,6 +81,9 @@ class MemoryHomeWidgetService {
       return;
     }
 
+    if (!permissionService.hasGrantedFullPermission()) {
+      await updateMemoryChanged(true);
+    }
     await _setTotalMemories(0);
     await updateMemoriesStatus(WidgetStatus.syncedEmpty);
     await _refreshWidget(message: "MemoryHomeWidget cleared & updated");
@@ -109,7 +110,7 @@ class MemoryHomeWidgetService {
   }
 
   Future<void> checkPendingMemorySync() async {
-    if (await _hasAnyBlockers()) {
+    if (_hasAnyBlockers) {
       await clearWidget();
       return;
     }
@@ -123,15 +124,6 @@ class MemoryHomeWidgetService {
   Future<void> memoryChanged() async {
     await updateMemoryChanged(true);
 
-    final cachedMemories = await _getMemoriesForWidget();
-    if (cachedMemories.isEmpty) {
-      _logger.info("Memories empty, no update needed");
-      await updateMemoryChanged(false);
-      await clearWidget();
-      return;
-    }
-
-    _logger.info("Memories changed, updating widget");
     await initMemoryHomeWidget();
   }
 
@@ -143,24 +135,19 @@ class MemoryHomeWidgetService {
   }
 
   Future<void> onLaunchFromWidget(int generatedId) async {
+    await permissionService.refreshPermission();
+    if (_hasAnyBlockers) {
+      await clearWidget();
+      return;
+    }
     memoriesCacheService.goToMemoryFromGeneratedFileID(generatedId).ignore();
     await _refreshMemoriesWidget();
   }
 
-  Future<bool> _hasAnyBlockers() async {
-    final hasCompletedFirstImport = LocalSyncService.instance
-        .hasCompletedFirstImportOrBypassed();
-    if (!hasCompletedFirstImport) {
-      return true;
-    }
-
-    final areMemoriesShown = memoriesCacheService.showAnyMemories;
-    if (!areMemoriesShown) {
-      return true;
-    }
-
-    return false;
-  }
+  bool get _hasAnyBlockers =>
+      !permissionService.hasGrantedFullPermission() ||
+      !LocalSyncService.instance.hasCompletedFirstImport() ||
+      !memoriesCacheService.showAnyMemories;
 
   Future<void> _refreshMemoriesWidget() async {
     if (await countHomeWidgets() == 0) return;
@@ -212,10 +199,14 @@ class MemoryHomeWidgetService {
     }
 
     return Map.fromEntries(
-      memories.map(
-        (memory) =>
-            MapEntry(memory.title, memory.memories.map((m) => m.file).toList()),
-      ),
+      memories
+          .where((memory) => memory.memories.isNotEmpty)
+          .map(
+            (memory) => MapEntry(
+              memory.title,
+              memory.memories.map((m) => m.file).toList(),
+            ),
+          ),
     );
   }
 
@@ -224,18 +215,6 @@ class MemoryHomeWidgetService {
       androidClass: ANDROID_CLASS_NAME,
       iOSClass: IOS_CLASS_NAME,
     );
-
-    if (flagService.internalUser) {
-      await Fluttertoast.showToast(
-        msg: "[i][mem] ${message ?? "MemoryHomeWidget updated"}",
-        toastLength: Toast.LENGTH_SHORT,
-        gravity: ToastGravity.BOTTOM,
-        timeInSecForIosWeb: 1,
-        backgroundColor: Colors.black,
-        textColor: Colors.white,
-        fontSize: 16.0,
-      );
-    }
 
     _logger.info("Home Widget updated: ${message ?? "standard update"}");
   }
@@ -249,7 +228,7 @@ class MemoryHomeWidgetService {
     final memoriesWithFiles = await _getMemoriesWithFiles();
     if (memoriesWithFiles.isEmpty) {
       await clearWidget();
-      return false;
+      return true;
     }
 
     final bool isWidgetPresent = await countHomeWidgets() > 0;
@@ -271,8 +250,6 @@ class MemoryHomeWidgetService {
       final randomEntry =
           memoriesWithFilesEntries[random.nextInt(memoriesWithFilesLength)];
 
-      if (randomEntry.value.isEmpty) continue;
-
       final randomMemoryFile = randomEntry.value.elementAt(
         random.nextInt(randomEntry.value.length),
       );
@@ -291,11 +268,12 @@ class MemoryHomeWidgetService {
           });
 
       if (renderResult != null) {
-        if (await _hasAnyBlockers()) {
+        if (_hasAnyBlockers) {
           await clearWidget();
-          return true;
+          return false;
         }
 
+        renderedCount++;
         await _setTotalMemories(renderedCount);
 
         if (renderedCount == 1) {
@@ -304,8 +282,6 @@ class MemoryHomeWidgetService {
           );
           await updateMemoriesStatus(WidgetStatus.syncedPartially);
         }
-
-        renderedCount++;
       }
 
       attemptsCount++;
@@ -318,6 +294,8 @@ class MemoryHomeWidgetService {
     }
 
     if (renderedCount == 0) {
+      await clearWidget();
+      await updateMemoryChanged(true);
       return false;
     }
 

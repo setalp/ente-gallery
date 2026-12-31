@@ -1,31 +1,35 @@
 import "dart:async";
 
-import "package:dio/dio.dart";
 import "package:ente_components/ente_components.dart";
+import "package:ente_photos_platform/ente_photos_platform.dart";
 import "package:ente_strings/ente_strings.dart";
 import "package:flutter/material.dart";
 import "package:flutter_test/flutter_test.dart";
-import "package:package_info_plus/package_info_plus.dart";
-import "package:photos/core/configuration.dart";
 import "package:photos/core/event_bus.dart";
 import "package:photos/ente_theme_data.dart";
-import "package:photos/events/collection_meta_event.dart";
 import "package:photos/events/event.dart";
 import "package:photos/events/files_updated_event.dart";
 import "package:photos/events/gallery_layout_changed_event.dart";
+import "package:photos/events/local_organization_updated_event.dart";
+import "package:photos/events/local_photos_updated_event.dart";
+import "package:photos/events/magic_sort_change_event.dart";
+import "package:photos/models/device_collection.dart";
 import "package:photos/models/file/dummy_file.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/file/file_sort_order.dart";
 import "package:photos/models/file/file_type.dart";
 import "package:photos/models/file_load_result.dart";
 import "package:photos/models/gallery/fixed_extent_grid_row.dart";
+import "package:photos/models/gallery_type.dart";
 import "package:photos/models/metadata/file_magic.dart";
 import "package:photos/models/selected_files.dart";
 import "package:photos/service_locator.dart";
 import "package:photos/settings/local_settings.dart";
 import "package:photos/ui/settings/gallery_settings_screen.dart";
+import "package:photos/ui/viewer/gallery/component/album_cover_app_bar.dart";
 import "package:photos/ui/viewer/gallery/component/group/group_header_widget.dart";
 import "package:photos/ui/viewer/gallery/component/group/type.dart";
+import "package:photos/ui/viewer/gallery/device/device_folder_page.dart";
 import "package:photos/ui/viewer/gallery/gallery.dart";
 import "package:photos/ui/viewer/gallery/gallery_app_bar_config.dart";
 import "package:photos/ui/viewer/gallery/gallery_grid_zoom.dart";
@@ -33,6 +37,7 @@ import "package:photos/ui/viewer/gallery/layout_settings.dart";
 import "package:photos/ui/viewer/gallery/scrollbar/custom_scroll_bar.dart";
 import "package:photos/ui/viewer/gallery/state/gallery_boundaries_provider.dart";
 import "package:photos/ui/viewer/gallery/state/gallery_files_inherited_widget.dart";
+import "package:photos/ui/viewer/search/result/magic_result_screen.dart";
 import "package:shared_preferences/shared_preferences.dart";
 
 void main() {
@@ -41,29 +46,186 @@ void main() {
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({});
     final preferences = await SharedPreferences.getInstance();
-    ServiceLocator.instance.init(
-      preferences,
-      Dio(),
-      Dio(),
-      Dio(),
-      PackageInfo(
-        appName: "Photos",
-        packageName: "photos",
-        version: "1.0.0",
-        buildNumber: "1",
-      ),
-    );
-
-    // GalleryGroups only needs Configuration's preferences-backed user ID.
-    // Plugin initialization is unavailable in a widget-test process.
-    try {
-      await Configuration.instance.init(preferences);
-    } catch (_) {}
+    ServiceLocator.instance.init(preferences);
   });
 
   setUp(() async {
     await localSettings.setGalleryLayoutType(GalleryLayoutType.grid);
   });
+
+  testWidgets(
+    "metadata with a tied timestamp patches only the matching Home tile",
+    (tester) async {
+      final reloads = StreamController<FilesUpdatedEvent>();
+      addTearDown(reloads.close);
+      final files = [
+        _justifiedTestFile(0),
+        _justifiedTestFile(1)..localID = "2",
+      ];
+      var loads = 0;
+      await _mountPinchGallery(
+        tester,
+        Gallery(
+          tagPrefix: "home_gallery",
+          galleryType: GalleryType.homepage,
+          reloadEvent: reloads.stream,
+          asyncLoader: (start, end, {limit, asc}) async {
+            loads++;
+            return FileLoadResult(files, false);
+          },
+        ),
+      );
+      final update = EnteFile.from(files.last)..fileSize = 1234;
+      reloads.add(LocalPhotosUpdatedEvent.metadata([update]));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
+      expect(files.first.fileSize, isNull);
+      expect(files.last.fileSize, 1234);
+      expect(loads, 1);
+      reloads.add(
+        LocalPhotosUpdatedEvent.metadata([update], changedDateIDs: {"2"}),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
+      expect(loads, 2);
+      update.pubMagicMetadata = PubMagicMetadata(
+        w: update.width,
+        h: update.height,
+        mvi: 300,
+      );
+      reloads.add(LocalPhotosUpdatedEvent.metadata([update]));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
+      expect(loads, 3);
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets("Discover opens by corrected date and keeps relevance order", (
+    tester,
+  ) async {
+    final first = _justifiedTestFile(0)..localID = "1";
+    final recent = _justifiedTestFile(1)
+      ..localID = "2"
+      ..creationTime = first.creationTime! + Duration.microsecondsPerDay;
+    final cached = [first, recent];
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: lightThemeData,
+        localizationsDelegates: StringsLocalizations.localizationsDelegates,
+        supportedLocales: StringsLocalizations.supportedLocales,
+        home: MagicResultScreen(
+          cached,
+          name: "Screenshots",
+          enableGrouping: true,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    AlbumCoverAppBar header() =>
+        tester.widget<AlbumCoverAppBar>(find.byType(AlbumCoverAppBar));
+    expect(header().cover, same(recent));
+    expect(header().heroTag, first.tag);
+    expect(cached.first, same(first));
+    Bus.instance.fire(MagicSortChangeEvent(MagicSortType.mostRelevant));
+    await tester.pumpAndSettle();
+    expect(header().cover, same(first));
+    Bus.instance.fire(MagicSortChangeEvent(MagicSortType.mostRecent));
+    await tester.pumpAndSettle();
+    expect(header().cover, same(recent));
+    final corrected = _justifiedTestFile(0)
+      ..localID = first.localID
+      ..creationTime = recent.creationTime;
+    Bus.instance.fire(
+      LocalPhotosUpdatedEvent.metadata([corrected], changedDateIDs: {"1"}),
+    );
+    await tester.pumpAndSettle();
+    expect(header().cover, same(corrected));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets("external picker search preserves items outside its results", (
+    tester,
+  ) async {
+    final reloads = StreamController<FilesUpdatedEvent>();
+    addTearDown(reloads.close);
+    final selected = EnteFile()..localID = "other";
+    final selection = SelectedFiles(dedupeByUploadID: true)
+      ..toggleSelection(selected);
+    addTearDown(selection.dispose);
+    await _mountPinchGallery(
+      tester,
+      Gallery(
+        tagPrefix: "external_media_picker",
+        reloadEvent: reloads.stream,
+        selectedFiles: selection,
+        galleryType: GalleryType.homepage,
+        inSelectionMode: true,
+        showSelectAll: false,
+        asyncLoader: (start, end, {limit, asc}) async =>
+            FileLoadResult([_justifiedTestFile(0)], false),
+      ),
+    );
+    expect(selection.files, {selected});
+    reloads.add(
+      LocalPhotosUpdatedEvent(
+        [
+          EnteFile()
+            ..localID = selected.localID
+            ..generatedID = 42,
+        ],
+        type: EventType.deletedFromDevice,
+        source: "localSync",
+      ),
+    );
+    await tester.pump();
+    expect(selection.files, isEmpty);
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets(
+    "a physical folder waits for a loaded file before showing its cover",
+    (tester) async {
+      const folder = MediaFolder(
+        volume: "external_primary",
+        path: "DCIM/Camera/",
+        count: 1,
+        coverID: "42",
+      );
+      final pending = Completer<FileLoadResult>();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: lightThemeData,
+          localizationsDelegates: StringsLocalizations.localizationsDelegates,
+          supportedLocales: StringsLocalizations.supportedLocales,
+          home: DeviceFolderPage(
+            DeviceCollection.fromFolder(folder),
+            loader: (_, _, {limit, asc}) => pending.future,
+          ),
+        ),
+      );
+      expect(tester.takeException(), isNull);
+      final gallery = tester.widget<Gallery>(find.byType(Gallery));
+      expect(gallery.initialFiles, isNull);
+      final selection = gallery.selectedFiles!;
+      selection.toggleSelection(EnteFile()..localID = "removed");
+      expect(selection.files, hasLength(1));
+      final old = _justifiedTestFile(0)..localID = folder.coverID;
+      final newer = _justifiedTestFile(1)
+        ..localID = "43"
+        ..creationTime = old.creationTime! + 1000000;
+      pending.complete(FileLoadResult([newer, old], false));
+      await tester.pumpAndSettle();
+      expect(selection.files, isEmpty);
+      final header = tester.widget<AlbumCoverAppBar>(
+        find.byType(AlbumCoverAppBar),
+      );
+      expect(header.cover, newer);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+    },
+  );
 
   testWidgets("tall headers fit during initial gallery measurement", (
     tester,
@@ -131,7 +293,9 @@ void main() {
               tagPrefix: "filename_sort",
               groupType: GroupType.day,
               sortOrderFn: () => order,
-              forceReloadEvents: [Bus.instance.on<CollectionMetaEvent>()],
+              forceReloadEvents: [
+                Bus.instance.on<LocalOrganizationUpdatedEvent>(),
+              ],
               limitSelectionToOne: true,
               showSelectAll: false,
               asyncLoader: (start, end, {limit, asc}) async {
@@ -154,17 +318,13 @@ void main() {
     final pending = Completer<FileLoadResult>();
     pendingLoad = pending;
     order = FileSortOrder.filenameAscending;
-    Bus.instance.fire(
-      CollectionMetaEvent(1, CollectionMetaEventType.sortChanged),
-    );
+    Bus.instance.fire(LocalOrganizationUpdatedEvent());
     await tester.pump(const Duration(seconds: 3));
     await tester.pumpAndSettle();
     expect(pendingLoad, isNull);
 
     order = FileSortOrder.oldestFirst;
-    Bus.instance.fire(
-      CollectionMetaEvent(1, CollectionMetaEventType.sortChanged),
-    );
+    Bus.instance.fire(LocalOrganizationUpdatedEvent());
     await tester.pump(const Duration(seconds: 3));
     await tester.pumpAndSettle();
     pending.complete(FileLoadResult(List<EnteFile>.from(files), false));
@@ -180,9 +340,7 @@ void main() {
     await tester.pumpAndSettle();
 
     order = FileSortOrder.filenameDescending;
-    Bus.instance.fire(
-      CollectionMetaEvent(1, CollectionMetaEventType.sortChanged),
-    );
+    Bus.instance.fire(LocalOrganizationUpdatedEvent());
     await tester.pump(const Duration(seconds: 3));
     await tester.pumpAndSettle();
     expect(key.currentState!.galleryGroups!.groupType, GroupType.none);
@@ -194,7 +352,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
   });
 
-  testWidgets("the gallery sheet toggle is reachable in landscape", (
+  testWidgets("gallery layout options are reachable in landscape", (
     tester,
   ) async {
     tester.view.physicalSize = const Size(640, 360);
@@ -202,7 +360,6 @@ void main() {
     tester.view.padding = const FakeViewPadding(bottom: 24);
     tester.view.viewPadding = const FakeViewPadding(bottom: 24);
     addTearDown(tester.view.reset);
-    await localSettings.setHideSharedItemsFromHomeGallery(false);
     await tester.pumpWidget(
       MaterialApp(
         theme: lightThemeData.copyWith(platform: TargetPlatform.iOS),
@@ -223,17 +380,17 @@ void main() {
     );
     await tester.tap(find.text("Open"));
     await tester.pumpAndSettle();
-    final toggle = find.byType(ToggleSwitchComponent);
+    final toggle = find.byKey(const ValueKey(GalleryLayoutType.justified));
     await tester.ensureVisible(toggle);
     await tester.pumpAndSettle();
     expect(tester.getRect(toggle).bottom, lessThanOrEqualTo(336));
     await tester.tap(toggle);
     await tester.pumpAndSettle();
-    expect(localSettings.hideSharedItemsFromHomeGallery, isTrue);
+    expect(localSettings.getGalleryLayoutType(), GalleryLayoutType.justified);
+    await localSettings.setGalleryLayoutType(GalleryLayoutType.grid);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
-    await localSettings.setHideSharedItemsFromHomeGallery(false);
   });
 
   testWidgets(
@@ -326,7 +483,9 @@ void main() {
             key: galleryKey,
             tagPrefix: "retain_header_cache",
             groupType: GroupType.day,
-            forceReloadEvents: [Bus.instance.on<CollectionMetaEvent>()],
+            forceReloadEvents: [
+              Bus.instance.on<LocalOrganizationUpdatedEvent>(),
+            ],
             asyncLoader: (start, end, {limit, asc}) async {
               loads++;
               return FileLoadResult(files, false);
@@ -353,9 +512,7 @@ void main() {
       expect(tester.takeException(), isNull);
 
       files = List<EnteFile>.generate(8, _justifiedTestFile);
-      Bus.instance.fire(
-        CollectionMetaEvent(1, CollectionMetaEventType.sortChanged),
-      );
+      Bus.instance.fire(LocalOrganizationUpdatedEvent());
       await tester.pumpAndSettle();
       expect(originalState.groupHeaderExtent, headerExtent);
       expect(originalState.galleryGroups!.allFiles, orderedEquals(files));
@@ -795,9 +952,7 @@ void main() {
             supportedLocales: StringsLocalizations.supportedLocales,
             home: quickMenu
                 ? const Scaffold(body: GalleryLayoutSettings())
-                : const GallerySettingsScreen(
-                    fromGalleryLayoutSettingsCTA: true,
-                  ),
+                : const GallerySettingsScreen(),
           ),
         );
         await tester.pumpAndSettle();

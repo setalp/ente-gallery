@@ -1,6 +1,5 @@
 import "dart:async";
 
-import "package:collection/collection.dart";
 import "package:flutter/foundation.dart";
 import "package:flutter/material.dart";
 import "package:logging/logging.dart";
@@ -16,9 +15,7 @@ import "package:photos/ui/device_picker/device_picker_controller.dart";
 import "package:photos/ui/device_picker/device_picker_selection.dart";
 import "package:photos/ui/viewer/gallery/gallery.dart";
 import "package:photos/ui/viewer/gallery/state/gallery_files_inherited_widget.dart";
-
-typedef DevicePickerFileLoader =
-    Future<Map<String, EnteFile>> Function(List<String> localIDs);
+import "package:photos/utils/file_sort_util.dart";
 
 class DevicePickerGallery extends StatefulWidget {
   const DevicePickerGallery({
@@ -27,14 +24,14 @@ class DevicePickerGallery extends StatefulWidget {
     required this.footer,
     this.header,
     this.selectedFiles,
-    this.loadFiles,
+    this.identities,
   });
 
   final DevicePickerController model;
   final Widget footer;
   final Widget? header;
   final SelectedFiles? selectedFiles;
-  final DevicePickerFileLoader? loadFiles;
+  final SelectionIdentities? identities;
 
   @override
   State<DevicePickerGallery> createState() => _DevicePickerGalleryState();
@@ -43,11 +40,15 @@ class DevicePickerGallery extends StatefulWidget {
 class _DevicePickerGalleryState extends State<DevicePickerGallery> {
   late final _selection = DevicePickerSelectedFiles(
     selectionLimit: widget.model.selectionLimit,
+    identities: widget.identities,
   );
   final _reload = StreamController<FilesUpdatedEvent>.broadcast();
   final _assets = <String, AssetEntity>{};
   final _files = <String, EnteFile>{};
-  List<AssetEntity> _snapshot = [];
+  // Refresh replaces the list, while pagination appends to it.
+  (List<AssetEntity>, int) get _current =>
+      (widget.model.media, widget.model.media.length);
+  late (List<AssetEntity>, int) _snapshot;
   final _resolvedIDs = <String>{};
   bool _syncingSelection = false;
   bool _loadScheduled = false;
@@ -58,10 +59,10 @@ class _DevicePickerGalleryState extends State<DevicePickerGallery> {
       item.id,
       () => fileFromAsset(widget.model.album?.name ?? '', item),
     );
-    if (widget.selectedFiles == null) _selection.register(file, item.id);
-    if (file.duration == null || file.duration == 0) {
+    if ((file.duration ?? 0) == 0 && item.duration > 0) {
       file.duration = item.duration;
     }
+    if (widget.selectedFiles == null) _selection.register(file, item.id);
     return file;
   }
 
@@ -78,17 +79,19 @@ class _DevicePickerGalleryState extends State<DevicePickerGallery> {
   }
 
   void _updateFiles() {
-    _snapshot = List.of(widget.model.media);
+    _snapshot = _current;
     final available = {
       for (final item in widget.model.selection) item.id: item,
-      for (final item in _snapshot) item.id: item,
+      for (final item in widget.model.media) item.id: item,
     };
     final ids = available.keys.toSet();
     _assets.removeWhere((id, _) => !ids.contains(id));
     _files.removeWhere((id, _) => !ids.contains(id));
     _resolvedIDs.retainAll(ids);
     for (final item in available.values) {
-      if (!identical(_assets[item.id], item)) {
+      final revision = widget.model.mediaRevision(item.id);
+      if (!identical(_assets[item.id], item) ||
+          (revision != null && revision != _files[item.id]?.mediaRevision)) {
         _files.remove(item.id);
         _resolvedIDs.remove(item.id);
       }
@@ -100,23 +103,18 @@ class _DevicePickerGalleryState extends State<DevicePickerGallery> {
     if (widget.selectedFiles == null) {
       _selection.locked = widget.model.confirming;
     }
-    if (const ListEquality<AssetEntity>(
-      IdentityEquality(),
-    ).equals(_snapshot, widget.model.media)) {
-      return;
-    }
+    if (_snapshot == _current) return;
     _updateFiles();
     _reload.add(FilesUpdatedEvent([]));
   }
 
   Future<FileLoadResult> _loadFiles() async {
     final snapshot = _snapshot;
-    final ids = snapshot
+    final ids = snapshot.$1
         .map((item) => item.id)
         .where((id) => !_resolvedIDs.contains(id))
         .toList();
-    final loadFiles = widget.loadFiles ?? widget.model.library.files;
-    final files = await loadFiles(ids).catchError((
+    final files = await widget.model.library.files(ids).catchError((
       Object error,
       StackTrace stack,
     ) {
@@ -126,29 +124,20 @@ class _DevicePickerGalleryState extends State<DevicePickerGallery> {
       return <String, EnteFile>{};
     });
     if (!mounted) return FileLoadResult([], false);
-    if (!identical(snapshot, _snapshot)) return _loadFiles();
+    if (snapshot != _snapshot) return _loadFiles();
     _resolvedIDs.addAll(ids);
-    if (widget.selectedFiles == null || widget.loadFiles != null) {
-      _files.addAll(files);
-      if (widget.selectedFiles == null) _readSelection();
-    } else {
-      for (final entry in files.entries) {
-        _files[entry.key] = devicePickerFileFromAsset(
-          widget.model.album?.name ?? '',
-          _assets[entry.key]!,
-          entry.value,
-        );
-      }
+    for (final id in ids) {
+      _files[id] = devicePickerFileFromAsset(
+        widget.model.album?.name ?? '',
+        _assets[id]!,
+        files[id],
+        revision: widget.model.mediaRevision(id),
+      );
     }
-    return FileLoadResult(
-      snapshot
-          .map(_fileFor)
-          .sortedByCompare(
-            (file) => file.creationTime ?? 0,
-            (first, second) => second.compareTo(first),
-          ),
-      false,
-    );
+    if (widget.selectedFiles == null) _readSelection();
+    final sorted = snapshot.$1.map(_fileFor).toList();
+    sortFilesByGalleryTime(sorted);
+    return FileLoadResult(sorted, false);
   }
 
   void _readSelection() {
@@ -237,7 +226,7 @@ class _DevicePickerGalleryState extends State<DevicePickerGallery> {
               inSelectionMode: true,
               limitSelectionToOne: widget.model.selectionLimit == 1,
               showSelectAll:
-                  (widget.selectedFiles == null || widget.loadFiles != null) &&
+                  widget.selectedFiles == null &&
                   widget.model.selectionLimit != 1,
               disableSelection: widget.model.confirming,
               disablePinnedGroupHeader: true,

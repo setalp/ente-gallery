@@ -59,7 +59,7 @@ class MemoryVideoExporter {
   static const _nearScale = 1.15;
   static const _farScale = 1.05;
   static const _maxPanFraction = 0.0125;
-  static const _downloadProgressShare = 0.2;
+  static const _resolveProgressShare = 0.2;
   static const _resolveConcurrency = 3;
   static const _maxFileNameBytes = 120;
   static final _unsafeFileNameCharacters = RegExp(r'[\\/:*?"<>|\x00-\x1F]');
@@ -67,9 +67,7 @@ class MemoryVideoExporter {
   static final _logger = Logger("MemoryVideoExporter");
 
   final Future<File?> Function(EnteFile file) _resolveFile;
-  final Future<File?> Function(EnteFile file) _resolveFileFromServer;
   final Future<Uint8List?> Function(EnteFile file) _resolveThumbnail;
-  final Future<Uint8List?> Function(EnteFile file) _resolveThumbnailFromServer;
   final Future<File> Function(MemoryMusicTrack track) _resolveMusic;
   final SlideshowExport _export;
   final Future<void> Function() _cancelExport;
@@ -79,19 +77,14 @@ class MemoryVideoExporter {
 
   MemoryVideoExporter({
     Future<File?> Function(EnteFile file)? resolveFile,
-    Future<File?> Function(EnteFile file)? resolveFileFromServer,
     Future<Uint8List?> Function(EnteFile file)? resolveThumbnail,
-    Future<Uint8List?> Function(EnteFile file)? resolveThumbnailFromServer,
     Future<File> Function(MemoryMusicTrack track)? resolveMusic,
     SlideshowExport? export,
     Future<void> Function()? cancelExport,
     String Function()? outputDirectory,
     Random? random,
-  }) : _resolveFile = resolveFile ?? getFile,
-       _resolveFileFromServer = resolveFileFromServer ?? getFileFromServer,
+  }) : _resolveFile = resolveFile ?? ((file) => getFile(file, isOrigin: true)),
        _resolveThumbnail = resolveThumbnail ?? getThumbnail,
-       _resolveThumbnailFromServer =
-           resolveThumbnailFromServer ?? getThumbnailFromServer,
        _resolveMusic = resolveMusic ?? _cachedMusicFile,
        _export = export ?? NativeVideoEditor.exportSlideshow,
        _cancelExport = cancelExport ?? NativeVideoEditor.cancelProcessing,
@@ -198,7 +191,7 @@ class MemoryVideoExporter {
               }
               resolvedCount++;
               onProgress?.call(
-                _downloadProgressShare * resolvedCount / files.length,
+                _resolveProgressShare * resolvedCount / files.length,
               );
               return resolved;
             }),
@@ -238,13 +231,9 @@ class MemoryVideoExporter {
     if (opening != null) {
       _throwIfCancelled();
       try {
-        final firstFile = files.first;
-        final timestamp = firstFile.creationTime;
         final plan = planMemoryVideoOpening(
           firstPhotoDurationMs: items.first.duration?.inMilliseconds,
-          dateTime: firstFile.pubMagicMetadata?.dateTime,
-          creationTime: timestamp,
-          utcOffsetSeconds: _utcOffsetSeconds(timestamp),
+          localTime: files.first.captureWallClock,
         );
         if (plan != null) {
           final frame = File("${File(outputPath).parent.path}/opening.png");
@@ -297,7 +286,7 @@ class MemoryVideoExporter {
       exportedPath = await _export(
         request,
         onProgress: (progress) => onProgress?.call(
-          _downloadProgressShare + (1 - _downloadProgressShare) * progress,
+          _resolveProgressShare + (1 - _resolveProgressShare) * progress,
         ),
       );
     } catch (_) {
@@ -309,7 +298,6 @@ class MemoryVideoExporter {
   }
 
   Future<File?> _resolveItem(EnteFile file, List<File> scratchFiles) async {
-    final isLocal = file.localID != null;
     final extension = file.displayName.split(".").last.toLowerCase();
     final useThumbnail =
         isRawImageExtension(extension) ||
@@ -318,41 +306,15 @@ class MemoryVideoExporter {
         (const {"heic", "heif"}.contains(extension) &&
             await isAndroidSDKVersionLowerThan(28));
     if (file.fileType == FileType.video || !useThumbnail) {
-      final resolved = await _resolveFile(file);
-      if (isLocal &&
-          file.isUploaded &&
-          (resolved == null || !await resolved.exists())) {
-        return _resolveFileFromServer(file);
-      }
-      return resolved;
+      return _resolveFile(file);
     }
-    Uint8List? thumbnail;
-    try {
-      thumbnail = await _resolveThumbnail(file);
-    } catch (e, s) {
-      if (!isLocal || !file.isUploaded) rethrow;
-      _logger.warning("Failed to load local thumbnail for ${file.tag}", e, s);
-    }
-    if (thumbnail == null && isLocal && file.isUploaded) {
-      thumbnail = await _resolveThumbnailFromServer(file);
-    }
+    final thumbnail = await _resolveThumbnail(file);
     if (thumbnail == null) return null;
     _logger.info("Using the thumbnail of file ${file.tag}");
     final raster = File("${_outputDirectory()}memory-${const Uuid().v4()}.jpg");
     scratchFiles.add(raster);
     await raster.writeAsBytes(thumbnail, flush: true);
     return raster;
-  }
-
-  static int? _utcOffsetSeconds(int? timestamp) {
-    if (timestamp == null) return null;
-    try {
-      return DateTime.fromMicrosecondsSinceEpoch(
-        timestamp,
-      ).timeZoneOffset.inSeconds;
-    } on ArgumentError {
-      return null;
-    }
   }
 
   SlideshowMotion _motionFor(int index) {

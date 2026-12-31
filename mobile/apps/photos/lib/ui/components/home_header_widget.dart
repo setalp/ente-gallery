@@ -1,7 +1,8 @@
 import "package:ente_components/hugeicons.dart";
+import "package:ente_strings/ente_strings.dart";
 import 'package:flutter/material.dart';
+import "package:photo_manager/photo_manager.dart";
 import "package:photos/service_locator.dart";
-import "package:photos/ui/common/backup_flow_helper.dart";
 import 'package:photos/ui/components/buttons/icon_button_widget.dart';
 
 class HomeHeaderWidget extends StatefulWidget {
@@ -15,8 +16,7 @@ class HomeHeaderWidget extends StatefulWidget {
 class _HomeHeaderWidgetState extends State<HomeHeaderWidget> {
   @override
   Widget build(BuildContext context) {
-    final showAddAlbumAction =
-        !isLocalGalleryMode || permissionService.hasGrantedLimitedPermissions();
+    final showAddAlbumAction = permissionService.hasGrantedLimitedPermissions();
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
@@ -37,12 +37,13 @@ class _HomeHeaderWidgetState extends State<HomeHeaderWidget> {
           child: widget.centerWidget,
         ),
         showAddAlbumAction
-            ? IconButtonWidget(
-                iconWidget: const HugeIcon(
-                  icon: HugeIcons.strokeRoundedUpload01,
+            ? Tooltip(
+                message: context.strings.selectMorePhotos,
+                child: IconButtonWidget(
+                  iconWidget: const Icon(Icons.add_photo_alternate_outlined),
+                  iconButtonType: IconButtonType.primary,
+                  onTap: () async => PhotoManager.openSetting(),
                 ),
-                iconButtonType: IconButtonType.primary,
-                onTap: () async => handleFullPermissionBackupFlow(context),
               )
             : const SizedBox(width: 48, height: 48),
       ],

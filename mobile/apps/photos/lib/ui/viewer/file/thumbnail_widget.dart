@@ -7,28 +7,16 @@ import 'package:flutter/material.dart';
 import 'package:logging/logging.dart';
 import 'package:photos/core/cache/thumbnail_in_memory_cache.dart';
 import 'package:photos/core/constants.dart';
-import 'package:photos/core/errors.dart';
-import 'package:photos/core/event_bus.dart';
 import 'package:photos/core/exceptions.dart';
-import 'package:photos/db/files_db.dart';
-import 'package:photos/db/trash_db.dart';
-import 'package:photos/events/files_updated_event.dart';
-import 'package:photos/events/local_photos_updated_event.dart';
 import 'package:photos/models/file/extensions/file_props.dart';
 import 'package:photos/models/file/file.dart';
 import 'package:photos/models/file/file_type.dart';
-import 'package:photos/models/gallery_type.dart';
-import 'package:photos/module/download/file.dart';
 import 'package:photos/module/download/thumbnail.dart';
 import 'package:photos/service_locator.dart';
-import 'package:photos/services/collections_service.dart';
-import 'package:photos/services/favorites_service.dart';
-import "package:photos/ui/sharing/user_avatar_widget.dart";
+import 'package:photos/services/local_organization/local_organization_service.dart';
 import 'package:photos/ui/viewer/file/file_icons_widget.dart';
 import 'package:photos/ui/viewer/gallery/component/group/type.dart';
 import 'package:photos/ui/viewer/gallery/state/gallery_context_state.dart';
-import 'package:photos/ui/viewer/gallery/state/selection_state.dart';
-import "package:photos/utils/avatar_util.dart";
 
 class ThumbnailWidget extends StatefulWidget {
   final EnteFile file;
@@ -36,17 +24,12 @@ class ThumbnailWidget extends StatefulWidget {
   final Alignment alignment;
 
   final bool rawThumbnail;
-  final bool shouldShowSyncStatus;
-  final bool showFavForAlbumOnly;
   final bool shouldShowLivePhotoOverlay;
   final Duration? diskLoadDeferDuration;
-  final Duration? serverLoadDeferDuration;
   final int thumbnailSize;
   final bool useRequestedThumbnailSizeForLocalCache;
   final bool useCachedThumbnailAsPlaceholder;
   final bool gaplessPlayback;
-  final bool shouldShowOwnerAvatar;
-  final AvatarType ownerAvatarType;
   final bool shouldShowFavoriteIcon;
   final Color? placeholderColor;
 
@@ -60,13 +43,8 @@ class ThumbnailWidget extends StatefulWidget {
     this.fit = BoxFit.cover,
     this.alignment = Alignment.center,
     this.rawThumbnail = false,
-    this.shouldShowSyncStatus = true,
     this.shouldShowLivePhotoOverlay = false,
-    this.showFavForAlbumOnly = false,
-    this.shouldShowOwnerAvatar = false,
-    this.ownerAvatarType = AvatarType.small,
     this.diskLoadDeferDuration,
-    this.serverLoadDeferDuration,
     this.thumbnailSize = thumbnailSmallSize,
     this.useRequestedThumbnailSizeForLocalCache = false,
     this.useCachedThumbnailAsPlaceholder = false,
@@ -76,7 +54,9 @@ class ThumbnailWidget extends StatefulWidget {
     this.shouldShowVideoDuration = false,
     this.shouldShowVideoOverlayIcon = true,
     this.onLoadFailed,
-  }) : super(key: key ?? Key(file.tag));
+  }) : super(
+         key: key ?? Key(ThumbnailInMemoryLruCache.key(file, thumbnailSize)),
+       );
 
   @override
   State<ThumbnailWidget> createState() => _ThumbnailWidgetState();
@@ -84,43 +64,42 @@ class ThumbnailWidget extends StatefulWidget {
 
 class _ThumbnailWidgetState extends State<ThumbnailWidget> {
   static final _logger = Logger("ThumbnailWidget");
+  int _generation = ThumbnailInMemoryLruCache.generation;
   bool _hasLoadedThumbnail = false;
   bool _isLoadingLocalThumbnail = false;
-  bool _errorLoadingLocalThumbnail = false;
-  bool _isLoadingRemoteThumbnail = false;
-  bool _errorLoadingRemoteThumbnail = false;
   ImageProvider? _imageProvider;
   int? optimizedImageHeight;
   int? optimizedImageWidth;
   String? _localThumbnailQueueTaskId;
   static const _maxLocalThumbnailRetries = 8;
 
-  int get _localCacheThumbnailSize {
-    if (widget.useRequestedThumbnailSizeForLocalCache) {
-      return widget.thumbnailSize;
-    }
-    return thumbnailSmallSize;
-  }
-
   @override
   void initState() {
     super.initState();
     assignOptimizedImageDimensions();
+    if (widget.shouldShowFavoriteIcon) {
+      LocalOrganizationService.instance.addListener(_organizationChanged);
+    }
+  }
+
+  void _organizationChanged() {
+    if (mounted && widget.shouldShowFavoriteIcon) setState(() {});
   }
 
   @override
   void dispose() {
+    if (widget.shouldShowFavoriteIcon) {
+      LocalOrganizationService.instance.removeListener(_organizationChanged);
+    }
+    final task = _localThumbnailQueueTaskId;
+    final size = widget.thumbnailSize;
     super.dispose();
+    if (_hasLoadedThumbnail || task == null) return;
     Future.delayed(const Duration(milliseconds: 10), () {
-      if (!mounted && _localThumbnailQueueTaskId != null) {
-        if (widget.thumbnailSize == thumbnailLargeSize) {
-          largeLocalThumbnailQueue.removeTask(_localThumbnailQueueTaskId!);
-        } else if (widget.thumbnailSize == thumbnailSmallSize) {
-          smallLocalThumbnailQueue.removeTask(_localThumbnailQueueTaskId!);
-        }
-      }
-      if (!mounted && widget.file.isRemoteOnlyFile && !_hasLoadedThumbnail) {
-        removePendingGetThumbnailRequestIfAny(widget.file);
+      if (size == thumbnailLargeSize) {
+        largeLocalThumbnailQueue.removeTask(task);
+      } else if (size == thumbnailSmallSize) {
+        smallLocalThumbnailQueue.removeTask(task);
       }
     });
   }
@@ -128,7 +107,15 @@ class _ThumbnailWidgetState extends State<ThumbnailWidget> {
   @override
   void didUpdateWidget(ThumbnailWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.file.generatedID != oldWidget.file.generatedID) {
+    if (widget.shouldShowFavoriteIcon != oldWidget.shouldShowFavoriteIcon) {
+      if (widget.shouldShowFavoriteIcon) {
+        LocalOrganizationService.instance.addListener(_organizationChanged);
+      } else {
+        LocalOrganizationService.instance.removeListener(_organizationChanged);
+      }
+    }
+    if (widget.file.cacheKey() != oldWidget.file.cacheKey() ||
+        widget.thumbnailSize != oldWidget.thumbnailSize) {
       _reset();
     }
   }
@@ -139,7 +126,7 @@ class _ThumbnailWidgetState extends State<ThumbnailWidget> {
       _initLargeQueue();
 
   static TaskQueue<String, Uint8List?> _initSmallQueue() {
-    final maxConcurrent = flagService.internalUser ? 45 : 15;
+    const maxConcurrent = 15;
     const timeoutSeconds = 60;
     const maxSize = 200;
 
@@ -156,7 +143,7 @@ class _ThumbnailWidgetState extends State<ThumbnailWidget> {
   }
 
   static TaskQueue<String, Uint8List?> _initLargeQueue() {
-    final maxConcurrent = flagService.internalUser ? 15 : 5;
+    const maxConcurrent = 5;
     const timeoutSeconds = 60;
     const maxSize = 200;
 
@@ -185,11 +172,7 @@ class _ThumbnailWidgetState extends State<ThumbnailWidget> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.file.isRemoteOnlyFile) {
-      _loadNetworkImage();
-    } else {
-      _loadLocalImage(context);
-    }
+    _loadLocalImage();
     Widget? image;
     if (_imageProvider != null) {
       image = Image(
@@ -209,41 +192,16 @@ class _ThumbnailWidgetState extends State<ThumbnailWidget> {
     // If yes, parent thumbnail widget can be stateless
     Widget? content;
     if (image != null) {
-      final shouldShowOwnerAvatar =
-          widget.shouldShowOwnerAvatar &&
-          galleryContext?.galleryType != GalleryType.sharedPublicCollection;
       final List<Widget> contentChildren = [image];
-      if (widget.shouldShowFavoriteIcon) {
-        if (FavoritesService.instance.isFavoriteCache(
-          widget.file,
-          checkOnlyAlbum: widget.showFavForAlbumOnly,
-        )) {
-          contentChildren.add(const FavoriteOverlayIcon());
-        }
+      if (widget.shouldShowFavoriteIcon &&
+          LocalOrganizationService.instance.isFavorite(widget.file)) {
+        contentChildren.add(const FavoriteOverlayIcon());
       }
 
       if (widget.file.fileType != FileType.video &&
           widget.shouldShowLivePhotoOverlay &&
           widget.file.isLiveOrMotionPhoto) {
         contentChildren.add(const LivePhotoOverlayIcon());
-      }
-      if (shouldShowOwnerAvatar) {
-        if (!widget.file.isOwner) {
-          final owner = CollectionsService.instance.resolveUserIdentity(
-            widget.file.ownerID!,
-            widget.file.collectionID,
-          );
-          contentChildren.add(
-            OwnerAvatarOverlayIcon(owner, type: widget.ownerAvatarType),
-          );
-        } else if (widget.file.isCollect) {
-          contentChildren.add(
-            OwnerAvatarOverlayIcon.identity(
-              AvatarIdentity.publicUploader(widget.file.uploaderName!),
-              type: widget.ownerAvatarType,
-            ),
-          );
-        }
       }
       content = contentChildren.length == 1
           ? contentChildren.first
@@ -259,11 +217,6 @@ class _ThumbnailWidgetState extends State<ThumbnailWidget> {
       } else if (widget.shouldShowVideoOverlayIcon) {
         viewChildren.add(const VideoOverlayIcon());
       }
-    }
-    if (widget.shouldShowSyncStatus &&
-        !widget.file.isUploaded &&
-        !isLocalGalleryMode) {
-      viewChildren.add(const UnSyncedIcon());
     }
 
     if (widget.file.isTrash) {
@@ -307,18 +260,22 @@ class _ThumbnailWidgetState extends State<ThumbnailWidget> {
     );
   }
 
-  void _loadLocalImage(BuildContext context) {
-    if (!_hasLoadedThumbnail &&
-        !_errorLoadingLocalThumbnail &&
-        !_isLoadingLocalThumbnail) {
+  void _loadLocalImage() {
+    if (_generation != ThumbnailInMemoryLruCache.generation) {
+      _generation = ThumbnailInMemoryLruCache.generation;
+      _reset();
+    }
+    if (!_hasLoadedThumbnail && !_isLoadingLocalThumbnail) {
       _isLoadingLocalThumbnail = true;
-      final cachedSmallThumbnail = ThumbnailInMemoryLruCache.get(
-        widget.file,
-        _localCacheThumbnailSize,
-      );
-      if (cachedSmallThumbnail != null) {
+      final cached =
+          ThumbnailInMemoryLruCache.get(widget.file, widget.thumbnailSize) ??
+          (!widget.useRequestedThumbnailSizeForLocalCache &&
+                  widget.thumbnailSize != thumbnailSmallSize
+              ? ThumbnailInMemoryLruCache.get(widget.file, thumbnailSmallSize)
+              : null);
+      if (cached != null) {
         final imageProvider = Image.memory(
-          cachedSmallThumbnail,
+          cached,
           cacheHeight: optimizedImageHeight,
           cacheWidth: optimizedImageWidth,
         ).image;
@@ -326,7 +283,7 @@ class _ThumbnailWidgetState extends State<ThumbnailWidget> {
         return;
       }
       if (widget.useCachedThumbnailAsPlaceholder &&
-          _localCacheThumbnailSize != thumbnailSmallSize) {
+          widget.thumbnailSize != thumbnailSmallSize) {
         final preview = ThumbnailInMemoryLruCache.get(
           widget.file,
           thumbnailSmallSize,
@@ -353,77 +310,37 @@ class _ThumbnailWidgetState extends State<ThumbnailWidget> {
     }
   }
 
-  Future _getThumbnailFromDisk() async {
-    final selectedFiles = SelectionState.maybeOf(context)?.selectedFiles;
-    return _loadWithRetry()
-        .then((thumbData) async {
-          if (thumbData == null) {
-            if (widget.file.isUploaded) {
-              _logger.info("Removing localID reference for " + widget.file.tag);
-              if (widget.file.isTrash) {
-                if (widget.file.isEnteTrash) {
-                  widget.file.localID = null;
-                  unawaited(
-                    TrashDB.instance.update(widget.file.asEnteTrashFile!),
-                  );
-                }
-              } else {
-                if (selectedFiles?.dedupeByUploadID ?? false) {
-                  if (!mounted) return;
-                  selectedFiles!.mutateFile(
-                    widget.file,
-                    () => widget.file.localID = null,
-                  );
-                } else {
-                  widget.file.localID = null;
-                }
-                unawaited(FilesDB.instance.update(widget.file));
-              }
-              _loadNetworkImage();
-            } else {
-              if (await doesLocalFileExist(widget.file) == false) {
-                _logger.info("Deleting file " + widget.file.tag);
-                await FilesDB.instance.deleteLocalFile(widget.file);
-                Bus.instance.fire(
-                  LocalPhotosUpdatedEvent(
-                    [widget.file],
-                    type: EventType.deletedFromDevice,
-                    source: "thumbFileDeleted",
-                  ),
-                );
-              }
-            }
-            return;
-          }
-
-          if (mounted) {
-            final imageProvider = Image.memory(
-              thumbData,
-              cacheHeight: optimizedImageHeight,
-              cacheWidth: optimizedImageWidth,
-            ).image;
-            _cacheAndRender(imageProvider);
-          }
-          ThumbnailInMemoryLruCache.put(
-            widget.file,
-            thumbData,
-            _localCacheThumbnailSize,
-          );
-        })
-        .catchError((e) {
-          _errorLoadingLocalThumbnail = true;
-          if (e is WidgetUnmountedException) {
-            _logger.fine(
-              "Thumbnail loading cancelled: widget unmounted for localID: ${widget.file.localID}",
-            );
-          } else {
-            _logger.warning(
-              "Could not load thumbnail from disk for localID: ${widget.file.localID}",
-              e,
-            );
-            if (mounted) widget.onLoadFailed?.call();
-          }
-        });
+  Future<void> _getThumbnailFromDisk() async {
+    final file = widget.file;
+    final generation = _generation;
+    final key = file.cacheKey();
+    bool current() =>
+        mounted && generation == _generation && widget.file.cacheKey() == key;
+    try {
+      final thumbData = await _loadWithRetry();
+      if (!current()) return;
+      if (thumbData == null) {
+        widget.onLoadFailed?.call();
+        return;
+      }
+      final imageProvider = Image.memory(
+        thumbData,
+        cacheHeight: optimizedImageHeight,
+        cacheWidth: optimizedImageWidth,
+      ).image;
+      _cacheAndRender(imageProvider);
+    } on WidgetUnmountedException {
+      return;
+    } catch (e) {
+      _logger.warning(
+        "Could not load thumbnail from disk for localID: ${file.localID}",
+        e,
+      );
+      if (current()) widget.onLoadFailed?.call();
+    } finally {
+      // Allow a later rebuild to retry without triggering a retry loop.
+      if (current()) _isLoadingLocalThumbnail = false;
+    }
   }
 
   Future<Uint8List?> _loadWithRetry() async {
@@ -463,88 +380,19 @@ class _ThumbnailWidgetState extends State<ThumbnailWidget> {
   }
 
   Future<Uint8List?> _getLocalThumbnailUsingHeapPriorityQueue() async {
-    final localID = widget.file.localID;
-    if (localID == null) {
-      _logger.info(
-        "Skipping local thumbnail load because localID is unavailable for ${widget.file.tag}",
-      );
-      return null;
-    }
-
-    late TaskQueue<String, Uint8List?> relevantTaskQueue;
-    if (widget.thumbnailSize == thumbnailLargeSize) {
-      relevantTaskQueue = largeLocalThumbnailQueue;
-      _localThumbnailQueueTaskId = [localID, "-large"].join();
-    } else if (widget.thumbnailSize == thumbnailSmallSize) {
-      relevantTaskQueue = smallLocalThumbnailQueue;
-      _localThumbnailQueueTaskId = [localID, "-small"].join();
-    } else {
-      assert(false, "Invalid thumbnail size ${widget.thumbnailSize}");
-      _logger.severe(
-        "Invalid thumbnail size ${widget.thumbnailSize} for file ${widget.file.displayName}",
-      );
-    }
-
-    return relevantTaskQueue.runTask(
+    final file = widget.file;
+    if (file.localID == null) return null;
+    final size = widget.thumbnailSize;
+    assert(size == thumbnailSmallSize || size == thumbnailLargeSize);
+    final queue = size == thumbnailLargeSize
+        ? largeLocalThumbnailQueue
+        : smallLocalThumbnailQueue;
+    final key = ThumbnailInMemoryLruCache.key(file, size);
+    _localThumbnailQueueTaskId = '${ThumbnailInMemoryLruCache.generation}:$key';
+    return queue.runTask(
       _localThumbnailQueueTaskId!,
-      () => getThumbnailFromLocal(widget.file, size: widget.thumbnailSize),
+      () => getThumbnailFromLocal(file, size: size),
     );
-  }
-
-  void _loadNetworkImage() {
-    if (!_hasLoadedThumbnail &&
-        !_errorLoadingRemoteThumbnail &&
-        !_isLoadingRemoteThumbnail) {
-      _isLoadingRemoteThumbnail = true;
-      final cachedThumbnail = ThumbnailInMemoryLruCache.get(widget.file);
-      if (cachedThumbnail != null) {
-        final imageProvider = Image.memory(
-          cachedThumbnail,
-          cacheHeight: optimizedImageHeight,
-          cacheWidth: optimizedImageWidth,
-        ).image;
-        _cacheAndRender(imageProvider);
-        return;
-      }
-
-      if (widget.serverLoadDeferDuration != null) {
-        Future.delayed(widget.serverLoadDeferDuration!, () {
-          if (mounted) {
-            _getThumbnailFromServer();
-          }
-        });
-      } else {
-        _getThumbnailFromServer();
-      }
-    }
-  }
-
-  void _getThumbnailFromServer() async {
-    try {
-      final thumbnail = await getThumbnailFromServer(widget.file);
-      if (mounted) {
-        final imageProvider = Image.memory(
-          thumbnail,
-          cacheHeight: optimizedImageHeight,
-          cacheWidth: optimizedImageWidth,
-        ).image;
-        _cacheAndRender(imageProvider);
-      }
-    } catch (e) {
-      if (e is RequestCancelledError) {
-        if (mounted) {
-          _logger.info(
-            "Thumbnail request was aborted although it is in view, will retry",
-          );
-          _reset();
-          setState(() {});
-        }
-      } else {
-        _logger.severe("Could not load image " + widget.file.toString(), e);
-        _errorLoadingRemoteThumbnail = true;
-        if (mounted) widget.onLoadFailed?.call();
-      }
-    }
   }
 
   void _cacheAndRender(ImageProvider<Object> imageProvider) {
@@ -560,9 +408,6 @@ class _ThumbnailWidgetState extends State<ThumbnailWidget> {
   void _reset() {
     _hasLoadedThumbnail = false;
     _isLoadingLocalThumbnail = false;
-    _isLoadingRemoteThumbnail = false;
-    _errorLoadingLocalThumbnail = false;
-    _errorLoadingRemoteThumbnail = false;
     _imageProvider = null;
   }
 }

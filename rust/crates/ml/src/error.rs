@@ -8,6 +8,10 @@ pub enum MlError {
     InvalidRequest(String),
     #[error("decode error: {0}")]
     Decode(String),
+    #[error("unsupported image format: {0}")]
+    UnsupportedImage(String),
+    #[error("image too large: {0}")]
+    ImageTooLarge(String),
     // A deterministic per-image failure that should not be retried.
     #[error("image processing error: {0}")]
     Image(String),
@@ -31,7 +35,7 @@ impl<R> From<ort::Error<R>> for MlError {
 
 impl From<image::ImageError> for MlError {
     fn from(value: image::ImageError) -> Self {
-        MlError::Decode(value.to_string())
+        ente_image::ImageError::from(value).into()
     }
 }
 
@@ -39,7 +43,8 @@ impl From<ente_image::ImageError> for MlError {
     fn from(value: ente_image::ImageError) -> Self {
         match value {
             ente_image::ImageError::Decode(message) => MlError::Decode(message),
-            ente_image::ImageError::TooLarge(error) => MlError::Decode(error.to_string()),
+            ente_image::ImageError::Unsupported(message) => MlError::UnsupportedImage(message),
+            ente_image::ImageError::TooLarge(error) => MlError::ImageTooLarge(error.to_string()),
             ente_image::ImageError::Postprocess(message) => MlError::Image(message),
         }
     }

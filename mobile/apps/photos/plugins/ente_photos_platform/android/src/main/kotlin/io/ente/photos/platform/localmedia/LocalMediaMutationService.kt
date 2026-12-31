@@ -14,17 +14,7 @@ internal class LocalMediaMutationService(
         action: LocalMediaMutationAction,
         localIds: List<String>,
     ): PreparedMediaMutation {
-        if (localIds.isEmpty()) {
-            return PreparedMediaMutation.NoOp(
-                LocalMediaMutationResult(
-                    status = LocalMediaMutationStatus.COMPLETED,
-                    affectedIds = emptyList(),
-                    missingIds = emptyList(),
-                ),
-            )
-        }
-
-        val resolved = uriResolver.resolve(localIds, includeTrashed = true)
+        val resolved = uriResolver.resolve(localIds, action)
         if (resolved.existing.isEmpty()) {
             return PreparedMediaMutation.NoOp(
                 LocalMediaMutationResult(

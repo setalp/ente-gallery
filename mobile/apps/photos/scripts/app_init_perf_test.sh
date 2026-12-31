@@ -1,17 +1,9 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-# Add credentials in integration_test/app_init_test.dart. Configure
-# app_init_summary and the output filename in test_driver/perf_driver.dart.
-# --keep-app-running lets later runs use the already logged-in app.
-
-export ENDPOINT="https://api.ente.com"
-
-flutter drive \
+# Use a test device with Gallery media access and sample photos or videos.
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+exec flutter drive \
   --driver=test_driver/perf_driver.dart \
   --target=integration_test/app_init_test.dart \
-  --dart-define=endpoint=$ENDPOINT \
-  --profile --flavor independent \
-  --no-dds \
-  --keep-app-running
-
-exit $?
+  --profile --flavor gallery --no-dds --keep-app-running "$@"

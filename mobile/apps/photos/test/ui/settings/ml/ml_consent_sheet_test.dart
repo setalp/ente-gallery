@@ -1,16 +1,11 @@
-import "package:dio/dio.dart";
 import "package:ente_components/ente_components.dart";
 import "package:ente_strings/ente_strings.dart";
 import "package:flutter/material.dart";
 import "package:flutter_test/flutter_test.dart";
-import "package:package_info_plus/package_info_plus.dart";
 import "package:photos/app_mode.dart";
 import "package:photos/ente_theme_data.dart";
 import "package:photos/service_locator.dart";
-import "package:photos/services/app_navigation_service.dart";
-import "package:photos/services/home_widget_service.dart";
 import "package:photos/ui/settings/ml/ml_consent_sheet.dart";
-import "package:photos/ui/settings/widgets/people_widget_settings.dart";
 import "package:shared_preferences/shared_preferences.dart";
 
 const _enableLabel = "Enable machine learning";
@@ -22,19 +17,9 @@ void main() {
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({});
     final preferences = await SharedPreferences.getInstance();
-    ServiceLocator.instance.init(
-      preferences,
-      Dio(),
-      Dio(),
-      Dio(),
-      PackageInfo(
-        appName: "Photos",
-        packageName: "photos",
-        version: "1.0.0",
-        buildNumber: "1",
-      ),
-    );
+    ServiceLocator.instance.init(preferences);
     await localSettings.setAppMode(AppMode.localGallery);
+    await localSettings.setLocalGalleryMLConsent(false);
   });
 
   testWidgets("enable stays disabled until the acknowledgement is ticked", (
@@ -69,36 +54,6 @@ void main() {
     expect(localSettings.hasSeenMLEnablingBanner, isTrue);
     expect(hasGrantedMLConsent, isFalse);
   });
-
-  testWidgets(
-    "people widget configure link asks for consent on the app navigator",
-    (tester) async {
-      await tester.binding.setSurfaceSize(const Size(402, 874));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(
-        MaterialApp(
-          navigatorKey: AppNavigationService.instance.navigatorKey,
-          theme: lightThemeData,
-          localizationsDelegates: StringsLocalizations.localizationsDelegates,
-          supportedLocales: StringsLocalizations.supportedLocales,
-          home: const Scaffold(body: SizedBox()),
-        ),
-      );
-
-      final launch = HomeWidgetService.instance.onLaunchFromWidget(
-        Uri.parse("peoplewidget://configure"),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text(_acknowledgement), findsOneWidget);
-
-      await tester.tap(find.byTooltip("Close"));
-      await tester.pumpAndSettle();
-      await launch;
-
-      expect(find.text(_acknowledgement), findsNothing);
-      expect(find.byType(PeopleWidgetSettings), findsNothing);
-    },
-  );
 }
 
 ButtonComponent _enableButton(WidgetTester tester) {

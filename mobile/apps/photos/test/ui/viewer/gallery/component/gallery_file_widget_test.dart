@@ -1,9 +1,7 @@
 import "dart:typed_data";
 
-import "package:dio/dio.dart";
 import "package:flutter/material.dart";
 import "package:flutter_test/flutter_test.dart";
-import "package:package_info_plus/package_info_plus.dart";
 import "package:photos/core/cache/thumbnail_in_memory_cache.dart";
 import "package:photos/core/constants.dart";
 import "package:photos/models/file/file.dart";
@@ -101,18 +99,7 @@ void main() {
 
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({});
-    ServiceLocator.instance.init(
-      await SharedPreferences.getInstance(),
-      Dio(),
-      Dio(),
-      Dio(),
-      PackageInfo(
-        appName: "Photos",
-        packageName: "photos",
-        version: "1.0.0",
-        buildNumber: "1",
-      ),
-    );
+    ServiceLocator.instance.init(await SharedPreferences.getInstance());
   });
 
   for (final startWithLongPress in [true, false]) {
@@ -160,7 +147,6 @@ void main() {
                             limitSelectionToOne: false,
                             tag: "selection_",
                             photoGridSize: photoGridSizeDefault,
-                            currentUserID: null,
                           ),
                         );
                       }).toList(),
@@ -236,7 +222,6 @@ void main() {
               limitSelectionToOne: false,
               tag: "person_share_gallery",
               photoGridSize: photoGridSizeDefault,
-              currentUserID: null,
             ),
           ),
         )..setGalleryFiles = files,
@@ -276,7 +261,6 @@ void main() {
               tag: "gallery_",
               photoGridSize: gridSize,
               thumbnailSize: thumbnailSize,
-              currentUserID: null,
             ),
           ),
         ),
@@ -316,6 +300,16 @@ void main() {
         thumbnailLargeSize,
       );
       expect(largeThumbnailState, isNot(same(smallThumbnailState)));
+      if (useOverride) {
+        file.mediaRevision = 2;
+      } else {
+        file.modificationTime = (file.modificationTime ?? 0) + 1000000;
+      }
+      await tester.pumpWidget(buildGalleryTile(gridSize: 3));
+      expect(
+        tester.state(find.byType(ThumbnailWidget)),
+        isNot(same(largeThumbnailState)),
+      );
     }
 
     await tester.pumpWidget(const SizedBox.shrink());
@@ -349,7 +343,6 @@ void main() {
                   tag: "gallery_",
                   photoGridSize: photoGridSizeDefault,
                   thumbnailSize: thumbnailLargeSize,
-                  currentUserID: null,
                 ),
               ),
             ),
@@ -431,7 +424,6 @@ void main() {
                 // small-local-cache behavior when no justified override exists.
                 photoGridSize: photoGridSizeDefault - 1,
                 thumbnailSize: justified ? thumbnailLargeSize : null,
-                currentUserID: null,
               ),
             ),
           ),
@@ -467,6 +459,21 @@ void main() {
         findsOneWidget,
       );
 
+      await tester.pumpWidget(const SizedBox.shrink());
+      ThumbnailInMemoryLruCache.clearCache(file);
+      ThumbnailInMemoryLruCache.put(
+        file,
+        Uint8List.fromList(_tinyImage),
+        thumbnailLargeSize,
+      );
+      await tester.pumpWidget(buildGalleryTile(justified: false));
+      expect(
+        find.descendant(
+          of: find.byType(ThumbnailWidget),
+          matching: find.byType(Image),
+        ),
+        findsOneWidget,
+      );
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(milliseconds: 100));
     },

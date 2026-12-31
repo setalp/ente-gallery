@@ -53,7 +53,6 @@ class MemoryCardWidget extends StatelessWidget {
                   tag: "memories" + item.file.tag,
                   child: ThumbnailWidget(
                     item.file,
-                    shouldShowSyncStatus: false,
                     thumbnailSize: thumbnailLargeSize,
                     key: Key("memories" + item.file.tag),
                   ),

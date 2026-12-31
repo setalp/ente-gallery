@@ -10,8 +10,6 @@ import "package:photos/main.dart";
 import "package:photos/services/machine_learning/device_health_policy.dart";
 import "package:photos/settings/local_settings.dart";
 
-enum ComputeRunState { idle, runningML, generatingStream }
-
 class ComputeController {
   final _logger = Logger("ComputeController");
 
@@ -41,9 +39,6 @@ class ComputeController {
   final Set<String> _computeBlocks = {};
 
   late Timer _userInteractionTimer;
-
-  ComputeRunState _currentRunState = ComputeRunState.idle;
-  bool _waitingToRunML = false;
 
   bool get isDeviceHealthy => _isDeviceHealthy;
   bool get shouldRunCompute =>
@@ -102,98 +97,6 @@ class ComputeController {
     _fireControlEvent();
   }
 
-  bool requestCompute({
-    bool ml = false,
-    bool stream = false,
-    bool bypassInteractionCheck = false,
-    bool bypassMLWaiting = false,
-  }) {
-    _logger.info(
-      "Requesting compute: ml: $ml, stream: $stream, bypassInteraction: $bypassInteractionCheck, bypassMLWaiting: $bypassMLWaiting",
-    );
-    if (!_hasCompletedInitialHealthChecks) {
-      _logger.info("Initial health checks are incomplete, denying request.");
-      return false;
-    }
-    if (!_isDeviceHealthy) {
-      _logger.info("Device not healthy, denying request.");
-      return false;
-    }
-    if (!bypassInteractionCheck) {
-      if (ml && !_canRunMLGivenUserInteraction()) {
-        _logger.info("User interacting, denying ML request.");
-        return false;
-      }
-      if (stream && !_canRunStreamGivenUserInteraction()) {
-        _logger.info("User interacting, denying stream request.");
-        return false;
-      }
-    }
-    if (computeBlocked) {
-      _logger.info("Compute is blocked by: $_computeBlocks, denying request.");
-      return false;
-    }
-    bool result = false;
-    if (ml) {
-      result = _requestML();
-    } else if (stream) {
-      result = _requestStream(bypassMLWaiting);
-    } else {
-      _logger.severe("No compute request specified, denying request.");
-    }
-    return result;
-  }
-
-  ComputeRunState get computeState {
-    return _currentRunState;
-  }
-
-  bool _requestML() {
-    if (_currentRunState == ComputeRunState.idle) {
-      _currentRunState = ComputeRunState.runningML;
-      _waitingToRunML = false;
-      _logger.info("ML request granted");
-      return true;
-    } else if (_currentRunState == ComputeRunState.runningML) {
-      return true;
-    }
-    _logger.info(
-      "ML request denied, current state: $_currentRunState, wants to run ML: $_waitingToRunML",
-    );
-    _waitingToRunML = true;
-    return false;
-  }
-
-  bool _requestStream([bool bypassMLWaiting = false]) {
-    if (_currentRunState == ComputeRunState.idle &&
-        (bypassMLWaiting || !_waitingToRunML)) {
-      _logger.info("Stream request granted");
-      _currentRunState = ComputeRunState.generatingStream;
-      return true;
-    }
-    _logger.info(
-      "Stream request denied, current state: $_currentRunState, wants to run ML: $_waitingToRunML, bypassMLWaiting: $bypassMLWaiting",
-    );
-    return false;
-  }
-
-  void releaseCompute({bool ml = false, bool stream = false}) {
-    _logger.info(
-      "Releasing compute: ml: $ml, stream: $stream, current state: $_currentRunState",
-    );
-
-    if (ml) {
-      if (_currentRunState == ComputeRunState.runningML) {
-        _currentRunState = ComputeRunState.idle;
-        _waitingToRunML = false;
-      }
-    } else if (stream) {
-      if (_currentRunState == ComputeRunState.generatingStream) {
-        _currentRunState = ComputeRunState.idle;
-      }
-    }
-  }
-
   void onUserInteraction() {
     if (!_isUserInteracting) {
       _logger.info("User is interacting with the app");
@@ -205,10 +108,6 @@ class ComputeController {
 
   bool _canRunMLGivenUserInteraction() {
     return !_isUserInteracting || interactionOverride;
-  }
-
-  bool _canRunStreamGivenUserInteraction() {
-    return !_isUserInteracting;
   }
 
   void forceOverrideML({required bool turnOn}) {

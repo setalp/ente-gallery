@@ -12,7 +12,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-ente-test-support.workspace = true
 mockito.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

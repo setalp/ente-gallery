@@ -1,212 +1,106 @@
-import "package:ente_components/ente_components.dart";
-import "package:ente_components/hugeicons.dart";
-import "package:ente_pure_utils/ente_pure_utils.dart";
-import "package:ente_strings/ente_strings.dart";
-import "package:flutter/material.dart";
-import "package:logging/logging.dart";
-import "package:photos/core/event_bus.dart";
-import "package:photos/db/files_db.dart";
-import "package:photos/events/pause_video_event.dart";
-import 'package:photos/models/collection/collection.dart';
-import 'package:photos/models/collection/collection_items.dart';
+import 'package:ente_components/ente_components.dart';
+import 'package:ente_components/hugeicons.dart';
+import 'package:ente_pure_utils/ente_pure_utils.dart';
+import 'package:ente_strings/ente_strings.dart';
+import 'package:flutter/material.dart';
+import 'package:photos/core/event_bus.dart';
+import 'package:photos/events/pause_video_event.dart';
 import 'package:photos/models/file/file.dart';
-import "package:photos/models/selected_files.dart";
-import "package:photos/services/collections_service.dart";
-import "package:photos/services/favorites_service.dart";
-import "package:photos/ui/actions/collection/collection_file_actions.dart";
-import "package:photos/ui/actions/collection/collection_sharing_actions.dart";
-import "package:photos/ui/collections/collection_action_sheet.dart";
-import "package:photos/ui/notification/toast.dart";
-import "package:photos/ui/viewer/gallery/collection_page.dart";
+import 'package:photos/services/device_folders/device_folder_service.dart';
+import 'package:photos/services/local_organization/local_organization_service.dart';
+import 'package:photos/ui/device_folders/folder_actions.dart';
+import 'package:photos/ui/device_folders/folder_page.dart';
+import 'package:photos/ui/favorites/favorites_page.dart';
+import 'package:photos/ui/viewer/file/details_sheet_pager.dart';
+import 'package:photos/utils/device_info.dart';
+import 'package:photos/utils/dialog_util.dart';
 
-class AlbumsItemWidget extends StatefulWidget {
+class AlbumsItemWidget extends StatelessWidget {
+  const AlbumsItemWidget(this.file, {super.key});
   final EnteFile file;
-  final int currentUserID;
-  const AlbumsItemWidget(this.file, this.currentUserID, {super.key});
 
-  @override
-  State<AlbumsItemWidget> createState() => _AlbumsItemWidgetState();
-}
-
-class _AlbumsItemWidgetState extends State<AlbumsItemWidget> {
   @override
   Widget build(BuildContext context) {
-    final Future<List<Widget>> chipsFuture;
-    if (widget.file.uploadedFileID != null) {
-      chipsFuture = _collectionsListOfFile(
-        context,
-        FilesDB.instance.getAllCollectionIDsOfFile(widget.file.uploadedFileID!),
-        widget.currentUserID,
-      );
-    } else {
-      chipsFuture = _deviceFoldersListOfFile(
-        Future.sync(() => {widget.file.deviceFolder ?? ''}),
-      );
+    final store = LocalOrganizationService.instance;
+    final identities = DetailsSheetPager.maybeOf(context)?.identities;
+    final canOrganize = supportsDeviceFolders && file.localID != null;
+    void open(Widget page) {
+      Bus.instance.fire(PauseVideoEvent());
+      routeToPage(context, page, useFadeTransition: true);
     }
 
-    return Column(
-      key: const ValueKey("Albums"),
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(context.strings.albums, style: TextStyles.h2),
-        const SizedBox(height: Spacing.lg),
-        FutureBuilder<List<Widget>>(
-          future: chipsFuture,
-          builder: (context, snapshot) {
-            final chips = snapshot.data ?? const <Widget>[];
-            return Wrap(
-              spacing: widget.file.uploadedFileID == null
-                  ? Spacing.sm
-                  : Spacing.xs,
-              runSpacing: widget.file.uploadedFileID == null ? Spacing.sm : 0,
-              children: chips,
-            );
-          },
-        ),
-      ],
-    );
-  }
-
-  Future<List<Widget>> _deviceFoldersListOfFile(
-    Future<Set<String>> allDeviceFoldersOfFile,
-  ) async {
-    try {
-      final chips = <Widget>[];
-      final List<String> deviceFolders = (await allDeviceFoldersOfFile)
-          .toList();
-      for (var deviceFolder in deviceFolders) {
-        chips.add(FilterChipComponent(label: deviceFolder, onChanged: (_) {}));
-      }
-      return chips;
-    } catch (e, s) {
-      Logger(
-        "AlbumsItemWidget",
-      ).info("Failed to build owned album chips", e, s);
-      return [];
-    }
-  }
-
-  Future<List<Widget>> _collectionsListOfFile(
-    BuildContext context,
-    Future<Set<int>> allCollectionIDsOfFile,
-    int currentUserID,
-  ) async {
-    try {
-      final colors = context.componentColors;
-      final chips = <Widget>[];
-      final Set<int> collectionIDs = await allCollectionIDsOfFile;
-      if (!context.mounted) return const [];
-      for (var collectionID in collectionIDs) {
-        final c = CollectionsService.instance.getCollectionByID(collectionID)!;
-        chips.add(
-          _AlbumChip(
-            label: c.isHidden() ? context.strings.hidden : c.displayName,
-            onTap: () {
-              if (c.isHidden()) return;
-              Bus.instance.fire(PauseVideoEvent());
-              routeToPage(
-                context,
-                CollectionPage(
-                  CollectionWithThumbnail(c, null),
-                  fileToJumpTo: widget.file,
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) => !canOrganize && !store.isFavorite(file)
+          ? const SizedBox.shrink()
+          : Column(
+              key: const ValueKey('Albums'),
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(context.strings.galleryFolder, style: TextStyles.h2),
+                const SizedBox(height: Spacing.lg),
+                Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.end,
+                  children: [
+                    if (canOrganize)
+                      FutureBuilder<MediaFolder?>(
+                        future: DeviceFoldersClient.instance.forAsset(
+                          file.localID!,
+                        ),
+                        builder: (context, snapshot) => snapshot.data == null
+                            ? const SizedBox.shrink()
+                            : _AlbumChip(
+                                label: snapshot.data!.name,
+                                onTap: () => open(FolderPage(snapshot.data!)),
+                              ),
+                      ),
+                    if (store.isFavorite(file))
+                      _AlbumChip(
+                        label: context.strings.galleryFavorites,
+                        onTap: () => open(const FavoritesPage()),
+                        onRemove: () async {
+                          try {
+                            await store.setFavorites(
+                              [file],
+                              false,
+                              selection: identities,
+                            );
+                          } catch (error) {
+                            if (context.mounted) {
+                              await showGenericErrorDialog(
+                                context: context,
+                                error: error,
+                              );
+                            }
+                          }
+                        },
+                      ),
+                    if (canOrganize)
+                      IconButtonComponent(
+                        tooltip: context.strings.galleryMoveOrCopyToFolder,
+                        size: FilterChipComponent.minHeight,
+                        icon: const HugeIcon(
+                          icon: HugeIcons.strokeRoundedPlusSign,
+                          size: IconSizes.small,
+                        ),
+                        variant: IconButtonComponentVariant.circular,
+                        shouldSurfaceExecutionStates: false,
+                        onTap: () async {
+                          await showFolderPicker(
+                            context,
+                            [file],
+                            identities: identities,
+                            onMoved: (movedFile) =>
+                                Navigator.pop(context, movedFile),
+                          );
+                        },
+                      ),
+                  ],
                 ),
-                useFadeTransition: true,
-              );
-            },
-            onRemove: _canRemoveFrom(c)
-                ? () => c.type == CollectionType.favorites
-                      ? _removeFromFavorites(context)
-                      : _removeFromCollection(context, c)
-                : null,
-          ),
-        );
-      }
-      chips.add(
-        Padding(
-          padding: const EdgeInsetsDirectional.only(top: Spacing.sm),
-          child: IconButtonComponent(
-            tooltip: context.strings.addToAlbum,
-            size: FilterChipComponent.minHeight,
-            icon: HugeIcon(
-              icon: HugeIcons.strokeRoundedPlusSign,
-              size: IconSizes.small,
-              color: colors.textBase,
+              ],
             ),
-            variant: IconButtonComponentVariant.circular,
-            shouldSurfaceExecutionStates: false,
-            onTap: () async {
-              final selectedFiles = SelectedFiles();
-              selectedFiles.files.add(widget.file);
-              await showCollectionActionSheet(
-                context,
-                selectedFiles: selectedFiles,
-                actionType: CollectionActionType.addFiles,
-              );
-              if (mounted) setState(() {});
-            },
-          ),
-        ),
-      );
-      return chips;
-    } catch (e, s) {
-      Logger(
-        "AlbumsItemWidget",
-      ).info("Failed to build shared album chips", e, s);
-      return [];
-    }
-  }
-
-  bool _canRemoveFrom(Collection collection) {
-    if (collection.type == CollectionType.uncategorized ||
-        collection.isDefaultHidden()) {
-      return false;
-    }
-    if (collection.type == CollectionType.favorites) {
-      return collection.isOwner(widget.currentUserID);
-    }
-    return widget.file.ownerID == widget.currentUserID ||
-        CollectionsService.instance.canRemoveFilesFromAllParticipants(
-          collection,
-        );
-  }
-
-  Future<void> _removeFromFavorites(BuildContext context) async {
-    try {
-      await FavoritesService.instance.removeFromFavorites(context, widget.file);
-      if (mounted) setState(() {});
-    } catch (e, s) {
-      Logger("AlbumsItemWidget").severe("Failed to remove favorite", e, s);
-      if (context.mounted) {
-        showShortToast(
-          context,
-          context.strings.sorryCouldNotRemoveFromFavorites,
-        );
-      }
-    }
-  }
-
-  Future<void> _removeFromCollection(
-    BuildContext context,
-    Collection collection,
-  ) async {
-    final selectedFiles = SelectedFiles();
-    selectedFiles.files.add(widget.file);
-    final collectionActions = CollectionActions(CollectionsService.instance);
-    final removingOthersFile =
-        widget.file.ownerID != widget.currentUserID &&
-        CollectionsService.instance.canRemoveFilesFromAllParticipants(
-          collection,
-        );
-    await collectionActions.showRemoveFromCollectionSheetV2(
-      context,
-      collection,
-      selectedFiles,
-      removingOthersFile,
-      isHidden: collection.isHidden(),
-      body: context.strings.itemWillBeRemovedFromThisAlbum,
     );
-    if (mounted) setState(() {});
   }
 }
 
@@ -258,10 +152,10 @@ class _RemoveAlbumButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.componentColors;
     return Tooltip(
-      message: context.strings.removeFromAlbum,
+      message: context.strings.removeFromFavorite,
       child: Semantics(
         button: true,
-        label: context.strings.removeFromAlbum,
+        label: context.strings.removeFromFavorite,
         child: MouseRegion(
           cursor: SystemMouseCursors.click,
           child: GestureDetector(

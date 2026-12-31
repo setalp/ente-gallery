@@ -1,3 +1,4 @@
+import "package:ente_components/ente_components.dart" show showToastComponent;
 import "package:ente_strings/ente_strings.dart";
 import "package:ente_ui/components/divider_widget.dart";
 import "package:ente_ui/components/loading_widget.dart";
@@ -5,7 +6,9 @@ import 'package:flutter/material.dart';
 import "package:intl/intl.dart";
 import "package:modal_bottom_sheet/modal_bottom_sheet.dart";
 import "package:photos/core/constants.dart";
+import "package:photos/models/local_entity_data.dart";
 import "package:photos/models/location/location.dart";
+import "package:photos/models/location_tag/location_tag.dart";
 import "package:photos/service_locator.dart";
 import 'package:photos/states/location_state.dart';
 import "package:photos/theme/colors.dart";
@@ -18,20 +21,22 @@ import "package:photos/ui/components/models/button_type.dart";
 import "package:photos/ui/components/text_input_widget.dart";
 import "package:photos/ui/components/title_bar_title_widget.dart";
 import 'package:photos/ui/viewer/location/dynamic_location_gallery_widget.dart';
+import "package:photos/ui/viewer/location/edit_center_point_tile_widget.dart";
 import "package:photos/ui/viewer/location/radius_picker_widget.dart";
 
-void showAddLocationSheet(
+Future<LocalEntity<LocationTag>?> showAddLocationSheet(
   BuildContext context,
   Location coordinates, {
-  String name = '',
-  double radius = defaultRadiusValue,
+  LocalEntity<LocationTag>? existing,
 }) {
-  showBarModalBottomSheet(
+  final radius = existing?.item.radius ?? defaultRadiusValue;
+  return showBarModalBottomSheet<LocalEntity<LocationTag>>(
     context: context,
     builder: (context) {
       return LocationTagStateProvider(
         centerPoint: coordinates,
-        AddLocationSheet(radius: radius, name: name),
+        locationTagEntity: existing,
+        AddLocationSheet(radius: radius, name: existing?.item.name ?? ''),
         radius: radius,
       );
     },
@@ -87,11 +92,17 @@ class _AddLocationSheetState extends State<AddLocationSheet> {
     _submitNotifer.dispose();
     _cancelNotifier.dispose();
     _selectedRadiusNotifier.dispose();
+    _isEmptyNotifier.dispose();
+    _memoriesCountNotifier.dispose();
+    _textEditingController.dispose();
+    _focusNode.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final editing =
+        InheritedLocationTagData.of(context).locationTagEntity != null;
     final textTheme = getEnteTextTheme(context);
     final colorScheme = getEnteColorScheme(context);
     return Padding(
@@ -101,7 +112,11 @@ class _AddLocationSheetState extends State<AddLocationSheet> {
           Padding(
             padding: const EdgeInsets.only(bottom: 16),
             child: BottomOfTitleBarWidget(
-              title: TitleBarTitleWidget(title: context.strings.addLocation),
+              title: TitleBarTitleWidget(
+                title: editing
+                    ? context.strings.editLocation
+                    : context.strings.addLocation,
+              ),
             ),
           ),
           Expanded(
@@ -144,8 +159,9 @@ class _AddLocationSheetState extends State<AddLocationSheet> {
                                     key: ValueKey(value),
                                     buttonType: ButtonType.secondary,
                                     buttonSize: ButtonSize.small,
-                                    labelText:
-                                        context.strings.addLocationButton,
+                                    labelText: editing
+                                        ? context.strings.save
+                                        : context.strings.addLocationButton,
                                     isDisabled: value,
                                     onTap: () async {
                                       _focusNode.unfocus();
@@ -158,6 +174,10 @@ class _AddLocationSheetState extends State<AddLocationSheet> {
                           ],
                         ),
                         const SizedBox(height: 24),
+                        if (editing) ...[
+                          const EditCenterPointTileWidget(),
+                          const SizedBox(height: 16),
+                        ],
                         RadiusPickerWidget(_selectedRadiusNotifier),
                         if (widget.name.isEmpty) const SizedBox(height: 16),
                         if (widget.name.isEmpty)
@@ -241,16 +261,21 @@ class _AddLocationSheetState extends State<AddLocationSheet> {
 
   Future<void> _addLocationTag() async {
     final locationData = InheritedLocationTagData.of(context);
-    final coordinates = locationData.centerPoint;
-    final radius = locationData.selectedRadius;
-
-    await locationService.addLocation(
-      _textEditingController.text.trim(),
-      coordinates,
-      radius,
-    );
-    if (!mounted) return;
-    Navigator.pop(context);
+    final name = _textEditingController.text.trim();
+    if (name.isEmpty) return;
+    try {
+      final saved = await locationService.saveLocation(
+        name,
+        locationData.centerPoint,
+        _selectedRadiusNotifier.value,
+        id: locationData.locationTagEntity?.id,
+      );
+      if (mounted) Navigator.pop(context, saved);
+    } catch (_) {
+      if (mounted) {
+        showToastComponent(context, context.strings.somethingWentWrong);
+      }
+    }
   }
 
   void _focusNodeListener() {

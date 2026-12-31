@@ -1,3 +1,4 @@
+import "package:logging/logging.dart";
 import "package:photo_manager/photo_manager.dart";
 import "package:shared_preferences/shared_preferences.dart";
 
@@ -58,6 +59,17 @@ class PermissionService {
   Future<void> onUpdatePermission(PermissionState state) async {
     await _prefs.setBool(kHasGrantedPermissionsKey, state.hasAccess);
     await _prefs.setString(kPermissionStateKey, state.toString());
+  }
+
+  Future<void> refreshPermission() async {
+    try {
+      await onUpdatePermission(await getPermissionState());
+    } catch (error, stack) {
+      Logger(
+        "PermissionService",
+      ).warning("Could not refresh photo permissions", error, stack);
+      await onUpdatePermission(PermissionState.denied);
+    }
   }
 
   Future<PermissionState> getPermissionState() {

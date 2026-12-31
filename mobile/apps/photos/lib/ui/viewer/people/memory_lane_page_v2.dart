@@ -12,7 +12,10 @@ import "package:flutter/services.dart" show SystemUiOverlayStyle;
 import "package:intl/intl.dart" show DateFormat;
 import "package:logging/logging.dart";
 import "package:photos/core/constants.dart";
+import "package:photos/core/event_bus.dart";
 import "package:photos/db/ml/db.dart";
+import "package:photos/events/local_photos_updated_event.dart";
+import "package:photos/events/people_changed_event.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/memory_lane/memory_lane_models.dart";
 import "package:photos/models/ml/face/face_with_embedding.dart";
@@ -20,7 +23,6 @@ import "package:photos/models/ml/face/person.dart";
 import "package:photos/service_locator.dart";
 import "package:photos/services/memory_lane/memory_lane_cache_service.dart";
 import "package:photos/services/memory_lane/memory_lane_service.dart";
-import "package:photos/services/memory_share_service.dart";
 import "package:photos/theme/ente_theme.dart";
 import "package:photos/ui/home/memories/memory_music_session.dart";
 import "package:photos/ui/home/memories/memory_progress_indicator.dart";
@@ -30,7 +32,32 @@ import "package:photos/ui/viewer/people/memory_lane_caption.dart";
 import "package:photos/ui/viewer/people/memory_lane_scrubber.dart";
 import "package:photos/utils/dialog_util.dart";
 import "package:photos/utils/face/face_thumbnail_cache.dart";
-import "package:photos/utils/share_util.dart";
+
+bool invalidatesMemorySubject(
+  PeopleChangedEvent event,
+  String subject, {
+  bool includesMe = false,
+  bool forMemories = true,
+}) {
+  bool isCluster(String id) => subject == "cluster:$id";
+  if (isCluster(event.source) || (includesMe && event.removedCurrentUser)) {
+    return true;
+  }
+  final person = event.person;
+  if (person == null) return subject == event.source;
+  if (person.data.assigned.any(isCluster)) return true;
+  if (subject != person.remoteID && !(includesMe && person.data.isMe)) {
+    return false;
+  }
+  return event.type == PeopleEventType.removedFaceFromCluster ||
+      (forMemories ? !person.data.canShowInMemories : person.data.isIgnored);
+}
+
+void closeMemoryViewer(BuildContext context) {
+  // Leave the details sheet or date gallery above this route in place.
+  final route = ModalRoute.of(context);
+  if (route != null && route.isActive) route.navigator?.removeRoute(route);
+}
 
 Future<void> openMemoryLanePage(
   BuildContext context, {
@@ -51,18 +78,24 @@ class MemoryLanePageV2 extends StatefulWidget {
   final String personId;
   final bool isCluster;
   final PersonEntity? person;
+  final MemoryLaneSchedule? schedule;
+  final MemoryLanePersonTimeline? timeline;
   final bool isActive;
   final VoidCallback? onNextMemory;
   final VoidCallback? onPreviousMemory;
+  final VoidCallback? onUnavailable;
   final bool isFromMemoriesStrip;
 
   const MemoryLanePageV2({
     required this.personId,
     required this.isCluster,
     required this.person,
+    this.schedule,
+    this.timeline,
     this.isActive = true,
     this.onNextMemory,
     this.onPreviousMemory,
+    this.onUnavailable,
     this.isFromMemoriesStrip = false,
     super.key,
   });
@@ -77,6 +110,8 @@ class _MemoryLanePageV2State extends State<MemoryLanePageV2> {
   );
 
   final _logger = Logger("MemoryLanePageV2");
+  StreamSubscription<PeopleChangedEvent>? _peopleSubscription;
+  StreamSubscription<LocalPhotosUpdatedEvent>? _fileSubscription;
   Timer? _playbackTimer;
   AnimationController? _progressAnimationController;
   final _playbackElapsed = Stopwatch();
@@ -86,14 +121,13 @@ class _MemoryLanePageV2State extends State<MemoryLanePageV2> {
   late final Future<void> _memoryLaneLoaded;
   Key _currentEntryKey = UniqueKey();
   MemoryLanePersonTimeline? _timeline;
-  final List<MemoryLaneEntry> _entries = [];
+  List<MemoryLaneEntry> get _entries => _timeline?.entries ?? const [];
   _Chunkinator<MemoryLaneEntry, Uint8List?>? _chunkinator;
   final Map<(Future<Uint8List?>, Size, bool), Future<(Uint8List, int)?>>
   _decodedEntries = {};
-  final List<EnteFile> _files = [];
+  Map<int, EnteFile> _files = {};
   int i = 0;
   bool _hasMarkedScheduleSeen = false;
-  MemoryLaneSchedule? _schedule;
   bool _isMusicPausedByPointer = false;
   bool _isMusicPausedByDialog = false;
 
@@ -101,6 +135,61 @@ class _MemoryLanePageV2State extends State<MemoryLanePageV2> {
   void initState() {
     super.initState();
     _memoryLaneLoaded = _loadMemoryLane();
+    // The parent validates the entire set of pages, including unbuilt lanes.
+    if (widget.onUnavailable != null) return;
+    _fileSubscription = Bus.instance.on<LocalPhotosUpdatedEvent>().listen((
+      event,
+    ) async {
+      if (!event.affectsSemanticResults) return;
+      await _memoryLaneLoaded;
+      if (!mounted) return;
+      if (event.isRemoval) {
+        if (_files.values.any(event.removes)) _retire();
+      } else if (_files.values.any(
+        (file) =>
+            event.affectsContentOf(file.localID) ||
+            event.changedDateIDs.contains(file.localID),
+      )) {
+        await _revalidate();
+      }
+    });
+    _peopleSubscription = Bus.instance.on<PeopleChangedEvent>().listen((
+      event,
+    ) async {
+      final subject = widget.isCluster
+          ? "cluster:${widget.personId}"
+          : widget.personId;
+      if (invalidatesMemorySubject(
+        event,
+        subject,
+        forMemories: widget.isFromMemoriesStrip,
+      )) {
+        _retire();
+      } else if (event.mayChangeMembership) {
+        await _memoryLaneLoaded;
+        await _revalidate();
+      }
+    });
+  }
+
+  Future<void> _revalidate() async {
+    final timeline = _timeline;
+    if (!mounted || timeline == null) return;
+    final visible = await MemoryLaneService.instance.isTimelineVisible(
+      timeline,
+      forMemories: widget.isFromMemoriesStrip,
+    );
+    if (mounted && !visible) _retire();
+  }
+
+  void _retire() {
+    _pause();
+    final remove = widget.onUnavailable;
+    if (remove == null) {
+      closeMemoryViewer(context);
+    } else {
+      remove();
+    }
   }
 
   @override
@@ -160,6 +249,8 @@ class _MemoryLanePageV2State extends State<MemoryLanePageV2> {
 
   @override
   void dispose() {
+    _peopleSubscription?.cancel();
+    _fileSubscription?.cancel();
     _playbackTimer?.cancel();
     _chunkinator?.dispose();
     super.dispose();
@@ -167,37 +258,36 @@ class _MemoryLanePageV2State extends State<MemoryLanePageV2> {
 
   Future<void> _loadMemoryLane() async {
     try {
-      if (widget.isFromMemoriesStrip) {
-        final schedule = await MemoryLaneCacheService.instance
-            .getCurrentMemoriesStripSchedule();
-        if (!mounted) return;
-        if (schedule?.personID == widget.personId &&
-            schedule?.isCluster == widget.isCluster) {
-          _schedule = schedule;
-        }
-      }
-      final timeline = await MemoryLaneService.instance.getTimeline(
-        widget.personId,
-        isCluster: widget.isCluster,
-      );
+      final service = MemoryLaneService.instance;
+      final timeline =
+          widget.timeline ??
+          await service.getTimeline(
+            widget.personId,
+            forMemories: widget.isFromMemoriesStrip,
+            isCluster: widget.isCluster,
+          );
+      final available =
+          timeline != null &&
+          (widget.timeline == null ||
+              await service.isTimelineVisible(
+                timeline,
+                forMemories: widget.isFromMemoriesStrip,
+              ));
       if (!mounted) return;
-      _timeline = timeline;
-      if (timeline == null ||
-          !timeline.isEligible ||
-          timeline.entries.isEmpty) {
+      if (!available) {
+        widget.onUnavailable?.call();
         return;
       }
-      final files = await MemoryLaneService.instance.getTimelineFiles(
+      final files = await service.getTimelineFiles(
         timeline.entries.map((entry) => entry.fileId).toSet(),
       );
       if (!mounted) return;
-      for (final entry in timeline.entries) {
-        final file = files[entry.fileId];
-        if (file != null) {
-          _files.add(file);
-          _entries.add(entry);
-        }
+      if (timeline.entries.any((entry) => !files.containsKey(entry.fileId))) {
+        _retire();
+        return;
       }
+      _files = files;
+      _timeline = timeline;
       const chunkSize = 5;
       _chunkinator = _Chunkinator(
         keys: _entries,
@@ -274,9 +364,7 @@ class _MemoryLanePageV2State extends State<MemoryLanePageV2> {
 
   Future<Uint8List?> _loadEntry(MemoryLaneEntry entry, EnteFile file) async {
     try {
-      final mlDataDB = isLocalGalleryMode
-          ? MLDataDB.localGalleryInstance
-          : MLDataDB.instance;
+      final mlDataDB = MLDataDB.localGalleryInstance;
       final List<FaceWithoutEmbedding>? faces = await mlDataDB
           .getFacesForGivenFileID(entry.fileId);
       final face = faces?.firstWhereOrNull(
@@ -355,10 +443,11 @@ class _MemoryLanePageV2State extends State<MemoryLanePageV2> {
         if (!localSettings.hasSeenMemoryLane(widget.personId)) {
           await localSettings.markMemoryLaneSeen(widget.personId);
         }
-        final schedule = _schedule;
+        final schedule = widget.schedule;
         if (markScheduleSeen && schedule != null) {
           await MemoryLaneCacheService.instance.markScheduleCompletelySeen(
             schedule,
+            _timeline!,
           );
         }
       }),
@@ -384,12 +473,11 @@ class _MemoryLanePageV2State extends State<MemoryLanePageV2> {
             nameEndsWithS: name.toLowerCase().endsWith("s").toString(),
           );
         }
-        final file = _files.isEmpty ? null : _files[i];
+        final file = _entries.isEmpty ? null : _files[_entries[i].fileId];
         final entry = _entries.isEmpty ? null : _chunkinator!.get(_entries[i]);
-        final creationTime = file?.creationTime;
-        final creationDate = creationTime == null
+        final creationDate = file?.creationTime == null
             ? null
-            : DateTime.fromMicrosecondsSinceEpoch(creationTime);
+            : file!.captureDateTime;
         const captionPlaceholder = MemoryLaneCaption.timePlaceholder;
         final captionName = name == null || name.isEmpty
             ? ""
@@ -519,7 +607,7 @@ class _MemoryLanePageV2State extends State<MemoryLanePageV2> {
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
-                        if (file != null && creationTime != null)
+                        if (file != null && creationDate != null)
                           GestureDetector(
                             onTap: () => _onDateTap(file),
                             child: Row(
@@ -530,11 +618,7 @@ class _MemoryLanePageV2State extends State<MemoryLanePageV2> {
                                     Localizations.localeOf(
                                       context,
                                     ).toLanguageTag(),
-                                  ).format(
-                                    DateTime.fromMicrosecondsSinceEpoch(
-                                      creationTime,
-                                    ),
-                                  ),
+                                  ).format(creationDate),
                                   style: darkTheme.textTheme.small,
                                 ),
                                 const Icon(
@@ -569,26 +653,6 @@ class _MemoryLanePageV2State extends State<MemoryLanePageV2> {
                         ),
                       ),
                     ),
-                    actions: [
-                      if (!isLocalGalleryMode)
-                        // TODO: Replace with an Ente component when it supports this pressed overlay.
-                        SizedBox.square(
-                          dimension: 48,
-                          child: IconButton(
-                            tooltip: context.strings.shareLink,
-                            style: IconButton.styleFrom(
-                              overlayColor: Colors.white.withValues(
-                                alpha: 0.08,
-                              ),
-                            ),
-                            icon: const HugeIcon(
-                              icon: HugeIcons.strokeRoundedShare08,
-                              color: Colors.white,
-                            ),
-                            onPressed: _onShareTap,
-                          ),
-                        ),
-                    ],
                   ),
                 ),
               ),
@@ -830,50 +894,6 @@ class _MemoryLanePageV2State extends State<MemoryLanePageV2> {
         unawaited(_play(i));
       }
     }
-  }
-
-  Future<void> _onShareTap() async {
-    final timeline = _timeline;
-    final person = widget.person;
-    if (isLocalGalleryMode ||
-        timeline == null ||
-        !timeline.isEligible ||
-        timeline.entries.isEmpty) {
-      return;
-    }
-    final l10n = context.strings;
-    final name = person?.data.name.trim() ?? "";
-    var title = l10n.facesTimelineAppBarTitle;
-    if (name.isNotEmpty) {
-      title = l10n.memoryLaneCardTitle(
-        name: name,
-        nameEndsWithS: name.toLowerCase().endsWith("s").toString(),
-      );
-    }
-    final dialog = createProgressDialog(context, l10n.creatingLink);
-    await _runWithViewerPaused(() async {
-      try {
-        await dialog.show();
-        final shareLinkData = await MemoryShareService.instance
-            .getOrCreateMemoryLaneLink(
-              entries: timeline.entries,
-              title: title,
-              personId: person?.remoteID,
-              personName: person?.data.name,
-              birthDate: person?.data.birthDate,
-            );
-        await dialog.hide();
-        if (!mounted) return;
-        await shareText(
-          formatMemoryShareText(title, shareLinkData.$1),
-          context: context,
-        );
-      } catch (e) {
-        await dialog.hide();
-        if (!mounted) return;
-        await showGenericErrorBottomSheet(context: context, error: e);
-      }
-    });
   }
 
   Future<void> _onDateTap(EnteFile file) async {

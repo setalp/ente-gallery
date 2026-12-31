@@ -1,8 +1,29 @@
 import "package:exif_reader/exif_reader.dart";
+import "package:image/image.dart" as img;
 import "package:photos/module/metadata/exif.dart";
+import "package:photos/utils/image_util.dart";
 import "package:test/test.dart";
 
 void main() {
+  test(
+    "edited JPEG keeps camera metadata without re-encoding or rotating",
+    () async {
+      final source = img.Image(width: 9, height: 12);
+      source.exif.imageIfd
+        ..model = "Camera"
+        ..orientation = 6;
+      final exif = await readExifFromBytes(img.encodeJpg(source));
+      final jpeg = img.encodeJpg(img.Image(width: 12, height: 9), quality: 95);
+      final output = copyEXIF(exif.tags, jpeg);
+      final result = img.decodeJpg(output)!;
+      expect(result.exif.imageIfd.model, "Camera");
+      expect(result.exif.imageIfd.orientation, isNull);
+      expect((result.width, result.height), (12, 9));
+      // Only the APP1 metadata block is inserted after the JPEG start marker.
+      expect(output.skip(output.length - jpeg.length + 2), jpeg.skip(2));
+    },
+  );
+
   group("formatExifExposureTime", () {
     test("preserves invalid exposure values without throwing", () {
       for (final ratio in [

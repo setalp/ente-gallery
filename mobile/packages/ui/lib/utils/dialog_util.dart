@@ -1,56 +1,18 @@
-import 'dart:io';
-
 import 'package:dio/dio.dart';
-import 'package:ente_base/models/accounts.dart';
 import 'package:ente_base/typedefs.dart';
 import 'package:ente_strings/ente_strings.dart';
 import 'package:ente_ui/components/action_sheet_widget.dart';
-import 'package:ente_ui/components/alert_bottom_sheet.dart';
 import 'package:ente_ui/components/buttons/button_widget.dart';
-import 'package:ente_ui/components/buttons/gradient_button.dart';
 import 'package:ente_ui/components/buttons/models/button_result.dart';
 import 'package:ente_ui/components/buttons/models/button_type.dart';
 import 'package:ente_ui/components/dialog_widget.dart';
 import 'package:ente_ui/components/loading_widget.dart';
 import 'package:ente_ui/components/progress_dialog.dart';
 import 'package:ente_ui/theme/colors.dart';
-import 'package:ente_utils/email_util.dart';
-import 'package:ente_utils/platform_util.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 typedef DialogBuilder = DialogWidget Function(BuildContext context);
-
-Future<ButtonResult?> showErrorDialog(
-  BuildContext context,
-  String title,
-  String? body, {
-  bool isDismissable = true,
-}) async {
-  return showDialogWidget(
-    context: context,
-    title: title,
-    body: body,
-    isDismissible: isDismissable,
-    buttons: [
-      ButtonWidget(
-        buttonType: ButtonType.primary,
-        labelText: context.strings.contactSupport,
-        isInAlert: true,
-        buttonAction: ButtonAction.first,
-        onTap: () async {
-          await sendEmail(context, to: "support@ente.com", body: body);
-        },
-      ),
-      const ButtonWidget(
-        buttonType: ButtonType.secondary,
-        labelText: "OK",
-        isInAlert: true,
-        buttonAction: ButtonAction.second,
-      ),
-    ],
-  );
-}
 
 String parseErrorForUI(
   BuildContext context,
@@ -61,9 +23,6 @@ String parseErrorForUI(
   try {
     if (error == null) {
       return genericError;
-    }
-    if (error is AccountsError_Network) {
-      return context.strings.networkConnectionRefusedErr;
     }
     if (error is DioException) {
       final DioException dioError = error;
@@ -114,20 +73,11 @@ Future<ButtonResult?> showGenericErrorDialog({
   bool isDismissible = true,
   required Object? error,
 }) async {
-  String errorBody = parseErrorForUI(
+  final errorBody = parseErrorForUI(
     context,
     context.strings.itLooksLikeSomethingWentWrongPleaseRetryAfterSome,
     error: error,
   );
-  bool isWindowCertError = false;
-  if (Platform.isWindows &&
-      error != null &&
-      error.toString().contains("CERTIFICATE_VERIFY_FAILED")) {
-    isWindowCertError = true;
-    errorBody =
-        "Certificate verification failed. Please update your system certificates, & restart the app. If the issue persists, please contact support.";
-  }
-
   return showDialogWidget(
     context: context,
     title: context.strings.error,
@@ -140,53 +90,6 @@ Future<ButtonResult?> showGenericErrorDialog({
         labelText: context.strings.ok,
         buttonAction: ButtonAction.first,
         isInAlert: true,
-      ),
-      if (isWindowCertError)
-        ButtonWidget(
-          buttonType: ButtonType.neutral,
-          labelText: 'Update Certificates',
-          buttonAction: ButtonAction.third,
-          isInAlert: true,
-          onTap: () async {
-            await PlatformUtil.openWebView(
-              context,
-              context.strings.faq,
-              "https://ente.com/help/auth/troubleshooting/windows-login",
-            );
-          },
-        ),
-      ButtonWidget(
-        buttonType: ButtonType.secondary,
-        labelText: context.strings.contactSupport,
-        buttonAction: ButtonAction.second,
-        onTap: () async {
-          await sendLogs(context, "support@ente.com", postShare: () {});
-        },
-      ),
-    ],
-  );
-}
-
-Future<void> showGenericErrorBottomSheet({
-  required BuildContext context,
-  required Object? error,
-}) async {
-  final errorBody = parseErrorForUI(
-    context,
-    context.strings.itLooksLikeSomethingWentWrongPleaseRetryAfterSome,
-    error: error,
-  );
-  await showAlertBottomSheet(
-    context,
-    title: context.strings.error,
-    message: errorBody,
-    assetPath: 'assets/warning-grey.png',
-    buttons: [
-      GradientButton(
-        text: context.strings.contactSupport,
-        onTap: () async {
-          await sendLogs(context, "support@ente.com", postShare: () {});
-        },
       ),
     ],
   );

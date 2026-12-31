@@ -5460,5 +5460,122 @@
     }
   },
   "notEnoughStorageTitle": "Not enough storage",
-  "notEnoughStorageBody": "You do not have enough free space on Ente to add new photos. Free up space or upgrade to keep adding."
+  "notEnoughStorageBody": "You do not have enough free space on Ente to add new photos. Free up space or upgrade to keep adding.",
+  "galleryAppName": "Ente Gallery",
+  "galleryAttribution": "Based on Ente Photos by Ente.",
+  "galleryLegalese": "Based on Ente Photos. Licensed under AGPL-3.0.",
+  "galleryPhotoPermissionDescription": "Allow access to browse and organise your photos and videos. On supported devices, face recognition and smart search run locally and start automatically. You can turn them off in Settings.",
+  "galleryMLConsentDescription": "Enable face recognition and smart search by downloading machine learning models. Photos, face data and search indexes are processed and stored on this device. Your library is not uploaded.",
+  "galleryModelDownloadsOverMobileData": "Use mobile data for model downloads",
+  "galleryMLIndexingDescription": "Machine learning runs on this device. Models download over Wi-Fi by default. Indexing your library may temporarily use more battery.",
+  "galleryOptionalDownloads": "Optional downloads",
+  "galleryDownloadsDescription": "Choose what to download from Ente for offline use. Your photos, locations and search data stay on this device. Manage AI models in Machine learning settings.",
+  "galleryPlaceNames": "Offline place names",
+  "galleryDownloadPlaceNames": "Download place names",
+  "galleryDownloadPlaceNamesHint": "Download offline place names to group photos by city. Your photos and GPS coordinates stay on this device.",
+  "galleryNoLocations": "Photos with location information will appear here once they’re indexed.",
+  "galleryPlaceNamesDescription": "Download place names for offline search.",
+  "galleryMemoryAssets": "Memory music",
+  "galleryMemoryAssetsDescription": "Download music for memories.",
+  "galleryFolders": "Folders",
+  "galleryFolder": "Folder",
+  "galleryMoveOrCopyToFolder": "Move or copy to folder",
+  "galleryFavorites": "Favorites",
+  "galleryRefresh": "Refresh",
+  "galleryCreateFolder": "Create folder",
+  "galleryDeleteRitual": "Delete ritual",
+  "galleryDeleteRitualPrompt": "This removes the ritual and its reminders. Your folder and photos stay on this device.",
+  "galleryRitualDescription": "Photos and videos in the selected folder count toward your streak on their capture dates.",
+  "galleryRenameFolder": "Rename folder",
+  "galleryDeleteFolder": "Delete folder",
+  "galleryFolderName": "Folder name",
+  "gallerySearchFolders": "Search folders",
+  "galleryNoWritableStorage": "No writable storage is connected.",
+  "galleryFolderAccessError": "Could not access the device folder. Check photo access and try again.",
+  "galleryAddToFolder": "Add to folder",
+  "galleryMove": "Move",
+  "galleryCopy": "Copy",
+  "galleryMoveToFolder": "Move to folder",
+  "galleryCopyToFolder": "Copy to folder",
+  "galleryMoveFolderDescription": "Relocate the original to this folder.",
+  "galleryCopyFolderDescription": "Keep the original and create another file. Uses extra storage.",
+  "galleryOperationCancelled": "Cancelled. No files were changed.",
+  "galleryAlreadyInFolder": "Already in this folder.",
+  "galleryItemsCopied": "{count, plural, one{Copied {count} item to folder.} other{Copied {count} items to folder.}}",
+  "galleryItemsMoved": "{count, plural, one{Moved {count} item to folder.} other{Moved {count} items to folder.}}",
+  "galleryTransferIncomplete": "Some items could not be transferred",
+  "galleryRetainedCopies": "{count, plural, one{{count} destination copy was kept. Its original was not removed.} other{{count} destination copies were kept. Their originals were not removed.}}",
+  "galleryDeleteFolderQuestion": "Delete “{name}”?",
+  "galleryDeleteEmptyFolderDescription": "Delete this empty folder and its subfolders? You can still restore any items in Trash until Android removes them.",
+  "galleryDeleteFolderDescription": "{count, plural, one{Move {count} photo or video} other{Move {count} photos and videos}} from this folder and its subfolders to Trash? You can restore them until Android empties Trash. The folder may remain on your device until then.",
+  "galleryMoveToTrash": "Move to trash",
+  "galleryFolderRenamed": "Folder renamed.",
+  "galleryFolderDeleted": "Folder deleted.",
+  "galleryFolderOperationUnfinished": "Folder operation unfinished",
+  "galleryDestination": "Destination: {location}",
+  "galleryEmptyFolder": "This folder is empty. Add photos using Move or Copy.",
+  "galleryEmptyFavorites": "Tap the star on a photo or video to find it here.",
+  "galleryVideoUnavailable": "This video is unavailable.",
+  "galleryFavoritesLoadError": "Could not load favorites. Check photo access and refresh.",
+  "galleryShareOptions": "Share options",
+  "galleryShareWithoutMetadata": "Without metadata",
+  "galleryShareWithoutMetadataHint": "Remove common location, date and camera tags from a copy.",
+  "galleryShareOriginal": "Original",
+  "galleryShareOriginalHint": "Share the original file with all metadata.",
+  "galleryShareRemember": "Use this every time",
+  "galleryShareRememberHint": "Long-press Share to change this later.",
+  "gallerySharePreparing": "Preparing…",
+  "galleryShareRemovingMetadata": "Removing metadata",
+  "galleryShareFailed": "{count, plural, one{Couldn’t prepare {count} file} other{Couldn’t prepare {count} files}}",
+  "@galleryShareFailed": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "galleryShareNone": "No files were shared. Check file access and format support.",
+  "gallerySharePartial": "Share only the files that are ready?",
+  "@galleryItemsCopied": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "@galleryItemsMoved": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "@galleryRetainedCopies": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "@galleryDeleteFolderQuestion": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "@galleryDeleteFolderDescription": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "@galleryDestination": {
+    "placeholders": {
+      "location": {
+        "type": "String"
+      }
+    }
+  }
 }

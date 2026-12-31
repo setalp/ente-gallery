@@ -12,7 +12,6 @@ import "package:photos/models/gallery/gallery_grid_zoom_layout.dart";
 import "package:photos/models/gallery/gallery_groups.dart";
 import "package:photos/ui/viewer/actions/select_all_status_icon.dart";
 import "package:photos/ui/viewer/file/thumbnail_widget.dart";
-import "package:photos/ui/viewer/gallery/component/gallery_file_widget.dart";
 import "package:photos/ui/viewer/gallery/component/group/group_header_widget.dart";
 import "package:photos/ui/viewer/gallery/component/group/type.dart";
 import "package:photos/ui/viewer/gallery/gallery_app_bar_widget.dart";
@@ -359,11 +358,7 @@ class _GalleryGridZoomState extends State<GalleryGridZoom>
             fromOpacity: item.fromOpacity,
             toOpacity: item.toOpacity,
             fadeDuringReflow: item.fadeDuringReflow,
-            selectionColor: galleryFileSelectionColor(
-              context,
-              first.file,
-              widget.groups.currentUserID,
-            ),
+            selectionIcon: true,
           ),
         );
       }
@@ -585,13 +580,13 @@ class _GalleryGridZoomState extends State<GalleryGridZoom>
                           ),
                           children: [
                             for (final item in _items)
-                              if (item.selectionColor case final color?)
+                              if (item.selectionIcon)
                                 RepaintBoundary(
                                   key: item.key,
-                                  child: SelectAllStatusIcon(
+                                  child: const SelectAllStatusIcon(
                                     isSelected: true,
                                     size: 16,
-                                    selectedFillColor: color,
+                                    selectedFillColor: Colors.white,
                                     selectedTickCutsOut: true,
                                   ),
                                 )
@@ -670,7 +665,7 @@ class _ZoomItem {
     this.file,
     this.fileIndex,
     this.isSelected = false,
-    this.selectionColor,
+    this.selectionIcon = false,
     this.header,
     this.pinnedFrom = false,
     this.pinnedTo = false,
@@ -685,7 +680,7 @@ class _ZoomItem {
   final EnteFile? file;
   final int? fileIndex;
   final bool isSelected;
-  final Color? selectionColor;
+  final bool selectionIcon;
   final GalleryGridZoomHeader? header;
   final bool pinnedFrom;
   final bool pinnedTo;
@@ -711,7 +706,7 @@ class _ZoomFlowDelegate extends FlowDelegate {
 
   @override
   BoxConstraints getConstraintsForChild(int i, BoxConstraints constraints) =>
-      items[i].selectionColor != null
+      items[i].selectionIcon
       ? const BoxConstraints.tightFor(width: 16, height: 16)
       : BoxConstraints.tight(
           Size(

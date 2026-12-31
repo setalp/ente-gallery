@@ -160,9 +160,11 @@ impl AssetStore {
     pub fn is_downloaded(&self, asset: &Asset) -> bool {
         let directory = self.asset_dir(asset);
         match &asset.kind {
-            AssetKind::Files(files) => files
-                .iter()
-                .all(|file| is_regular_file(&directory.join(&file.name))),
+            AssetKind::Files(files) => files.iter().all(|file| {
+                fs::symlink_metadata(directory.join(&file.name)).is_ok_and(|metadata| {
+                    metadata.file_type().is_file() && metadata.len() == file.size
+                })
+            }),
             AssetKind::TarGz { .. } => is_directory(&directory),
         }
     }
@@ -669,6 +671,22 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn readiness_rejects_truncated_files_and_unpublished_staging() {
+        let root = scratch_dir("readiness");
+        let store = AssetStore::new(&root);
+        let asset = Asset::file(key(&["models", "model"]), file("model", b"model")).unwrap();
+        stage_files(&store, &asset, &[("model", b"model")]);
+        assert!(!store.is_downloaded(&asset));
+        fs::create_dir_all(store.asset_dir(&asset)).unwrap();
+        let path = store.file_path(&asset, "model").unwrap();
+        fs::write(&path, b"mo").unwrap();
+        assert!(!store.is_downloaded(&asset));
+        fs::write(path, b"model").unwrap();
+        assert!(store.is_downloaded(&asset));
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn independently_created_stores_share_a_transfer_and_allow_retry() {
         let root = scratch_dir("shared-transfer");
@@ -698,11 +716,7 @@ mod tests {
         assert_eq!(server.transfers.load(Ordering::SeqCst), 1);
         assert!(second.is_downloaded(&asset));
 
-        fs::write(
-            first.asset_dir(&asset).join("model"),
-            b"trusted published bytes",
-        )
-        .unwrap();
+        fs::write(first.asset_dir(&asset).join("model"), b"trust").unwrap();
         second
             .download(
                 std::slice::from_ref(&asset),
@@ -714,7 +728,7 @@ mod tests {
         assert_eq!(server.transfers.load(Ordering::SeqCst), 1);
         assert_eq!(
             fs::read(first.asset_dir(&asset).join("model")).unwrap(),
-            b"trusted published bytes"
+            b"trust"
         );
 
         first.remove(&asset).unwrap();

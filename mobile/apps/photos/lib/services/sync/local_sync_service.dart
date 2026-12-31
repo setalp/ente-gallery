@@ -1,32 +1,28 @@
-import "dart:async";
-import "dart:io";
-
 import "package:ente_pure_utils/ente_pure_utils.dart";
-import "package:flutter/foundation.dart";
 import "package:logging/logging.dart";
 import "package:photo_manager/photo_manager.dart";
-import "package:photos/core/configuration.dart";
-import "package:photos/core/errors.dart";
+import "package:photos/core/cache/image_cache.dart";
+import "package:photos/core/cache/thumbnail_in_memory_cache.dart";
 import "package:photos/core/event_bus.dart";
-import "package:photos/core/user_config.dart";
 import "package:photos/db/common/conflict_algo.dart";
 import "package:photos/db/device_files_db.dart";
-import "package:photos/db/file_updation_db.dart";
 import "package:photos/db/files_db.dart";
+import "package:photos/db/offline_files_db.dart";
 import "package:photos/events/backup_folders_updated_event.dart";
+import "package:photos/events/files_updated_event.dart";
 import "package:photos/events/local_photos_updated_event.dart";
-import "package:photos/events/permission_granted_event.dart";
+import "package:photos/events/people_changed_event.dart";
 import "package:photos/events/sync_status_update_event.dart";
+import "package:photos/main.dart" show isProcessBg;
 import "package:photos/models/file/file.dart";
-import "package:photos/models/ignored_file.dart";
+import "package:photos/module/download/thumbnail.dart";
 import "package:photos/service_locator.dart";
 import "package:photos/services/app_lifecycle_service.dart";
-import "package:photos/services/ignored_files_service.dart";
-import "package:photos/services/sync/album_refresh_coordinator.dart";
+import "package:photos/services/local_organization/local_organization_service.dart";
+import "package:photos/services/machine_learning/ml_service.dart";
 import "package:photos/services/sync/import/diff.dart";
 import "package:photos/services/sync/import/local_assets.dart";
 import "package:photos/services/sync/import/model.dart";
-import "package:photos/services/sync/origin_fetch_tracker.dart";
 import "package:shared_preferences/shared_preferences.dart";
 import "package:synchronized/synchronized.dart";
 import "package:tuple/tuple.dart";
@@ -35,12 +31,7 @@ class LocalSyncService {
   final _logger = Logger("LocalSyncService");
   final _db = FilesDB.instance;
   late SharedPreferences _prefs;
-  Completer<void>? _existingSync;
-  late Debouncer _changeCallbackDebouncer;
-  StreamSubscription<PermissionGrantedEvent>? _permissionGrantedSubscription;
-  bool _isChangeCallbackRegistered = false;
   final Lock _lock = Lock();
-  late final _albumRefresh = AlbumRefreshCoordinator(_refreshDeviceFolders);
 
   static const kDbUpdationTimeKey = "db_updation_time";
   static const kHasCompletedFirstImportKey = "has_completed_firstImport";
@@ -55,64 +46,33 @@ class LocalSyncService {
     if (!AppLifecycleService.instance.isForeground) {
       await PhotoManager.setIgnorePermissionCheck(true);
     }
-    if (permissionService.hasGrantedPermissions()) {
-      _registerChangeCallback();
-    } else {
-      if (_permissionGrantedSubscription != null) {
-        await _permissionGrantedSubscription!.cancel();
-      }
-      _permissionGrantedSubscription = Bus.instance
-          .on<PermissionGrantedEvent>()
-          .listen((event) async {
-            if (!permissionService.hasGrantedPermissions()) {
-              return;
-            }
-            _registerChangeCallback();
-            if (isLocalGalleryMode) {
-              // Local gallery onboarding grants permission without explicitly
-              // invoking SyncService, so trigger local import right away.
-              unawaited(checkAndSync());
-            }
-          });
-    }
   }
 
-  Future<void> sync() async {
-    if (!permissionService.hasGrantedPermissions()) {
+  Future<void> sync({bool fullScan = true}) async {
+    final hasAccess = AppLifecycleService.instance.isForeground
+        ? (await permissionService.getPermissionState()).hasAccess
+        : permissionService.hasGrantedPermissions();
+    if (!hasAccess) {
       _logger.info("Skipping local sync since permission has not been granted");
       return;
     }
-    if (Platform.isAndroid && AppLifecycleService.instance.isForeground) {
-      final permissionState = await permissionService
-          .requestPhotoManagerPermissions();
-      if (permissionState != PermissionState.authorized) {
-        _logger.warning(
-          "Skipping local sync because Android gallery permission is "
-          "$permissionState",
-        );
-        return;
-      }
-    }
-    _registerChangeCallback();
-    if (_existingSync != null) {
-      _logger.warning("Sync already in progress, skipping.");
-      return _existingSync!.future;
-    }
-    _existingSync = Completer<void>();
-    final int ownerID = Configuration.instance.getUserIDV2();
+    return _importFiles(fullScan);
+  }
 
-    // Local sync must not race downloads; that can create incorrect FilesDB
-    // rows.
+  Future<void> _importFiles(bool fullScan) async {
+    // A folder move must not race an import of its old paths.
     await _lock.synchronized(() async {
-      final existingLocalFileIDs = await _db.getExistingLocalFileIDs(ownerID);
-      _logger.info("${existingLocalFileIDs.length} localIDs were discovered");
+      final existing = await _db.getLocalFileRevisions();
+      _logger.info("${existing.length} localIDs were discovered");
 
+      final verified = <String, int>{};
       final syncStartTime = DateTime.now().microsecondsSinceEpoch;
       final lastDBUpdationTime = _prefs.getInt(kDbUpdationTimeKey) ?? 0;
       final startTime = DateTime.now().microsecondsSinceEpoch;
       if (lastDBUpdationTime != 0) {
         await _loadAndStoreDiff(
-          existingLocalFileIDs,
+          existing,
+          verified,
           fromTime: lastDBUpdationTime,
           toTime: syncStartTime,
         );
@@ -125,7 +85,8 @@ class LocalSyncService {
         var toTime = DateTime(toYear).microsecondsSinceEpoch;
         while (toTime < syncStartTime) {
           await _loadAndStoreDiff(
-            existingLocalFileIDs,
+            existing,
+            verified,
             fromTime: startTime,
             toTime: toTime,
           );
@@ -134,222 +95,167 @@ class LocalSyncService {
           toTime = DateTime(toYear).microsecondsSinceEpoch;
         }
         await _loadAndStoreDiff(
-          existingLocalFileIDs,
+          existing,
+          verified,
           fromTime: startTime,
           toTime: syncStartTime,
         );
       }
-      final hasCompletedInitialImport = hasCompletedFirstImport();
-      final shouldCompleteLocalGalleryHandoff =
-          !isLocalGalleryMode && localSettings.isFromLocalGalleryToEnte;
-      if (!hasCompletedInitialImport || shouldCompleteLocalGalleryHandoff) {
+      final isFirstSync = !hasCompletedFirstImport();
+      final foldersChanged = await _refreshDeviceFolders(isFirstSync);
+      if (isFirstSync) {
         await _prefs.setBool(kHasCompletedFirstImportKey, true);
-        if (isLocalGalleryMode) {
-          await localSettings.setIsFromLocalGalleryToEnte(true);
-        } else if (shouldCompleteLocalGalleryHandoff) {
-          await localSettings.setIsFromLocalGalleryToEnte(false);
-        }
-        if (backupPreferenceService.hasSkippedOnboardingPermission) {
-          await backupPreferenceService.setOnboardingPermissionSkipped(false);
-        }
-        await _refreshDeviceFolderCountAndCover(isFirstSync: true);
         _logger.info("first gallery import finished");
         Bus.instance.fire(
           SyncStatusUpdate(SyncStatus.completedFirstGalleryImport),
         );
       }
+      if (fullScan || isFirstSync || foldersChanged) {
+        await _syncAll(existing, verified);
+      }
       final endTime = DateTime.now().microsecondsSinceEpoch;
       final duration = Duration(microseconds: endTime - startTime);
       _logger.info("Load took " + duration.inMilliseconds.toString() + "ms");
     });
-
-    _existingSync?.complete();
-    _existingSync = null;
+    // Background tasks already run ML after sync. Never wait on ML during import.
+    if (!isProcessBg &&
+        hasGrantedMLConsent &&
+        localSettings.isMLLocalIndexingEnabled) {
+      // Suspended edits on an unavailable volume should not restart indexing.
+      final localIDs = await OfflineFilesDB.instance.getLocalIdsForIntIds(
+        await _db.pendingEditIds(),
+      );
+      if (await _db.hasAnyFile(localIDs: localIDs.values)) {
+        MLService.instance.triggerML();
+      }
+    }
   }
 
-  Future<bool> _refreshDeviceFolderCountAndCover({bool isFirstSync = false}) =>
-      _albumRefresh.request(isFirstSync: isFirstSync);
-
-  Future<bool> _refreshDeviceFolders(
-    bool isFirstSync,
-    void Function(String) setStage,
-  ) async {
-    setStage("reading albums and covers");
+  Future<bool> _refreshDeviceFolders(bool isFirstSync) async {
     final List<Tuple2<AssetPathEntity, String>> result =
         await getDeviceFolderWithCountAndCoverID();
-    setStage("reading counts and updating database");
-    final bool hasUpdated = await _db.updateDeviceCoverWithCount(
-      result,
-      shouldBackup: backupPreferenceService.hasSelectedAllFoldersForBackup,
-    );
-    // Firing this during first sync skips the backup-folder screen.
+    final bool hasUpdated = await _db.updateDeviceCoverWithCount(result);
     if (hasUpdated && !isFirstSync) {
       Bus.instance.fire(BackupFoldersUpdatedEvent());
     }
     return hasUpdated;
   }
 
-  Future<bool> syncAll() async {
-    if (!Configuration.instance.isLoggedIn()) {
-      if (!isLocalGalleryMode) {
-        _logger.warning("syncAll called when user is not logged in");
-        return false;
-      }
-    }
+  Future<void> _syncAll(
+    Map<String, int?> existing,
+    Map<String, int> verified,
+  ) async {
     final stopwatch = EnteWatch("localSyncAll")..start();
 
-    final localAssets = await getAllLocalAssets(
-      needsTitle: isLocalGalleryMode ? true : null,
+    final (:paths, :ambiguousIDs) = await _db.getDevicePathMappings();
+    final (localAssets, changed, added) = await getAllLocalAssets(
+      existing,
+      paths,
+      ambiguousIDs: ambiguousIDs,
+      revisions: verified,
+      verifyIdentities: (ids) => _verifyIdentities(ids, verified, existing),
     );
-    _logger.info(
-      "Loading allLocalAssets ${localAssets.length} took ${stopwatch.elapsedMilliseconds}ms ",
-    );
-    await _refreshDeviceFolderCountAndCover();
-    _logger.info(
-      "refreshDeviceFolderCountAndCover + allLocalAssets took ${stopwatch.elapsedMilliseconds}ms ",
-    );
-    final int ownerID = Configuration.instance.getUserIDV2();
-    final existingLocalFileIDs = await _db.getExistingLocalFileIDs(ownerID);
-    final Map<String, Set<String>> pathToLocalIDs = await _db
-        .getDevicePathIDToLocalIDMap();
+    if (changed.isNotEmpty) {
+      await _refreshModifiedFiles(changed);
+    }
 
     final localDiffResult = await getDiffFromExistingImport(
       localAssets,
-      existingLocalFileIDs,
-      pathToLocalIDs,
+      existing.keys.toSet(),
+      paths,
     );
-    bool hasAnyMappingChanged = false;
-    if (localDiffResult.newPathToLocalIDs?.isNotEmpty ?? false) {
-      await _db.insertPathIDToLocalIDMapping(
-        localDiffResult.newPathToLocalIDs!,
-      );
-      hasAnyMappingChanged = true;
+    await _removeUnavailableFiles(
+      localDiffResult.missingLocalIDs,
+      LocalOrganizationService.instance,
+    );
+    final addedPaths = localDiffResult.newPathToLocalIDs;
+    final removedPaths = localDiffResult.deletePathToLocalIDs;
+    if (addedPaths.isNotEmpty) {
+      await _db.insertPathIDToLocalIDMapping(addedPaths);
     }
-    if (localDiffResult.deletePathToLocalIDs?.isNotEmpty ?? false) {
-      await _db.deletePathIDToLocalIDMapping(
-        localDiffResult.deletePathToLocalIDs!,
-      );
-      hasAnyMappingChanged = true;
+    if (removedPaths.isNotEmpty) {
+      await _db.deletePathIDToLocalIDMapping(removedPaths);
     }
-    final bool hasUnsyncedFiles =
-        localDiffResult.uniqueLocalFiles?.isNotEmpty ?? false;
-    if (hasUnsyncedFiles) {
+    final newlyDiscoveredFiles = added.values.toList();
+    if (added.isNotEmpty) {
       await _db.insertMultiple(
-        localDiffResult.uniqueLocalFiles!,
+        newlyDiscoveredFiles,
         conflictAlgorithm: SqliteAsyncConflictAlgorithm.ignore,
       );
-      _logger.info(
-        "Inserted ${localDiffResult.uniqueLocalFiles?.length} "
-        "un-synced files",
-      );
     }
-    debugPrint(
-      "syncAll: mappingChange : $hasAnyMappingChanged, "
-      "unSyncedFiles: $hasUnsyncedFiles",
-    );
-    if (hasAnyMappingChanged || hasUnsyncedFiles) {
-      final newlyDiscoveredFiles = localDiffResult.uniqueLocalFiles ?? [];
-      final newlyDiscoveredLocalIDs = newlyDiscoveredFiles
-          .map((file) => file.localID)
-          .nonNulls
-          .toSet();
-      final newlyMappedLocalIDs =
-          localDiffResult.newPathToLocalIDs?.values.expand((ids) => ids) ??
-          const Iterable<String>.empty();
+    if (addedPaths.isNotEmpty ||
+        removedPaths.isNotEmpty ||
+        added.isNotEmpty ||
+        changed.isNotEmpty) {
       final hasOnlyNewFiles =
-          hasUnsyncedFiles &&
-          (localDiffResult.deletePathToLocalIDs?.isEmpty ?? true) &&
-          newlyMappedLocalIDs.every(newlyDiscoveredLocalIDs.contains);
+          added.isNotEmpty &&
+          changed.isEmpty &&
+          removedPaths.isEmpty &&
+          addedPaths.values.expand((ids) => ids).every(added.containsKey);
       Bus.instance.fire(
-        _localPhotosUpdatedEvent(
-          updatedFiles: newlyDiscoveredFiles,
+        LocalPhotosUpdatedEvent.fromImport(
+          updatedFiles: [...changed, ...newlyDiscoveredFiles],
           newlyInsertedFiles: newlyDiscoveredFiles,
           source: "syncAllChange",
           hasOnlyNewFiles: hasOnlyNewFiles,
         ),
       );
     }
-    if (flagService.syncRecoveryDiagnostics) {
-      final int newMappingCount =
-          localDiffResult.newPathToLocalIDs?.values.fold<int>(
-            0,
-            (sum, ids) => sum + ids.length,
-          ) ??
-          0;
-      final int deletedMappingCount =
-          localDiffResult.deletePathToLocalIDs?.values.fold<int>(
-            0,
-            (sum, ids) => sum + ids.length,
-          ) ??
-          0;
-      if (newMappingCount > 0 || deletedMappingCount > 0 || hasUnsyncedFiles) {
-        final sampleRecovered = (localDiffResult.uniqueLocalFiles ?? [])
-            .take(3)
-            .map((file) => file.localID)
-            .toList();
-        _logger.info(
-          "syncAll recovery: "
-          "newFiles=${localDiffResult.uniqueLocalFiles?.length ?? 0}, "
-          "newMappings=$newMappingCount, "
-          "deletedMappings=$deletedMappingCount, "
-          "sampleRecovered=$sampleRecovered",
-        );
-      }
-    }
 
     _logger.info("syncAll took ${stopwatch.elapsed.inMilliseconds}ms ");
-    // syncAll can repair mappings without inserting new local files.
-    // We still need the follow-up remote sync to promote those entries.
-    return hasUnsyncedFiles || hasAnyMappingChanged;
   }
 
-  Future<void> ignoreUpload(EnteFile file, InvalidFileError error) async {
-    if (file.localID == null ||
-        file.deviceFolder == null ||
-        file.title == null) {
-      _logger.warning('Invalid file received for ignoring: $file');
-      return;
+  // Publish same-volume generation changes before an import can mistake
+  // the new path for an edit. Trigger the follow-up scan outside this lock.
+  Future<T> performMove<T>(
+    Future<T> Function() move,
+    Map<String, (int, int)> Function(T) revisions,
+  ) => _lock.synchronized(() async {
+    final result = await move();
+    try {
+      await _db.recordMovedRevisions(revisions(result));
+    } catch (e, s) {
+      _logger.warning("Could not record move revisions", e, s);
     }
-    if (Platform.isIOS && error.reason == InvalidReason.sourceFileMissing) {
-      // Do not persist this failure; iCloud may make the asset available later.
-      return;
-    }
-    final reason = error.reason == InvalidReason.photosResourceUnavailable
-        ? (error.message?.toString() ?? error.reason.name)
-        : error.reason.name;
-    final ignored = IgnoredFile(
-      file.localID,
-      file.title,
-      file.deviceFolder,
-      reason,
+    return result;
+  });
+
+  Future<void> removeUnavailableFiles(
+    Set<String> ids,
+    LocalOrganizationService organization,
+  ) async {
+    if (ids.isEmpty) return;
+    await _lock.synchronized(() => _removeUnavailableFiles(ids, organization));
+  }
+
+  Future<void> _removeUnavailableFiles(
+    Set<String> ids,
+    LocalOrganizationService organization,
+  ) async {
+    // A move, restored photo or reused ID can make a scan snapshot stale.
+    // Only remove index rows. Favorites survive permission or storage changes.
+    final present = await organization.accessibleIDs(ids.toList());
+    final deleted = await _db.deleteUnSyncedLocalFiles(
+      ids.difference(present).toList(),
     );
-    await IgnoredFilesService.instance.cacheAndInsert([ignored]);
-  }
-
-  Lock getLock() {
-    return _lock;
+    if (deleted.isNotEmpty) {
+      Bus.instance.fire(
+        LocalPhotosUpdatedEvent(
+          deleted,
+          type: EventType.deletedFromDevice,
+          source: "localSync",
+        ),
+      );
+    }
   }
 
   bool hasCompletedFirstImport() {
     return _prefs.getBool(kHasCompletedFirstImportKey) ?? false;
   }
 
-  // Onboarding skips and only-new backup intentionally bypass the first import.
-  bool hasCompletedFirstImportOrBypassed() {
-    if (!isLocalGalleryMode &&
-        Configuration.instance.hasConfiguredAccount() &&
-        localSettings.isFromLocalGalleryToEnte) {
-      return false;
-    }
-    if (hasCompletedFirstImport()) {
-      return true;
-    }
-    return backupPreferenceService.hasSkippedOnboardingPermission ||
-        backupPreferenceService.isOnlyNewBackupEnabled;
-  }
-
   Future<void> _loadAndStoreDiff(
-    Set<String> existingLocalDs, {
+    Map<String, int?> existing,
+    Map<String, int> verified, {
     required int fromTime,
     required int toTime,
   }) async {
@@ -358,11 +264,19 @@ class LocalSyncService {
 
     final List<EnteFile> files = result.item2;
     if (files.isNotEmpty) {
-      await FilesDB.instance.insertLocalAssets(
-        result.item1,
-        shouldAutoBackup:
-            backupPreferenceService.hasSelectedAllFoldersForBackup,
-      );
+      final ids = files.map((file) => file.localID).nonNulls;
+      for (final id in await _verifyIdentities(ids, verified, existing)) {
+        existing.remove(id);
+      }
+      final added = <EnteFile>[];
+      final changed = <EnteFile>[];
+      for (final file in files) {
+        final id = file.localID!;
+        file.mediaRevision = verified[id];
+        (existing.containsKey(id) ? changed : added).add(file);
+        existing[id] = file.mediaRevision;
+      }
+      await _db.insertLocalAssets(result.item1);
 
       _logger.info(
         "Loaded ${files.length} photos from " +
@@ -370,151 +284,71 @@ class LocalSyncService {
             " to " +
             DateTime.fromMicrosecondsSinceEpoch(toTime).toString(),
       );
-      await _trackUpdatedFiles(files, existingLocalDs);
-      final List<EnteFile> allFiles = [];
-      allFiles.addAll(files);
-      files.removeWhere((file) => existingLocalDs.contains(file.localID));
+      if (changed.isNotEmpty) await _refreshModifiedFiles(changed);
       await _db.insertMultiple(
-        files,
+        added,
         conflictAlgorithm: SqliteAsyncConflictAlgorithm.ignore,
       );
-      _logger.info('Inserted ${files.length} out of ${allFiles.length} files');
-      if (flagService.syncRecoveryDiagnostics &&
-          allFiles.length != files.length) {
-        final sampleLocalIDs = allFiles
-            .take(3)
-            .map((file) => file.localID)
-            .toList();
-        _logger.info(
-          "localSync partial materialization: "
-          "from=$fromTime to=$toTime "
-          "discovered=${allFiles.length} inserted=${files.length} "
-          "sampleLocalIDs=$sampleLocalIDs",
-        );
-      }
-      _checkAndFireLocalAssetUpdateEvent(allFiles, files);
+      _logger.info('Inserted ${added.length} out of ${files.length} files');
+      Bus.instance.fire(
+        LocalPhotosUpdatedEvent.fromImport(
+          updatedFiles: files,
+          newlyInsertedFiles: added,
+          source: "loadedPhoto",
+          hasOnlyNewFiles: changed.isEmpty,
+        ),
+      );
     }
     await _prefs.setInt(kDbUpdationTimeKey, toTime);
   }
 
-  void _checkAndFireLocalAssetUpdateEvent(
-    List<EnteFile> allFiles,
-    List<EnteFile> newlyInsertedFiles,
-  ) {
-    if (allFiles.isEmpty) return;
-    final bool discoveredNewFiles = newlyInsertedFiles.isNotEmpty;
-    if (!discoveredNewFiles) {
-      allFiles.removeWhere(originFetchTracker.isUnchangedSinceFetch);
-      if (allFiles.isEmpty) {
-        _logger.info("skipping firing LocalPhotosUpdatedEvent as no new files");
-        return;
-      }
+  Future<Set<String>> _verifyIdentities(
+    Iterable<String> ids,
+    Map<String, int> revisions,
+    Map<String, int?> existing,
+  ) async {
+    List<EnteFile>? deleted;
+    try {
+      return await OfflineFilesDB.instance.verifyIdentities(
+        ids,
+        revisions,
+        existing,
+        (replaced) async {
+          // A replaced ID may have already left the index during an unmount.
+          (deleted ??= []).addAll(
+            await _db.deleteUnSyncedLocalFiles(replaced.toList()),
+          );
+        },
+      );
+    } finally {
+      // Release the identity transaction before notifying readers, even when
+      // a later chunk failed and earlier chunks already changed the index.
+      if (deleted case final files?) await _invalidateReplacedFiles(files);
     }
+  }
 
+  Future<void> _invalidateReplacedFiles(List<EnteFile> deleted) async {
+    FileLruCache.clearAll();
+    ThumbnailInMemoryLruCache.clearAll();
+    for (final file in deleted) {
+      await deleteFileSystemEntityIfPresent(cachedThumbnailPath(file));
+    }
+    await memoriesCacheService.clearMemoriesCache();
     Bus.instance.fire(
-      _localPhotosUpdatedEvent(
-        updatedFiles: allFiles,
-        newlyInsertedFiles: newlyInsertedFiles,
-        source: "loadedPhoto",
-        hasOnlyNewFiles:
-            discoveredNewFiles && allFiles.length == newlyInsertedFiles.length,
+      LocalPhotosUpdatedEvent(
+        deleted,
+        type: EventType.deletedFromDevice,
+        source: "mediaIdentityChanged",
       ),
     );
+    Bus.instance.fire(PeopleChangedEvent());
   }
 
-  LocalPhotosUpdatedEvent _localPhotosUpdatedEvent({
-    required List<EnteFile> updatedFiles,
-    required List<EnteFile> newlyInsertedFiles,
-    required String source,
-    required bool hasOnlyNewFiles,
-  }) {
-    final sevenDaysAgo = DateTime.now()
-        .subtract(const Duration(days: 7))
-        .microsecondsSinceEpoch;
-    final hasRecentNewLocalDiscovery = newlyInsertedFiles.any(
-      (file) => (file.creationTime ?? 0) > sevenDaysAgo,
+  Future<void> _refreshModifiedFiles(List<EnteFile> files) async {
+    FileLruCache.clearAll();
+    final ids = await OfflineFilesDB.instance.getLocalIntIdsForLocalIds(
+      files.map((file) => file.localID!),
     );
-    if (hasOnlyNewFiles) {
-      return LocalPhotosAddedEvent(
-        newlyInsertedFiles,
-        source: source,
-        hasRecentNewLocalDiscovery: hasRecentNewLocalDiscovery,
-      );
-    }
-    return LocalPhotosUpdatedEvent(
-      updatedFiles,
-      source: source,
-      hasRecentNewLocalDiscovery: hasRecentNewLocalDiscovery,
-    );
-  }
-
-  Future<void> _trackUpdatedFiles(
-    List<EnteFile> files,
-    Set<String> existingLocalFileIDs,
-  ) async {
-    final List<EnteFile> updatedFiles = files
-        .where(
-          (file) =>
-              file.localID != null &&
-              existingLocalFileIDs.contains(file.localID),
-        )
-        .toList();
-
-    if (updatedFiles.isNotEmpty) {
-      final int updateCount = updatedFiles.length;
-      updatedFiles.removeWhere((file) {
-        final comparison = originFetchTracker.comparisonFor(file);
-        if (comparison == null) return false;
-
-        final title = file.title;
-        _logger.info(
-          "Origin fetch update decision for localID=${file.localID}"
-          "${title == null || title.isEmpty ? '' : ', title=$title'}, "
-          "modificationTime=${comparison.modificationTimeAtFetch} -> "
-          "${comparison.observedModificationTime}, "
-          "skipped=${comparison.shouldSkip}",
-        );
-        return comparison.shouldSkip;
-      });
-      _logger.info(
-        "track ${updatedFiles.length}/ $updateCount files due to modification change",
-      );
-      if (updatedFiles.isNotEmpty) {
-        await _db.refreshModifiedLocalFiles(updatedFiles);
-        await FileUpdationDB.instance.insertMultiple(
-          updatedFiles.map((file) => file.localID!).toList(),
-          FileUpdationDB.modificationTimeUpdated,
-        );
-      }
-    }
-  }
-
-  void _registerChangeCallback() {
-    if (_isChangeCallbackRegistered) {
-      return;
-    }
-    _isChangeCallbackRegistered = true;
-    _changeCallbackDebouncer = Debouncer(const Duration(milliseconds: 500));
-    // iOS fires this immediately after the limited-access picker closes.
-    PhotoManager.addChangeCallback((value) async {
-      _logger.info("Something changed on disk");
-      _changeCallbackDebouncer.run(() async {
-        unawaited(checkAndSync());
-      });
-    });
-    PhotoManager.startChangeNotify();
-  }
-
-  Future<void> checkAndSync() async {
-    if (_existingSync != null) {
-      await _existingSync!.future;
-    }
-    if (permissionService.hasGrantedLimitedPermissions()) {
-      unawaited(syncAll());
-    } else {
-      unawaited(
-        sync().then((value) => _refreshDeviceFolderCountAndCover().ignore()),
-      );
-    }
+    await _db.refreshModifiedLocalFiles(files, ids);
   }
 }

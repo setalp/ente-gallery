@@ -1,13 +1,8 @@
 plugins {
-    id "com.google.gms.google-services" version "4.4.4" apply false
     id "com.android.application"
     id "kotlin-android"
     id "dev.flutter.flutter-gradle-plugin"
     id 'org.jetbrains.kotlin.plugin.serialization' version '2.2.20'
-}
-
-if (file("google-services.json").exists()) {
-    apply plugin: "com.google.gms.google-services"
 }
 
 def localProperties = new Properties()
@@ -71,7 +66,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "io.ente.photos"
+        applicationId = "com.ente.gallery"
         minSdk = 26
         versionCode = flutter.versionCode
         versionName = flutter.versionName
@@ -80,7 +75,19 @@ android {
         consumerProguardFiles 'proguard-rules.pro'
         ndk {
             abiFilters.clear()
-            abiFilters "armeabi-v7a", "arm64-v8a"
+            // Respect Flutter's target for both physical devices and emulators.
+            // Direct Gradle invocations default to ARM64.
+            def platformAbis = [
+                "android-arm": "armeabi-v7a",
+                "android-arm64": "arm64-v8a",
+                "android-x64": "x86_64",
+            ]
+            def platforms = (project.findProperty("target-platform") ?: "android-arm64").split(",")
+            platforms.each { platform ->
+                def abi = platformAbis[platform]
+                if (abi == null) throw new GradleException("Unsupported Android target: $platform")
+                abiFilters.add(abi)
+            }
         }
     }
 
@@ -95,20 +102,9 @@ android {
 
     flavorDimensions "default"
     productFlavors {
-        independent {
+        gallery {
             dimension "default"
-            applicationIdSuffix ".independent"
-        }
-        dev {
-            dimension "default"
-            applicationIdSuffix ".dev"
-        }
-        playstore {
-            dimension "default"
-        }
-        fdroid {
-            dimension "default"
-            applicationIdSuffix ".fdroid"
+            applicationId "com.ente.gallery"
         }
     }
 
@@ -127,14 +123,6 @@ android {
         debug {
           applicationIdSuffix '.debug'
           versionNameSuffix "-debug"
-          ndk {
-            abiFilters "x86_64"
-          }
-          externalNativeBuild {
-            cmake {
-              arguments "-DANDROID_PACKAGE_NAME=${android.defaultConfig.applicationId}${applicationIdSuffix}"
-            }
-          }
         }
     }
 
@@ -145,13 +133,7 @@ android {
         }
     }
 
-    android.applicationVariants.all { variant ->
-        if (variant.flavorName == "fdroid") {
-            variant.outputs.all { output ->
-                output.outputFileName = "app-fdroid-release.apk"
-            }
-        }
-    }
+
 }
 
 rootProject.allprojects {

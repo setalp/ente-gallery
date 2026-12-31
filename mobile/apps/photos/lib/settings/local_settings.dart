@@ -1,5 +1,3 @@
-import "dart:io";
-
 import 'package:home_widget/home_widget.dart' as hw;
 import 'package:photos/app_mode.dart';
 import 'package:photos/core/configuration.dart';
@@ -24,7 +22,7 @@ enum WidgetHideTextFlag { memory, album, people }
 // Stored as bit positions. Append only; never reorder or remove values.
 enum LocalGalleryFlag {
   mlConsent,
-  mapEnabled,
+  reservedMapEnabled,
   // Reserved: previously getStartedBannerDismissed. Kept to preserve bit
   // positions of subsequent flags in the stored bitmap.
   reservedGetStartedBannerDismissed,
@@ -35,56 +33,45 @@ enum LocalGalleryFlag {
   localGallerySettingsBannerDismissed,
 }
 
-enum DeletePreference {
-  DeleteFromBoth("delete_from_both"),
-  DeleteFromLocalOnly("delete_from_local_only"),
-  DeleteFromRemoteOnly("delete_from_remote_only");
+enum ShareMode {
+  withoutMetadata("without_metadata"),
+  original("original");
 
-  const DeletePreference(this._serializedValue);
+  const ShareMode(this._serializedValue);
 
   final String _serializedValue;
 
-  static DeletePreference? _fromSerializedValue(String? value) {
+  static ShareMode? _fromSerializedValue(String? value) {
     return switch (value) {
-      "delete_from_both" => DeleteFromBoth,
-      "delete_from_local_only" => DeleteFromLocalOnly,
-      "delete_from_remote_only" => DeleteFromRemoteOnly,
+      "without_metadata" => withoutMetadata,
+      "original" => original,
       _ => null,
     };
   }
 }
 
 class LocalSettings {
+  static const _kShareModeDefault = "share_mode_default_v2";
   static const kCollectionSortPref = "collection_sort_pref";
   static const kGalleryGroupType = "gallery_group_type";
   static const kGalleryLayoutType = "gallery_layout_type";
   static const kPhotoGridSize = "photo_grid_size";
-  static const _kisMLLocalIndexingEnabled = "ls.ml_local_indexing";
+
   static const _kLocalGalleryMLLocalIndexingEnabled =
       "ls.offline_ml_local_indexing";
-  static const kRateUsShownCount = "rate_us_shown_count";
-  static const kEnableMultiplePart = "ls.enable_multiple_part";
   static const kCuratedMemoriesEnabled = "ls.curated_memories_enabled";
   static const kOnThisDayNotificationsEnabled =
       "ls.on_this_day_notifications_enabled";
-  static const kBirthdayNotificationsEnabled =
-      "ls.birthday_notifications_enabled";
-  static const kRateUsPromptThreshold = 2;
   static const shouldLoopVideoKey = "video.should_loop";
   static const isMutedKey = "video.is_muted";
   static const _memoriesMusicMutedKey = "memories.audio_muted";
   static const _memoriesVideoMutedKey = "memories.video_muted";
-  static const _rewindMusicMutedKey = "rewind.music_muted";
   static const _albumSlideshowDurationSecondsKey =
       "album_slideshow.duration_seconds";
   static const _albumSlideshowBlurredBackgroundKey =
       "album_slideshow.blurred_background";
   static const _albumSlideshowRandomOrderKey = "album_slideshow.random_order";
   static const onGuestViewKey = "on_guest_view";
-  static const _hasConfiguredLinksInAppPermissionKey =
-      "has_configured_links_in_app_permission";
-  static const _hideSharedItemsFromHomeGalleryTag =
-      "hide_shared_items_from_home_gallery";
   static const kCollectionViewType = "collection_view_type";
   static const kCollectionSortDirection = "collection_sort_direction";
   static const kPeopleSortKey = "people_sort_key";
@@ -94,32 +81,14 @@ class LocalSettings {
   static const kPeopleSortSimilaritySelected =
       "people_sort_similarity_selected";
   static const kShowLocalIDOverThumbnails = "show_local_id_over_thumbnails";
-  static const _kInternalUserDisabled = "ls.internal_user_disabled";
-  static const _kBGDebugNotificationsEnabled =
-      "ls.bg_debug_notifications_enabled";
-  static const _kCFUploadProxyEnabled = "ls.cf_upload_proxy_enabled";
-  static const _kSharedPhotoFeedCutoffTime = "ls.shared_photo_feed_cutoff_time";
   static const _memoryLaneSeenKey = "faces_timeline_seen_person_ids";
-  static const _kChristmasBannerEnabled = "ls.christmas_banner_enabled";
-  static const _kPetRecognitionEnabled = "ls.pet_recognition_enabled";
-  static const _kAutoMergeThresholdOverride = "ml_debug.auto_merge_threshold";
-  static const _kDefaultClusteringDistanceOverride =
-      "ml_debug.default_clustering_distance";
   static const _kRunMLDuringInteractionOverride =
       "ml_debug.run_ml_during_interaction";
   static const _kAppMode = "ls.app_mode";
-  static const _kShowLocalGalleryModeOption = "ls.show_offline_mode_option";
-  static const _kLocalGalleryOnboardingPending =
-      "ls.local_gallery_onboarding_pending";
-  static const _kDeletePreference = "delete_preference";
-  static const _kSharedPhotoLocationWarningDismissed =
-      "shared_photo_location_warning_dismissed";
   static const _kMediaManagementHintDeleteAttempts =
       "media_management_hint_delete_attempts";
   static const _kMediaManagementHintDismissedAt =
       "media_management_hint_dismissed_at";
-  static const _kIsFromLocalGalleryToEnte =
-      "ls.pending_backup_selection_from_local_import";
 
   static const _kWidgetHideTextFlags = "ls.widget_hide_text_flags";
 
@@ -127,12 +96,6 @@ class LocalSettings {
   static const _kWidgetHideTextFlagsNativeKey = "widgetHideTitleFlags";
 
   static const _kLocalGalleryFlags = "ls.offline_flags";
-  static const _kLocalGalleryMapEnabled = "ls.offline_map_enabled";
-  static const _kLocalGalleryGetStartedBannerDismissedAt =
-      "ls.offline_get_started_banner_dismissed_at";
-  static const _kLocalGalleryGetStartedBannerDismissDuration = Duration(
-    days: 7,
-  );
   static const _kCraftingMemoriesBannerDismissed =
       'is_crafting_memories_banner_dismissed';
   static const _kInitialMemoriesNotificationScheduledAt =
@@ -142,20 +105,18 @@ class LocalSettings {
 
   final SharedPreferences _prefs;
 
-  AppMode? _cachedAppMode;
-
-  // Session-only so the get-started banner waits until the next launch.
-  bool localGalleryModeEnabledThisSession = false;
-
-  // Carries first-import completion from local-gallery mode into account setup.
-  bool get isFromLocalGalleryToEnte =>
-      _prefs.getBool(_kIsFromLocalGalleryToEnte) ?? false;
-
-  Future<void> setIsFromLocalGalleryToEnte(bool value) async {
-    await _prefs.setBool(_kIsFromLocalGalleryToEnte, value);
-  }
-
   LocalSettings(this._prefs);
+
+  ShareMode? getShareModeDefault() =>
+      ShareMode._fromSerializedValue(_prefs.getString(_kShareModeDefault));
+
+  Future<void> setShareModeDefault(ShareMode? mode) async {
+    if (mode == null) {
+      await _prefs.remove(_kShareModeDefault);
+    } else {
+      await _prefs.setString(_kShareModeDefault, mode._serializedValue);
+    }
+  }
 
   bool _getFlag(LocalGalleryFlag flag) {
     final bitmap = _prefs.getInt(_kLocalGalleryFlags) ?? 0;
@@ -165,7 +126,7 @@ class LocalSettings {
   Future<void> _setFlag(LocalGalleryFlag flag, bool value) {
     var bitmap = _prefs.getInt(_kLocalGalleryFlags) ?? 0;
     if (value) {
-      bitmap |= (1 << flag.index);
+      bitmap |= 1 << flag.index;
     } else {
       bitmap &= ~(1 << flag.index);
     }
@@ -180,7 +141,7 @@ class LocalSettings {
   Future<void> setWidgetTextHidden(WidgetHideTextFlag flag, bool value) async {
     var bitmap = _prefs.getInt(_kWidgetHideTextFlags) ?? 0;
     if (value) {
-      bitmap |= (1 << flag.index);
+      bitmap |= 1 << flag.index;
     } else {
       bitmap &= ~(1 << flag.index);
     }
@@ -323,56 +284,31 @@ class LocalSettings {
     await _prefs.setInt(kPhotoGridSize, value);
   }
 
-  int getRateUsShownCount() {
-    if (_prefs.containsKey(kRateUsShownCount)) {
-      return _prefs.getInt(kRateUsShownCount)!;
-    } else {
-      return 0;
-    }
+  // The legacy name is retained for callers; this now represents the ML switch.
+  // An explicit choice wins. Preserve a declined prompt on upgrades, while
+  // untouched installations start automatically.
+  bool get localGalleryMLConsent =>
+      _prefs.getBool('ls.local_ml_enabled') ??
+      (_getFlag(LocalGalleryFlag.mlConsent) || !hasSeenMLEnablingBanner);
+
+  bool get downloadModelsOverMobileData =>
+      _prefs.getBool('ls.ml_downloads_mobile') ?? false;
+
+  Future<void> setDownloadModelsOverMobileData(bool value) async {
+    await _prefs.setBool('ls.ml_downloads_mobile', value);
   }
 
-  DateTime getInstallDateTime() {
-    if (_prefs.containsKey('ls.install_time')) {
-      return DateTime.fromMillisecondsSinceEpoch(
-        _prefs.getInt('ls.install_time')!,
-      );
-    } else {
-      final installTime = DateTime.now();
-      _prefs.setInt('ls.install_time', installTime.millisecondsSinceEpoch);
-      return installTime;
-    }
-  }
-
-  Future<void> setRateUsShownCount(int value) async {
-    await _prefs.setInt(kRateUsShownCount, value);
-  }
-
-  bool shouldPromptToRateUs() {
-    return getRateUsShownCount() < kRateUsPromptThreshold;
-  }
-
-  bool get localGalleryMLConsent => _getFlag(LocalGalleryFlag.mlConsent);
-
-  Future<void> setLocalGalleryMLConsent(bool value) =>
-      _setFlag(LocalGalleryFlag.mlConsent, value);
-
-  bool get localGalleryMapEnabled =>
-      _prefs.getBool(_kLocalGalleryMapEnabled) ?? true;
-
-  Future<void> setLocalGalleryMapEnabled(bool value) async {
-    await _prefs.setBool(_kLocalGalleryMapEnabled, value);
-    await _setFlag(LocalGalleryFlag.mapEnabled, value);
+  Future<void> setLocalGalleryMLConsent(bool value) async {
+    await _prefs.setBool('ls.local_ml_enabled', value);
+    await _setFlag(LocalGalleryFlag.mlConsent, value);
   }
 
   bool get isLocalGalleryMode => appMode == AppMode.localGallery;
 
-  String get _mlLocalIndexingKey => isLocalGalleryMode
-      ? _kLocalGalleryMLLocalIndexingEnabled
-      : _kisMLLocalIndexingEnabled;
+  String get _mlLocalIndexingKey => _kLocalGalleryMLLocalIndexingEnabled;
 
-  bool get _defaultMLLocalIndexingEnabled => isLocalGalleryMode
-      ? enoughRamForLocalGalleryLocalIndexing
-      : enoughRamForLocalIndexing;
+  bool get _defaultMLLocalIndexingEnabled =>
+      enoughRamForLocalGalleryLocalIndexing;
 
   bool get isMLLocalIndexingEnabled {
     return _prefs.getBool(_mlLocalIndexingKey) ??
@@ -381,35 +317,6 @@ class LocalSettings {
 
   bool get isSmartMemoriesEnabled =>
       _prefs.getBool(kCuratedMemoriesEnabled) ?? true;
-
-  double? get autoMergeThresholdOverride =>
-      _prefs.getDouble(_kAutoMergeThresholdOverride);
-
-  Future<void> setAutoMergeThresholdOverride(double? value) async {
-    if (value == null) {
-      await _prefs.remove(_kAutoMergeThresholdOverride);
-      return;
-    }
-    await _prefs.setDouble(_kAutoMergeThresholdOverride, value);
-  }
-
-  double? get defaultClusteringDistanceOverride =>
-      _prefs.getDouble(_kDefaultClusteringDistanceOverride);
-
-  Future<void> setDefaultClusteringDistanceOverride(double? value) async {
-    if (value == null) {
-      await _prefs.remove(_kDefaultClusteringDistanceOverride);
-      return;
-    }
-    await _prefs.setDouble(_kDefaultClusteringDistanceOverride, value);
-  }
-
-  bool get petRecognitionEnabled =>
-      _prefs.getBool(_kPetRecognitionEnabled) ?? false;
-
-  Future<void> togglePetRecognition() async {
-    await _prefs.setBool(_kPetRecognitionEnabled, !petRecognitionEnabled);
-  }
 
   bool get runMLDuringInteractionOverride =>
       _prefs.getBool(_kRunMLDuringInteractionOverride) ?? isLocalGalleryMode;
@@ -428,22 +335,6 @@ class LocalSettings {
 
   Future<bool> setOnThisDayNotificationsEnabled(bool value) async {
     await _prefs.setBool(kOnThisDayNotificationsEnabled, value);
-    return value;
-  }
-
-  bool get birthdayNotificationsEnabled =>
-      _prefs.getBool(kBirthdayNotificationsEnabled) ?? true;
-
-  Future<bool> setBirthdayNotificationsEnabled(bool value) async {
-    await _prefs.setBool(kBirthdayNotificationsEnabled, value);
-    return value;
-  }
-
-  bool get userEnabledMultiplePart =>
-      _prefs.getBool(kEnableMultiplePart) ?? true;
-
-  Future<bool> setUserEnabledMultiplePart(bool value) async {
-    await _prefs.setBool(kEnableMultiplePart, value);
     return value;
   }
 
@@ -479,14 +370,6 @@ class LocalSettings {
     await _prefs.setStringList(_memoryLaneSeenKey, seenIds);
   }
 
-  //#region todo:(NG) remove this section, only needed for internal testing to see
-  // if the OS stops the app during indexing
-  bool get remoteFetchEnabled => _prefs.getBool("remoteFetchEnabled") ?? true;
-  Future<void> toggleRemoteFetch() async {
-    await _prefs.setBool("remoteFetchEnabled", !remoteFetchEnabled);
-  }
-  //#endregion
-
   Future<void> setShouldLoopVideo(bool value) async {
     await _prefs.setBool(shouldLoopVideoKey, value);
   }
@@ -519,14 +402,6 @@ class LocalSettings {
     return _prefs.getBool(_memoriesVideoMutedKey) ?? false;
   }
 
-  Future<void> setRewindMusicMuted(bool value) async {
-    await _prefs.setBool(_rewindMusicMutedKey, value);
-  }
-
-  bool isRewindMusicMuted() {
-    return _prefs.getBool(_rewindMusicMutedKey) ?? false;
-  }
-
   int get albumSlideshowDurationSeconds =>
       _prefs.getInt(_albumSlideshowDurationSecondsKey) ?? 5;
 
@@ -556,122 +431,17 @@ class LocalSettings {
     return _prefs.getBool(onGuestViewKey) ?? false;
   }
 
-  Future<void> setConfiguredLinksInAppPermissions(bool value) async {
-    await _prefs.setBool(_hasConfiguredLinksInAppPermissionKey, value);
-  }
-
-  bool hasConfiguredInAppLinkPermissions() {
-    final result = _prefs.getBool(_hasConfiguredLinksInAppPermissionKey);
-    return result ?? false;
-  }
-
-  Future<void> setHideSharedItemsFromHomeGallery(bool value) async {
-    await _prefs.setBool(_hideSharedItemsFromHomeGalleryTag, value);
-  }
-
-  bool get hideSharedItemsFromHomeGallery =>
-      _prefs.getBool(_hideSharedItemsFromHomeGalleryTag) ?? false;
-
   bool get showLocalIDOverThumbnails =>
       _prefs.getBool(kShowLocalIDOverThumbnails) ?? false;
 
-  Future<void> setShowLocalIDOverThumbnails(bool value) async {
-    await _prefs.setBool(kShowLocalIDOverThumbnails, value);
-  }
-
-  bool get isInternalUserDisabled =>
-      _prefs.getBool(_kInternalUserDisabled) ?? false;
-
-  Future<void> setInternalUserDisabled(bool value) async {
-    await _prefs.setBool(_kInternalUserDisabled, value);
-  }
-
-  bool get isBGDebugNotificationsEnabled =>
-      _prefs.getBool(_kBGDebugNotificationsEnabled) ??
-      (Platform.isAndroid ? false : true);
-
-  Future<void> setBGDebugNotificationsEnabled(bool value) async {
-    await _prefs.setBool(_kBGDebugNotificationsEnabled, value);
-  }
-
-  bool? get cfUploadProxyEnabled => _prefs.getBool(_kCFUploadProxyEnabled);
-
-  Future<void> setCFUploadProxyEnabled(bool value) async {
-    await _prefs.setBool(_kCFUploadProxyEnabled, value);
-  }
-
-  int getOrCreateSharedPhotoFeedCutoffTime() {
-    final existingCutoff = _prefs.getInt(_kSharedPhotoFeedCutoffTime);
-    if (existingCutoff != null) {
-      return existingCutoff;
-    }
-
-    // files.added_time is stored in microseconds since epoch.
-    final cutoff = DateTime.now().microsecondsSinceEpoch;
-    _prefs.setInt(_kSharedPhotoFeedCutoffTime, cutoff).ignore();
-    return cutoff;
-  }
-
-  bool get isChristmasBannerEnabled =>
-      _prefs.getBool(_kChristmasBannerEnabled) ?? true;
-
-  Future<void> setChristmasBannerEnabled(bool value) async {
-    await _prefs.setBool(_kChristmasBannerEnabled, value);
-  }
-
-  AppMode get appMode {
-    if (_cachedAppMode != null) return _cachedAppMode!;
-
-    final savedIndex = _prefs.getInt(_kAppMode);
-    if (savedIndex != null &&
-        savedIndex >= 0 &&
-        savedIndex < AppMode.values.length) {
-      _cachedAppMode = AppMode.values[savedIndex];
-      return _cachedAppMode!;
-    }
-
-    _cachedAppMode = AppMode.enteGallery;
-    return _cachedAppMode!;
-  }
+  // The gallery never enters account mode, including with preferences left
+  // behind by an earlier development build.
+  AppMode get appMode => AppMode.localGallery;
 
   bool get isAppModeSet => _prefs.containsKey(_kAppMode);
 
   Future<void> setAppMode(AppMode mode) async {
-    await _prefs.setInt(_kAppMode, mode.index);
-    _cachedAppMode = mode;
-  }
-
-  bool get showLocalGalleryModeOption =>
-      _prefs.getBool(_kShowLocalGalleryModeOption) ?? true;
-
-  Future<void> setShowLocalGalleryModeOption(bool value) async {
-    await _prefs.setBool(_kShowLocalGalleryModeOption, value);
-  }
-
-  bool get isLocalGalleryOnboardingPending =>
-      _prefs.getBool(_kLocalGalleryOnboardingPending) ?? false;
-
-  Future<void> setLocalGalleryOnboardingPending(bool value) async {
-    await _prefs.setBool(_kLocalGalleryOnboardingPending, value);
-  }
-
-  bool get isLocalGalleryGetStartedBannerDismissed {
-    final dismissedAtMs =
-        _prefs.getInt(_kLocalGalleryGetStartedBannerDismissedAt) ?? 0;
-    if (dismissedAtMs == 0) return false;
-    final elapsed = DateTime.now().millisecondsSinceEpoch - dismissedAtMs;
-    return elapsed >= 0 &&
-        elapsed < _kLocalGalleryGetStartedBannerDismissDuration.inMilliseconds;
-  }
-
-  Future<void> setLocalGalleryGetStartedBannerDismissed(bool value) {
-    if (value) {
-      return _prefs.setInt(
-        _kLocalGalleryGetStartedBannerDismissedAt,
-        DateTime.now().millisecondsSinceEpoch,
-      );
-    }
-    return _prefs.remove(_kLocalGalleryGetStartedBannerDismissedAt);
+    await _prefs.setInt(_kAppMode, AppMode.localGallery.index);
   }
 
   bool get isMLProgressBannerDismissed =>
@@ -679,24 +449,6 @@ class LocalSettings {
 
   Future<void> setMLProgressBannerDismissed(bool value) =>
       _setFlag(LocalGalleryFlag.mlProgressBannerDismissed, value);
-
-  bool get isLocalGalleryFacesBannerDismissed =>
-      _getFlag(LocalGalleryFlag.facesBannerDismissed);
-
-  Future<void> setLocalGalleryFacesBannerDismissed(bool value) =>
-      _setFlag(LocalGalleryFlag.facesBannerDismissed, value);
-
-  bool get isLocalGalleryNameFaceBannerDismissed =>
-      _getFlag(LocalGalleryFlag.nameFaceBannerDismissed);
-
-  Future<void> setLocalGalleryNameFaceBannerDismissed(bool value) =>
-      _setFlag(LocalGalleryFlag.nameFaceBannerDismissed, value);
-
-  bool get isLocalGallerySettingsBannerDismissed =>
-      _getFlag(LocalGalleryFlag.localGallerySettingsBannerDismissed);
-
-  Future<void> setLocalGallerySettingsBannerDismissed(bool value) =>
-      _setFlag(LocalGalleryFlag.localGallerySettingsBannerDismissed, value);
 
   int get _mediaManagementHintDeleteAttempts =>
       _prefs.getInt(_kMediaManagementHintDeleteAttempts) ?? 0;
@@ -730,30 +482,6 @@ class LocalSettings {
       _kMediaManagementHintDismissedAt,
       DateTime.now().millisecondsSinceEpoch,
     );
-  }
-
-  bool get isSharedPhotoLocationWarningDismissed =>
-      _prefs.getBool(_kSharedPhotoLocationWarningDismissed) ?? false;
-
-  Future<void> dismissSharedPhotoLocationWarning() async {
-    await _prefs.setBool(_kSharedPhotoLocationWarningDismissed, true);
-  }
-
-  DeletePreference? getDeletePreference() {
-    if (!_prefs.containsKey(_kDeletePreference)) {
-      return null;
-    }
-    return DeletePreference._fromSerializedValue(
-      _prefs.getString(_kDeletePreference),
-    );
-  }
-
-  Future<void> setDeletePreference(DeletePreference? preference) async {
-    if (preference == null) {
-      await _prefs.remove(_kDeletePreference);
-    } else {
-      await _prefs.setString(_kDeletePreference, preference._serializedValue);
-    }
   }
 
   Future<void> setCraftingMemoriesBannerDismissed() async {

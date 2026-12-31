@@ -2,7 +2,6 @@ import "dart:async";
 import 'dart:io';
 
 import 'package:adaptive_theme/adaptive_theme.dart';
-import "package:ente_pure_utils/ente_pure_utils.dart";
 import "package:ente_strings/ente_strings.dart";
 import 'package:flutter/material.dart';
 import 'package:flutter_easyloading/flutter_easyloading.dart';
@@ -13,16 +12,15 @@ import 'package:media_extension/media_extension_action_types.dart';
 import "package:photos/core/event_bus.dart";
 import 'package:photos/ente_theme_data.dart';
 import "package:photos/events/memories_changed_event.dart";
-import "package:photos/events/people_changed_event.dart";
 import "package:photos/locale.dart";
 import "package:photos/service_locator.dart";
 import 'package:photos/services/app_lifecycle_service.dart';
 import "package:photos/services/app_navigation_service.dart";
 import "package:photos/services/home_widget_service.dart";
+import "package:photos/services/machine_learning/face_ml/face_clustering/graph_face_clustering.dart";
 import "package:photos/services/machine_learning/ml_run_control.dart";
 import "package:photos/services/machine_learning/ml_service.dart";
 import "package:photos/services/memory_home_widget_service.dart";
-import "package:photos/services/people_home_widget_service.dart";
 import 'package:photos/services/sync/sync_service.dart';
 import "package:photos/ui/picker/external_media_picker_page.dart";
 import 'package:photos/ui/tabs/home_widget.dart';
@@ -55,12 +53,13 @@ class _EnteAppState extends State<EnteApp> with WidgetsBindingObserver {
   late Locale? locale;
   late StreamSubscription<MemoriesChangedEvent> _memoriesChangedSubscription;
   final _logger = Logger("EnteAppState");
-  late StreamSubscription<PeopleChangedEvent> _peopleChangedSubscription;
-  late Debouncer _changeCallbackDebouncer;
   StreamSubscription<MediaExtentionAction>? _intentActionSubscription;
   StreamSubscription<Uri?>? _widgetClickedSubscription;
   bool _didInitWidgetLaunchHandling = false;
   bool _wasPaused = false;
+  late final _handoff = BackgroundCacheHandoff(
+    _reloadCachesUpdatedInBackground,
+  );
   late Future<Widget> _initialAndroidHome;
   bool get _isPickerLaunch =>
       widget.initialMediaExtensionAction?.action == IntentAction.pick;
@@ -88,6 +87,7 @@ class _EnteAppState extends State<EnteApp> with WidgetsBindingObserver {
     setupSubscription();
     if (!_isPickerLaunch) {
       memoriesCacheService.onAppOpened();
+      if (Platform.isAndroid) unawaited(_resume(startup: true));
     }
   }
 
@@ -97,15 +97,6 @@ class _EnteAppState extends State<EnteApp> with WidgetsBindingObserver {
         .listen((event) async {
           await MemoryHomeWidgetService.instance.memoryChanged();
         });
-    _changeCallbackDebouncer = Debouncer(const Duration(milliseconds: 1500));
-    _peopleChangedSubscription = Bus.instance.on<PeopleChangedEvent>().listen((
-      event,
-    ) async {
-      _changeCallbackDebouncer.run(() async {
-        unawaited(PeopleHomeWidgetService.instance.checkPeopleChanged());
-        unawaited(smartAlbumsService.syncSmartAlbums());
-      });
-    });
   }
 
   @override
@@ -257,10 +248,9 @@ class _EnteAppState extends State<EnteApp> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _handoff.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _memoriesChangedSubscription.cancel();
-    _peopleChangedSubscription.cancel();
-    _changeCallbackDebouncer.cancelDebounceTimer();
     _intentActionSubscription?.cancel();
     _widgetClickedSubscription?.cancel();
     super.dispose();
@@ -270,7 +260,6 @@ class _EnteAppState extends State<EnteApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final String stateChangeReason = 'app -> $state';
     if (state == AppLifecycleState.resumed) {
-      final lastAppOpenTime = AppLifecycleService.instance.getLastAppOpenTime();
       AppLifecycleService.instance.onAppInForeground(
         stateChangeReason + ': sync now',
       );
@@ -279,10 +268,10 @@ class _EnteAppState extends State<EnteApp> with WidgetsBindingObserver {
       }
       if (_wasPaused) {
         _wasPaused = false;
-        unawaited(_reloadCachesUpdatedInBackground(lastAppOpenTime));
-        memoriesCacheService.onAppOpened();
+        unawaited(_resume());
+      } else {
+        SyncService.instance.sync().ignore();
       }
-      SyncService.instance.sync();
       unawaited(BackgroundTasks.configure().catchError((Object _) {}));
       if (Platform.isIOS) {
         MLService.instance.triggerML();
@@ -291,6 +280,7 @@ class _EnteAppState extends State<EnteApp> with WidgetsBindingObserver {
       AppLifecycleService.instance.onAppInBackground(stateChangeReason);
       if (state == AppLifecycleState.paused) {
         _wasPaused = true;
+        _handoff.cancel();
       }
       if (Platform.isIOS && state == AppLifecycleState.paused) {
         MLService.instance.stopActiveRun(MlStopReason.appPaused);
@@ -298,24 +288,23 @@ class _EnteAppState extends State<EnteApp> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _reloadCachesUpdatedInBackground(
-    int lastAppOpenTimeInMicroseconds,
-  ) async {
-    await ServiceLocator.instance.prefs.reload();
-    unawaited(rewindService.refresh());
+  Future<void> _resume({bool startup = false}) => _handoff.resume(
+    observeWorker: Platform.isAndroid,
+    onInitialRefresh: () {
+      if (!startup && AppLifecycleService.instance.isForeground) {
+        memoriesCacheService.onAppOpened();
+        SyncService.instance.sync().ignore();
+      }
+    },
+  );
 
-    final futures = <Future<void>>[];
-    if (magicCacheService.lastMagicCacheUpdateTimeInMicroseconds >
-        lastAppOpenTimeInMicroseconds) {
-      futures.add(magicCacheService.refreshCache());
-    }
-    if (memoriesCacheService.lastMemoriesCacheUpdateTime >
-        lastAppOpenTimeInMicroseconds) {
-      futures.add(memoriesCacheService.refreshCache());
-    }
-    if (futures.isEmpty) {
-      return;
-    }
-    await Future.wait(futures);
+  Future<void> _reloadCachesUpdatedInBackground(int since) async {
+    await SyncService.instance.refreshBackgroundChanges();
+    GraphFaceClustering.refreshCoversIfChangedSince(since);
+    await Future.wait([
+      if (magicCacheService.changedSince(since))
+        magicCacheService.refreshCache(),
+      memoriesCacheService.refreshCache(since: since),
+    ]);
   }
 }

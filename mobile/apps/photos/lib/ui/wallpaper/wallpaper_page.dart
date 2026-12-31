@@ -8,11 +8,13 @@ import 'package:ente_strings/ente_strings.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:logging/logging.dart';
+import "package:photos/core/network/gallery_network_policy.dart";
 import 'package:photos/ente_theme_data.dart';
 import 'package:photos/locale.dart';
 import 'package:photos/ui/wallpaper/wallpaper_crop.dart';
 
 Future<void> runWallpaperApp() async {
+  GalleryHttpOverrides.install();
   WidgetsFlutterBinding.ensureInitialized();
   ComponentTheme.configure(app: ComponentApp.photos);
   final theme = await AdaptiveTheme.getThemeMode();

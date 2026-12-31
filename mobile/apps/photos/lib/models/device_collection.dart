@@ -1,30 +1,32 @@
+import 'package:ente_photos_platform/ente_photos_platform.dart';
 import 'package:photos/models/file/file.dart';
-import 'package:photos/models/upload_strategy.dart';
 
 class DeviceCollection {
+  final MediaFolder? folder;
   final String id;
   final String name;
   final int count;
-  final bool shouldBackup;
   final int modifiedAt;
-  UploadStrategy uploadStrategy;
-  final String? coverId;
-  int? collectionID;
   EnteFile? thumbnail;
-
-  bool hasCollectionID() {
-    return collectionID != null && collectionID! != -1;
-  }
 
   DeviceCollection(
     this.id,
     this.name, {
-    this.coverId,
+    this.folder,
     this.count = 0,
-    this.collectionID,
     this.modifiedAt = 0,
     this.thumbnail,
-    this.uploadStrategy = UploadStrategy.ifMissing,
-    this.shouldBackup = false,
   });
+
+  factory DeviceCollection.fromFolder(MediaFolder folder) => DeviceCollection(
+    folder.id,
+    folder.name,
+    folder: folder,
+    count: folder.count,
+    modifiedAt: folder.modifiedAt,
+  );
+
+  bool matchesQuery(String query) =>
+      name.toLowerCase().contains(query) ||
+      (folder?.path.toLowerCase().contains(query) ?? false);
 }

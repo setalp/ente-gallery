@@ -7,20 +7,15 @@ import "package:ente_pure_utils/ente_pure_utils.dart";
 import "package:ente_strings/ente_strings.dart";
 import "package:ente_ui/components/loading_widget.dart";
 import "package:flutter/material.dart";
-import "package:photos/events/event.dart";
+import "package:photos/events/local_photos_updated_event.dart";
 import "package:photos/models/local_entity_data.dart";
-import "package:photos/models/search/album_search_result.dart";
+import "package:photos/models/location_tag/location_tag.dart";
 import "package:photos/models/search/generic_search_result.dart";
-import "package:photos/models/search/hierarchical/location_filter.dart";
-import "package:photos/models/search/hierarchical/magic_filter.dart";
 import "package:photos/models/search/recent_searches.dart";
 import "package:photos/models/search/search_constants.dart";
 import "package:photos/models/search/search_result.dart";
 import "package:photos/models/search/search_types.dart";
-import "package:photos/services/collections_service.dart";
-import "package:photos/states/location_screen_state.dart";
 import "package:photos/ui/components/thumbnail_list_item.dart";
-import "package:photos/ui/viewer/gallery/collection_page.dart";
 import "package:photos/ui/viewer/gallery/gallery_app_bar_actions.dart";
 import "package:photos/ui/viewer/location/location_screen.dart";
 import "package:photos/ui/viewer/search/result/magic_result_screen.dart";
@@ -48,6 +43,10 @@ class _SearchSectionAllPageState extends State<SearchSectionAllPage> {
 
   late Future<List<SearchResult>> sectionData;
   final streamSubscriptions = <StreamSubscription>[];
+  final _locationRefresh = Debouncer(
+    const Duration(seconds: 3),
+    executionInterval: const Duration(seconds: 12),
+  );
   final _searchController = TextEditingController();
   final _searchFocusNode = FocusNode();
   String _searchQuery = "";
@@ -66,13 +65,20 @@ class _SearchSectionAllPageState extends State<SearchSectionAllPage> {
       _focusSearchField();
     }
 
-    final streamsToListenTo = widget.sectionType.viewAllUpdateEvents();
-    for (Stream<Event> stream in streamsToListenTo) {
+    Future<void> refresh() async {
+      setState(() {
+        sectionData = widget.sectionType.getData(context);
+      });
+    }
+
+    for (final stream in widget.sectionType.viewAllUpdateEvents()) {
       streamSubscriptions.add(
-        stream.listen((event) async {
-          setState(() {
-            sectionData = widget.sectionType.getData(context);
-          });
+        stream.listen((event) {
+          if (event is LocalPhotosUpdatedEvent) {
+            _locationRefresh.run(refresh);
+          } else {
+            unawaited(refresh());
+          }
         }),
       );
     }
@@ -126,6 +132,7 @@ class _SearchSectionAllPageState extends State<SearchSectionAllPage> {
     for (var subscriptions in streamSubscriptions) {
       subscriptions.cancel();
     }
+    _locationRefresh.cancelDebounce();
     _searchController.dispose();
     _searchFocusNode.dispose();
     super.dispose();
@@ -135,7 +142,6 @@ class _SearchSectionAllPageState extends State<SearchSectionAllPage> {
   Widget build(BuildContext context) {
     const horizontalEdgePadding = 16.0;
     const minimumBottomClearance = 72.0;
-    final cacheExtent = widget.sectionType == SectionType.album ? 400.0 : null;
     final bottomContentPadding = math.max(
       20 + MediaQuery.viewPaddingOf(context).bottom,
       minimumBottomClearance,
@@ -152,7 +158,7 @@ class _SearchSectionAllPageState extends State<SearchSectionAllPage> {
                 child: Center(child: EnteLoadingWidget()),
               ),
             );
-            return _buildScaffoldBody(slivers, cacheExtent);
+            return _buildScaffoldBody(slivers);
           }
 
           final sectionResults = [...snapshot.data!];
@@ -183,10 +189,11 @@ class _SearchSectionAllPageState extends State<SearchSectionAllPage> {
                 ),
               ),
             );
-            return _buildScaffoldBody(slivers, cacheExtent);
+            return _buildScaffoldBody(slivers);
           }
 
-          final showCTA = widget.sectionType.isCTAVisible && !_isSearching;
+          final showCTA =
+              widget.sectionType == SectionType.location && !_isSearching;
           final totalItems = filteredResults.length + (showCTA ? 1 : 0);
           if (totalItems > 0) {
             slivers.add(
@@ -206,30 +213,10 @@ class _SearchSectionAllPageState extends State<SearchSectionAllPage> {
                     }
                     final itemIndex = index ~/ 2;
                     if (showCTA && itemIndex == 0) {
-                      return SearchableItemPlaceholder(widget.sectionType);
+                      return const SearchableItemPlaceholder();
                     }
                     final adjustedIndex = showCTA ? itemIndex - 1 : itemIndex;
                     final result = filteredResults[adjustedIndex];
-                    if (result is AlbumSearchResult) {
-                      return SearchableItemWidget(
-                        result,
-                        resultCount: CollectionsService.instance.getFileCount(
-                          result.collectionWithThumbnail.collection,
-                        ),
-                        onResultTap: () {
-                          RecentSearches().add(result.name());
-                          routeToPage(
-                            context,
-                            CollectionPage(
-                              result.collectionWithThumbnail,
-                              tagPrefix: "searchable_item" + result.heroTag(),
-                            ),
-                            useFadeTransition: true,
-                          );
-                        },
-                      );
-                    }
-
                     if (widget.sectionType == SectionType.magic &&
                         result is GenericSearchResult) {
                       return SearchableItemWidget(
@@ -245,33 +232,22 @@ class _SearchSectionAllPageState extends State<SearchSectionAllPage> {
                                   result.params["enableGrouping"]! as bool,
                               fileIdToPosMap:
                                   result.params["fileIdToPosMap"]
-                                      as Map<int, int>,
+                                      as Map<String, int>,
                               heroTag: "searchable_item" + result.heroTag(),
-                              magicFilter:
-                                  result.getHierarchicalSearchFilter()
-                                      as MagicFilter,
                             ),
                             useFadeTransition: true,
                           );
                         },
                       );
                     } else if (result is GenericSearchResult) {
-                      final filter = result.getHierarchicalSearchFilter();
-                      final locationID = result.params[kLocationParamID];
-                      if (filter is LocationFilter && locationID is String) {
+                      final location = result.params[kLocationParam];
+                      if (location is LocalEntity<LocationTag>) {
                         final tagPrefix = "searchable_item" + result.heroTag();
                         return SearchableItemWidget(
                           result,
                           onResultTap: () => routeToPage(
                             context,
-                            LocationScreenStateProvider(
-                              LocalEntity(filter.locationTag, locationID),
-                              LocationScreen(
-                                initialFiles: result.resultFiles(),
-                                coverHeroTag: tagPrefix,
-                                tagPrefix: tagPrefix,
-                              ),
-                            ),
+                            LocationScreen(location, coverHeroTag: tagPrefix),
                             useFadeTransition: true,
                           ),
                         );
@@ -289,17 +265,16 @@ class _SearchSectionAllPageState extends State<SearchSectionAllPage> {
               ),
             );
           }
-          return _buildScaffoldBody(slivers, cacheExtent);
+          return _buildScaffoldBody(slivers);
         },
       ),
     );
   }
 
-  Widget _buildScaffoldBody(List<Widget> slivers, double? cacheExtent) {
+  Widget _buildScaffoldBody(List<Widget> slivers) {
     return AppBarComponent(
       title: widget.sectionType.sectionTitle(context),
       physics: const BouncingScrollPhysics(),
-      cacheExtent: cacheExtent,
       titleBuilder: _buildTitle,
       titleBuilderHeight: _searchTitleHeight,
       slivers: slivers,

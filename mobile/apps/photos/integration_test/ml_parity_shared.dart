@@ -4,11 +4,12 @@ import "dart:io";
 import "package:crypto/crypto.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:integration_test/integration_test.dart";
-import "package:package_info_plus/package_info_plus.dart";
 import "package:path_provider/path_provider.dart";
 import "package:photos/core/configuration.dart";
-import "package:photos/core/network/network.dart";
+import "package:photos/main.dart" as app show isProcessBg;
 import "package:photos/service_locator.dart";
+import "package:photos/services/machine_learning/face_ml/face_detection/detection.dart";
+import "package:photos/services/machine_learning/ml_model_download_service.dart";
 import "package:photos/services/machine_learning/ml_result.dart";
 import "package:photos/src/rust/api/ml_indexing_api.dart" as rust_ml;
 import "package:photos/src/rust/frb_generated.dart" show EntePhotosRust;
@@ -55,6 +56,9 @@ void runMLParityIntegrationTest({required String expectedPlatform}) {
     "ML parity runner ($expectedPlatform)",
     timeout: const Timeout(Duration(minutes: 45)),
     (tester) async {
+      final background = app.isProcessBg;
+      app.isProcessBg = false;
+      addTearDown(() => app.isProcessBg = background);
       await tester.runAsync(() async {
         _validatePlatform(expectedPlatform);
         final manifestItems = _loadManifestItems();
@@ -93,16 +97,20 @@ void runMLParityIntegrationTest({required String expectedPlatform}) {
               loadedModels: loadedModels,
             );
             stopwatch.stop();
-            results.add(
-              _toParityResult(
-                fileID: item.fileID,
-                mlResult: mlResult,
-                expectedPlatform: expectedPlatform,
-                runtime: runtime,
-                models: loadedModels.modelMetadata,
-                totalMS: stopwatch.elapsedMilliseconds,
-              ),
-            );
+            try {
+              results.add(
+                _toParityResult(
+                  fileID: item.fileID,
+                  mlResult: mlResult,
+                  expectedPlatform: expectedPlatform,
+                  runtime: runtime,
+                  models: loadedModels.modelMetadata,
+                  totalMS: stopwatch.elapsedMilliseconds,
+                ),
+              );
+            } finally {
+              mlResult.analysis.dispose();
+            }
           } catch (error, stackTrace) {
             stopwatch.stop();
             final stackLines = stackTrace.toString().split("\n");
@@ -122,6 +130,8 @@ void runMLParityIntegrationTest({required String expectedPlatform}) {
         };
 
         binding.reportData = {_parityReportDataKey: jsonEncode(outputPayload)};
+        expect(errors, isEmpty);
+        expect(results, hasLength(manifestItems.length));
       });
     },
   );
@@ -139,7 +149,7 @@ void _validatePlatform(String expectedPlatform) {
 List<_ManifestItem> _loadManifestItems() {
   if (_manifestB64.isEmpty) {
     throw StateError(
-      "Missing ML_PARITY_MANIFEST_B64 dart define; run via infra/ml/test/run_ml_parity_tests.sh",
+      "Pass --dart-define=ML_PARITY_MANIFEST_B64=<base64 manifest>",
     );
   }
   final manifestBytes = base64Decode(_manifestB64);
@@ -195,13 +205,14 @@ Future<_LoadedModels> _downloadModels(List<_ModelSpec> modelSpecs) async {
   await _ensureModelNetworkContext();
 
   final modelMetadata = <String, String>{};
-  final assetsDir = "${(await getApplicationSupportDirectory()).path}/assets";
   await EntePhotosRust.init();
+  final models = MLModelDownloadService.instance;
+  await models.ensureModelsDownloaded(onlyIndexingModels: true);
+  final assetsDir = await models.getAssetsDirectory();
   await rust_ml.initMlRuntime(
     assetsDir: assetsDir,
     runFaces: true,
     runClip: true,
-    runPets: false,
   );
 
   for (final modelSpec in modelSpecs) {
@@ -230,15 +241,7 @@ Future<void> _ensureModelNetworkContext() async {
   }
 
   final prefs = await SharedPreferences.getInstance();
-  final packageInfo = await PackageInfo.fromPlatform();
-  await NetworkClient.instance.init(packageInfo, prefs);
-  ServiceLocator.instance.init(
-    prefs,
-    NetworkClient.instance.enteDio,
-    NetworkClient.instance.getDio(),
-    NetworkClient.instance.downloadDio,
-    packageInfo,
-  );
+  ServiceLocator.instance.init(prefs);
   await Configuration.instance.init(prefs);
   _modelNetworkContextInitialized = true;
 }
@@ -332,6 +335,9 @@ Future<String> _downloadFixture({
       url: item.sourceURL,
       outputPath: outputPath,
     );
+    if (await fixtureFile.length() == 0) {
+      throw StateError("Empty fixture for ${item.fileID}");
+    }
     if (expectedSHA256 == null) {
       return fixtureFile;
     }
@@ -427,7 +433,6 @@ Future<MLResult> _analyzeImage({
     imagePath: filePath,
     runFaces: true,
     runClip: true,
-    runPets: false,
     assetsDir: loadedModels.assetsDir,
     enableWebGpu: false,
   );
@@ -441,20 +446,32 @@ Map<String, dynamic> _toParityResult({
   required Map<String, String> models,
   required int totalMS,
 }) {
-  final clip = mlResult.clip;
-  if (clip == null) {
+  final clip = mlResult.analysis.clip();
+  if (clip == null || clip.isEmpty) {
     throw StateError("Missing CLIP result for $fileID");
   }
 
-  final faces = (mlResult.faces ?? const <FaceResult>[])
+  final detections = mlResult.analysis.faces();
+  if (detections == null) {
+    throw StateError("Missing face analysis for $fileID");
+  }
+  final faces = detections
       .map((face) {
-        final box = face.detection.box;
+        if (face.embedding.isEmpty) {
+          throw StateError("Missing face embedding for $fileID");
+        }
+        final detection = FaceDetectionRelative(
+          score: face.detection.score,
+          box: face.detection.boxXyxy,
+          allKeypoints: face.detection.allKeypoints,
+        );
+        final box = detection.box;
         return {
           "box": [box[0], box[1], box[2] - box[0], box[3] - box[1]],
-          "landmarks": face.detection.allKeypoints
+          "landmarks": detection.allKeypoints
               .map((point) => [point[0], point[1]])
               .toList(growable: false),
-          "score": face.detection.score,
+          "score": detection.score,
           "embedding": List<double>.from(face.embedding, growable: false),
         };
       })
@@ -462,7 +479,7 @@ Map<String, dynamic> _toParityResult({
 
   return {
     "file_id": fileID,
-    "clip": {"embedding": List<double>.from(clip.embedding, growable: false)},
+    "clip": {"embedding": List<double>.from(clip, growable: false)},
     "faces": faces,
     "runner_metadata": {
       "platform": expectedPlatform,

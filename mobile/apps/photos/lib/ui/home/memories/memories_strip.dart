@@ -6,12 +6,6 @@ import "package:collection/collection.dart";
 import 'package:flutter/material.dart';
 import "package:flutter_animate/flutter_animate.dart";
 import "package:photos/core/event_bus.dart";
-import "package:photos/db/files_db.dart";
-import "package:photos/db/ml/db.dart";
-import "package:photos/db/offline_files_db.dart";
-import "package:photos/events/collection_updated_event.dart";
-import "package:photos/events/diff_sync_complete_event.dart";
-import "package:photos/events/files_updated_event.dart";
 import "package:photos/events/local_photos_updated_event.dart";
 import "package:photos/events/memories_changed_event.dart";
 import "package:photos/events/memories_setting_changed.dart";
@@ -23,8 +17,6 @@ import "package:photos/models/memories/special_memory.dart";
 import "package:photos/models/memory_lane/memory_lane_models.dart";
 import "package:photos/models/ml/face/person.dart";
 import "package:photos/service_locator.dart";
-import "package:photos/services/collections_service.dart";
-import "package:photos/services/machine_learning/face_ml/person/person_service.dart";
 import "package:photos/services/memory_lane/memory_lane_cache_service.dart";
 import "package:photos/services/memory_lane/memory_lane_service.dart";
 import "package:photos/ui/home/memories/all_memories_page.dart";
@@ -33,10 +25,7 @@ import 'package:photos/ui/home/memories/memory_card.dart';
 import "package:photos/ui/home/memories/memory_card_constants.dart";
 import "package:photos/ui/home/memories/memory_cover_util.dart";
 import "package:photos/ui/home/memories/memory_lane_card.dart";
-import "package:photos/ui/home/memories/memory_video_prefetcher.dart";
 import "package:photos/ui/home/memories/specials/special_memory_card.dart";
-import "package:photos/ui/rewind/entry/rewind_entry.dart";
-import "package:photos/ui/rewind/entry/rewind_memory_tile.dart";
 
 class MemoryCardWrapper {
   final String id;
@@ -60,42 +49,38 @@ class _MemoriesStripWidgetState extends State<MemoriesStripWidget> {
   late StreamSubscription<PeopleChangedEvent> _peopleChangedSubscription;
   late StreamSubscription<LocalPhotosUpdatedEvent>
   _localPhotosUpdatedSubscription;
-  late StreamSubscription<CollectionUpdatedEvent>
-  _collectionUpdatedSubscription;
-  late StreamSubscription<DiffSyncCompleteEvent> _diffSyncCompleteSubscription;
   late double _cardWidth;
 
   // Delay cover warming past startup; generations invalidate stale work.
   Timer? _warmTimer;
   int _warmGeneration = 0;
   int _fetchMemoriesGeneration = 0;
+  int _memoryLaneGeneration = 0;
   String? _lastWarmSignature;
   MemoryLanePersonTimeline? _memoryLane;
   MemoryLaneSchedule? _memoryLaneSchedule;
   Uint8List? _oldestMemoryLaneFace;
   Uint8List? _newestMemoryLaneFace;
   PersonEntity? _memoryLanePerson;
-  final _videoPrefetcher = MemoryVideoPrefetcher();
   final _scrollController = ScrollController();
   bool _shouldShowCraftingMemories = false;
   List<SmartMemory> _memories = [];
-  final _emptyMemoriesLoaded = Completer<void>();
-  late final Future<void> _cardDataLoaded;
+  bool _memoriesLoaded = false;
 
   @override
   void initState() {
     super.initState();
-    _cardDataLoaded = Future.wait<void>([
-      Future.any<void>([
-        Future.wait<void>([_fetchMemories(), _fetchMemoryLane()]),
-        _emptyMemoriesLoaded.future,
-      ]),
-      _fetchCraftingMemoriesShouldShow(),
-    ]);
+    // The regular strip must not wait for ML-dependent memory-lane work.
+    unawaited(_fetchMemories());
+    _fetchMemoryLane().ignore();
+    unawaited(_fetchCraftingMemoriesShouldShow().catchError((Object _) {}));
 
     _memoriesSettingSubscription = Bus.instance
         .on<MemoriesSettingChanged>()
-        .listen((_) => _fetchMemories());
+        .listen((_) {
+          _reloadMemoryLane();
+          unawaited(_fetchMemories());
+        });
     _memoriesChangedSubscription = Bus.instance
         .on<MemoriesChangedEvent>()
         .listen((_) => _fetchMemories());
@@ -106,21 +91,16 @@ class _MemoriesStripWidgetState extends State<MemoriesStripWidget> {
         .on<MLConsentChangedEvent>()
         .listen(_onMLConsentChanged);
     _peopleChangedSubscription = Bus.instance.on<PeopleChangedEvent>().listen(
-      _onPeopleChanged,
+      (_) => _reloadMemoryLane(),
     );
     _localPhotosUpdatedSubscription = Bus.instance
         .on<LocalPhotosUpdatedEvent>()
-        .listen(_onLocalPhotosUpdated);
-    _collectionUpdatedSubscription = Bus.instance
-        .on<CollectionUpdatedEvent>()
-        .listen(_onCollectionUpdated);
-    _diffSyncCompleteSubscription = Bus.instance
-        .on<DiffSyncCompleteEvent>()
-        .listen((_) => _hideMemoryLaneIfFilesMissingOrHidden());
+        .listen((event) {
+          if (event.affectsSemanticResults) _reloadMemoryLane();
+        });
     MemoryLaneService.instance.readyPersonIds.addListener(
       _onMemoryLaneReadyTimelinesChanged,
     );
-    rewindService.changes.addListener(_onRewindChanged);
   }
 
   @override
@@ -131,15 +111,11 @@ class _MemoriesStripWidgetState extends State<MemoriesStripWidget> {
     _mlConsentChangedSubscription.cancel();
     _peopleChangedSubscription.cancel();
     _localPhotosUpdatedSubscription.cancel();
-    _collectionUpdatedSubscription.cancel();
-    _diffSyncCompleteSubscription.cancel();
     _warmTimer?.cancel();
-    _videoPrefetcher.dispose();
     _scrollController.dispose();
     MemoryLaneService.instance.readyPersonIds.removeListener(
       _onMemoryLaneReadyTimelinesChanged,
     );
-    rewindService.changes.removeListener(_onRewindChanged);
     super.dispose();
   }
 
@@ -165,18 +141,16 @@ class _MemoriesStripWidgetState extends State<MemoriesStripWidget> {
       _cancelPendingWarm();
       return const SizedBox.shrink();
     }
-    return FutureBuilder(
-      future: _cardDataLoaded,
-      builder: (context, snapshot) {
+    return Builder(
+      builder: (context) {
         final cardHeight = _cardWidth / kMemoryCardAspectRatio;
-        if (snapshot.connectionState != ConnectionState.done) {
+        if (!_memoriesLoaded) {
           return SizedBox(height: cardHeight + 24);
         }
-        final rewind = RewindEntry.current();
-        if (_memories.isEmpty && rewind == null) {
+        if (_memories.isEmpty && _memoryLane == null) {
           return const SizedBox.shrink();
         }
-        final cards = _buildCards(_memories, cardHeight, rewind);
+        final cards = _buildCards(_memories, cardHeight);
         return Padding(
           padding: const EdgeInsets.only(top: 12, bottom: 10),
           child: SizedBox(
@@ -220,10 +194,10 @@ class _MemoriesStripWidgetState extends State<MemoriesStripWidget> {
   List<MemoryCardWrapper> _buildCards(
     List<SmartMemory> memories,
     double cardHeight,
-    RewindEntry? rewind,
   ) {
     final memoryLane = _memoryLane;
     final memoryLanePerson = _memoryLanePerson;
+    final schedule = _memoryLaneSchedule;
     final oldestMemoryLaneFace = _oldestMemoryLaneFace;
     final newestMemoryLaneFace = _newestMemoryLaneFace;
     final hasMemoryLane =
@@ -233,7 +207,7 @@ class _MemoriesStripWidgetState extends State<MemoriesStripWidget> {
         oldestMemoryLaneFace != null &&
         newestMemoryLaneFace != null;
     final hasSeenMemoryLane =
-        hasMemoryLane && _memoryLaneSchedule?.lastCompletelySeenAt != null;
+        hasMemoryLane && schedule?.lastCompletelySeenAt != null;
     final hasContent = memories.isNotEmpty || memoryLane != null;
     final cardBuilders = <MemoryCardWrapper Function(VoidCallback onTap)>[
       if (hasMemoryLane)
@@ -277,26 +251,16 @@ class _MemoriesStripWidgetState extends State<MemoriesStripWidget> {
               memoryLane: hasMemoryLane ? memoryLane : null,
               memoryLanePerson: hasMemoryLane ? memoryLanePerson : null,
               isFromMemoriesStrip: true,
-              isMemoryLaneSeen: hasSeenMemoryLane,
+              memoryLaneSchedule: hasMemoryLane ? schedule : null,
               initialPageIndex: entry.$1,
             );
-            if (!mounted) return;
-            final schedule = await MemoryLaneCacheService.instance
-                .getCurrentMemoriesStripSchedule();
-            if (!mounted) return;
-            setState(() {
-              _memoryLaneSchedule =
-                  schedule?.personID == _memoryLane?.personId &&
-                      schedule?.isCluster == _memoryLane?.isCluster
-                  ? schedule
-                  : null;
-            });
+            if (mounted && hasMemoryLane) _fetchMemoryLane().ignore();
           }),
         )
         .toList();
     final memoryLaneCard = hasMemoryLane ? cards.first : null;
     final memoryLaneIndex = getMemoryLaneInsertionIndex(memories);
-    final strip = [
+    return [
       if (_shouldShowCraftingMemories && hasContent)
         MemoryCardWrapper(
           id: "craftingMemories",
@@ -318,36 +282,11 @@ class _MemoriesStripWidgetState extends State<MemoriesStripWidget> {
       ...cards.skip((hasMemoryLane ? 1 : 0) + memoryLaneIndex),
       if (memoryLaneCard != null && hasSeenMemoryLane) memoryLaneCard,
     ];
-    if (rewind != null) {
-      final unseenIds = {
-        for (final memory in memories)
-          if (!memory.memories.every((item) => item.isSeen())) memory.id,
-        if (memoryLaneCard != null && !hasSeenMemoryLane) memoryLaneCard.id,
-      };
-      strip.insert(
-        rewind.dismissed
-            ? strip.lastIndexWhere((card) => unseenIds.contains(card.id)) + 1
-            : 0,
-        MemoryCardWrapper(
-          id: "rewind",
-          widget: () => RewindMemoryTile(
-            entry: rewind,
-            size: Size(_cardWidth, cardHeight),
-            onTap: () => rewind.open(context),
-            onDismiss: rewind.dismissed ? null : rewind.dismiss,
-          ),
-        ),
-      );
-    }
-    return strip;
-  }
-
-  void _onRewindChanged() {
-    if (mounted) setState(() {});
   }
 
   Future<void> _fetchCraftingMemoriesShouldShow() async {
-    _shouldShowCraftingMemories = await CraftingMemoriesCardWidget.shouldShow();
+    final show = await CraftingMemoriesCardWidget.shouldShow();
+    if (mounted) setState(() => _shouldShowCraftingMemories = show);
   }
 
   Future<void> _fetchMemories() async {
@@ -362,21 +301,25 @@ class _MemoriesStripWidgetState extends State<MemoriesStripWidget> {
       }
       if (memories.isEmpty || !memoriesCacheService.showAnyMemories) {
         _cancelPendingWarm();
-        setState(() => _memories = []);
-        if (!_emptyMemoriesLoaded.isCompleted) {
-          _emptyMemoriesLoaded.complete();
-        }
+        setState(() {
+          _memories = [];
+          _memoriesLoaded = true;
+        });
+
         return;
       }
       _scheduleWarmCovers(memories);
-      setState(() => _memories = memories);
+      setState(() {
+        _memories = memories;
+        _memoriesLoaded = true;
+      });
     } catch (_) {
       if (mounted && fetchGeneration == _fetchMemoriesGeneration) {
         _cancelPendingWarm();
-        setState(() => _memories = []);
-        if (!_emptyMemoriesLoaded.isCompleted) {
-          _emptyMemoriesLoaded.complete();
-        }
+        setState(() {
+          _memories = [];
+          _memoriesLoaded = true;
+        });
       }
     }
   }
@@ -391,14 +334,6 @@ class _MemoriesStripWidgetState extends State<MemoriesStripWidget> {
     _warmTimer = Timer(const Duration(seconds: 5), () {
       if (!mounted || gen != _warmGeneration) return;
       final itemLists = memories.map((e) => e.memories).toList(growable: false);
-      _videoPrefetcher.prefetchFiles(
-        itemLists
-            .take(kMemoryCoverWarmCap)
-            .where((items) => items.isNotEmpty)
-            .map((items) => items[getNextMemoryIndex(items)].file),
-        stillActive: () => mounted && gen == _warmGeneration,
-        replacePending: true,
-      );
       unawaited(
         warmMemoryCovers(
           itemLists,
@@ -429,39 +364,55 @@ class _MemoriesStripWidgetState extends State<MemoriesStripWidget> {
     _warmTimer = null;
     _warmGeneration++;
     _lastWarmSignature = null;
-    _videoPrefetcher.clearPending();
   }
 
   Future<void> _fetchMemoryLane() async {
+    final generation = ++_memoryLaneGeneration;
+    if (!hasGrantedMLConsent || !memoriesCacheService.showAnyMemories) return;
+    PersonEntity? person;
+    late final MemoryLaneSchedule schedule;
     final timeline = await MemoryLaneService.instance
-        .getScheduledMemoriesStripTimeline();
+        .getScheduledMemoriesStripTimeline(
+          onVerified: (subject, slot) {
+            person = subject;
+            schedule = slot;
+          },
+        );
+    if (!mounted || generation != _memoryLaneGeneration) return;
     if (timeline == null) {
+      _hideMemoryLane();
+      return;
+    }
+    if (identical(timeline, _memoryLane)) {
+      setState(() {
+        _memoryLaneSchedule = schedule;
+        _memoryLanePerson = person;
+      });
       return;
     }
     final faceCrops = await MemoryLaneService.instance
         .getOldestAndNewestFaceCrops(timeline);
-    PersonEntity? person;
-    if (!timeline.isCluster) {
-      person = await PersonService.instance.getPerson(timeline.personId);
-    }
-    if (!mounted || faceCrops == null || !hasGrantedMLConsent) {
+    if (faceCrops == null ||
+        !await MemoryLaneCacheService.instance.isCurrentSchedule(
+          schedule,
+          timeline,
+        ) ||
+        !mounted ||
+        generation != _memoryLaneGeneration ||
+        !hasGrantedMLConsent) {
       return;
     }
-    final schedule = await MemoryLaneCacheService.instance
-        .getCurrentMemoriesStripSchedule();
-    if (!mounted || !hasGrantedMLConsent) return;
-    _memoryLaneSchedule =
-        schedule?.personID == timeline.personId &&
-            schedule?.isCluster == timeline.isCluster
-        ? schedule
-        : null;
+    _memoryLaneSchedule = schedule;
     _memoryLane = timeline;
     _oldestMemoryLaneFace = faceCrops.oldest;
     _newestMemoryLaneFace = faceCrops.newest;
     _memoryLanePerson = person;
+    setState(() {});
   }
 
   void _hideMemoryLane() {
+    _memoryLaneGeneration++;
+    if (_memoryLane == null) return;
     setState(() {
       _memoryLane = null;
       _memoryLaneSchedule = null;
@@ -472,179 +423,37 @@ class _MemoriesStripWidgetState extends State<MemoriesStripWidget> {
   }
 
   void _onMLConsentChanged(MLConsentChangedEvent event) {
-    if (event.enabled || !mounted) {
-      return;
-    }
-    _hideMemoryLane();
-  }
-
-  Future<void> _onPeopleChanged(PeopleChangedEvent event) async {
-    final memoryLane = _memoryLane;
-    if (!mounted ||
-        memoryLane == null ||
-        event.type == PeopleEventType.syncDone) {
-      return;
-    }
-    if (event.persons == null && (event.person?.data.isIgnored ?? false)) {
-      // MemoryLaneService invalidates these timelines and updates readyPersonIds.
-      return;
-    }
-    var shouldHide = false;
-    var memoryLanePerson = _memoryLanePerson;
-    if (memoryLane.isCluster) {
-      if (!isLocalGalleryMode) {
-        final assignedClusterIDs = <String>{
-          ...?event.newClusterIDs,
-          ...?event.person?.data.assigned.map((cluster) => cluster.id),
-          ...?event.persons
-              ?.expand((person) => person.data.assigned)
-              .map((cluster) => cluster.id),
-          if (event.type == PeopleEventType.addedClusterToPerson) event.source,
-        };
-        shouldHide = assignedClusterIDs.contains(memoryLane.personId);
-      }
+    if (!mounted) return;
+    if (event.enabled) {
+      _fetchMemoryLane().ignore();
     } else {
-      final person = await PersonService.instance.getPerson(
-        memoryLane.personId,
-      );
-      shouldHide =
-          person == null ||
-          person.data.isIgnored ||
-          person.data.hideFromMemories;
-      memoryLanePerson = person;
+      _hideMemoryLane();
     }
-    if (!shouldHide) {
-      final mlDataDB = isLocalGalleryMode
-          ? MLDataDB.localGalleryInstance
-          : MLDataDB.instance;
-      final faceIDs = memoryLane.isCluster
-          ? (await mlDataDB.getFaceIDsForCluster(memoryLane.personId)).toSet()
-          : await mlDataDB.getFaceIDsForPerson(memoryLane.personId);
-      shouldHide = memoryLane.entries.any(
-        (entry) => !faceIDs.contains(entry.faceId),
-      );
-    }
-    if (!mounted || _memoryLane != memoryLane) {
-      return;
-    }
-    if (!shouldHide) {
-      if (_memoryLanePerson != memoryLanePerson) {
-        setState(() {
-          _memoryLanePerson = memoryLanePerson;
-        });
-      }
-      return;
-    }
-    _hideMemoryLane();
   }
 
-  Future<void> _onLocalPhotosUpdated(LocalPhotosUpdatedEvent event) async {
-    final memoryLane = _memoryLane;
-    if (!mounted || memoryLane == null) {
-      return;
-    }
-    if (event.type != EventType.hide &&
-        event.type != EventType.deletedFromEverywhere &&
-        event.type !=
-            (isLocalGalleryMode
-                ? EventType.deletedFromDevice
-                : EventType.deletedFromRemote)) {
-      return;
-    }
-    if (event.type != EventType.hide) {
-      if (event.type != EventType.deletedFromRemote ||
-          event.source != "syncDeleteFromRemote") {
-        await _hideMemoryLaneIfFilesMissingOrHidden();
-      }
-      return;
-    }
-    final Set<int> updatedFileIds;
-    if (isLocalGalleryMode) {
-      final localIds = event.updatedFiles
-          .map((file) => file.localID)
-          .whereType<String>()
-          .where((id) => id.isNotEmpty);
-      updatedFileIds = (await OfflineFilesDB.instance.getLocalIntIdsForLocalIds(
-        localIds,
-      )).values.toSet();
-    } else {
-      updatedFileIds = event.updatedFiles
-          .map((file) => file.uploadedFileID)
-          .whereType<int>()
-          .toSet();
-    }
-    if (!mounted ||
-        _memoryLane != memoryLane ||
-        !memoryLane.entries.any(
-          (entry) => updatedFileIds.contains(entry.fileId),
-        )) {
-      return;
-    }
+  void _reloadMemoryLane() {
+    if (!mounted) return;
+    // Discard both a displayed card and any in-flight cover before a re-read.
     _hideMemoryLane();
+    _fetchMemoryLane().ignore();
   }
 
-  // TODO: Recompute the timeline instead of hiding the card.
-  Future<void> _onCollectionUpdated(CollectionUpdatedEvent event) async {
-    final memoryLane = _memoryLane;
-    if (!mounted || memoryLane == null || isLocalGalleryMode) {
-      return;
-    }
-    if (event.type == EventType.hide && event.collectionID != null) {
-      final filesByCollection = await FilesDB.instance
-          .getAllFilesGroupByCollectionID(
-            memoryLane.entries.map((entry) => entry.fileId).toList(),
-          );
-      if (!mounted || _memoryLane != memoryLane) {
+  Future<void> _onMemoryLaneReadyTimelinesChanged() async {
+    if (!mounted || !hasGrantedMLConsent) return;
+    final ready = MemoryLaneService.instance.readyPersonIds.value;
+    final timeline = _memoryLane;
+    if (timeline != null) {
+      final generation = _memoryLaneGeneration;
+      if (ready.contains(timeline.personId) &&
+          await MemoryLaneCacheService.instance.isCurrentSchedule(
+            _memoryLaneSchedule!,
+            timeline,
+          )) {
         return;
       }
-      if (filesByCollection.containsKey(event.collectionID)) {
-        _hideMemoryLane();
-      }
-    } else if (event.type == EventType.deletedFromRemote &&
-        event.updatedFiles.isEmpty) {
-      await _hideMemoryLaneIfFilesMissingOrHidden();
+      if (!mounted || generation != _memoryLaneGeneration) return;
+      _hideMemoryLane();
     }
-  }
-
-  Future<void> _hideMemoryLaneIfFilesMissingOrHidden() async {
-    final memoryLane = _memoryLane;
-    if (!mounted || memoryLane == null) {
-      return;
-    }
-    final files = await MemoryLaneService.instance.getTimelineFiles(
-      memoryLane.entries.map((entry) => entry.fileId),
-    );
-    var shouldHide = memoryLane.entries.any(
-      (entry) => !files.containsKey(entry.fileId),
-    );
-    if (!shouldHide && !isLocalGalleryMode) {
-      final hiddenCollectionIds = CollectionsService.instance
-          .getHiddenCollectionIds();
-      if (hiddenCollectionIds.isNotEmpty) {
-        final filesByCollection = await FilesDB.instance
-            .getAllFilesGroupByCollectionID(
-              memoryLane.entries.map((entry) => entry.fileId).toList(),
-            );
-        shouldHide = filesByCollection.keys.any(hiddenCollectionIds.contains);
-      }
-    }
-    if (!mounted || _memoryLane != memoryLane || !shouldHide) {
-      return;
-    }
-    _hideMemoryLane();
-  }
-
-  void _onMemoryLaneReadyTimelinesChanged() {
-    final memoryLane = _memoryLane;
-    if (memoryLane == null ||
-        MemoryLaneService.instance.readyPersonIds.value.contains(
-          memoryLane.personId,
-        )) {
-      return;
-    }
-    if (!mounted) {
-      return;
-    }
-    _hideMemoryLane();
+    if (ready.isNotEmpty) _fetchMemoryLane().ignore();
   }
 }

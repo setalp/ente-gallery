@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::ops::RangeInclusive;
 
 use super::helpers::{MAX_SQL_BIND_PARAMS_PER_QUERY, bind_placeholders, pair};
 use crate::db::{self, Row, params_from_iter};
@@ -116,24 +115,6 @@ impl MlDb {
                 read_clip_row,
             ),
         }
-    }
-
-    pub(crate) fn get_clip_rows_in_range(
-        &self,
-        file_ids: RangeInclusive<i64>,
-        limit: NonZeroUsize,
-    ) -> Result<Vec<ClipRow>> {
-        self.read_all(
-            r#"
-            SELECT file_id, embedding
-            FROM clip
-            WHERE file_id BETWEEN ? AND ?
-            ORDER BY file_id DESC
-            LIMIT ?
-            "#,
-            (file_ids.start(), file_ids.end(), limit.get() as i64),
-            read_clip_row,
-        )
     }
 }
 

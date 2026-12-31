@@ -1,33 +1,20 @@
-import "package:flutter/foundation.dart";
-
-const Object _personDataUnchanged = Object();
-
 class PersonEntity {
   final String remoteID;
   final PersonData data;
   PersonEntity(this.remoteID, this.data);
-
-  PersonEntity copyWith({String? remoteID, PersonData? data}) {
-    return PersonEntity(remoteID ?? this.remoteID, data ?? this.data);
-  }
 }
 
-class ClusterInfo {
-  final String id;
-  final Set<String> faces;
-  ClusterInfo({required this.id, required this.faces});
-
-  Map<String, dynamic> toJson() => {'id': id, 'faces': faces.toList()};
-
-  factory ClusterInfo.fromJson(Map<String, dynamic> json) {
-    return ClusterInfo(
-      id: json['id'] as String,
-      faces: (json['faces'] as List<dynamic>).map((e) => e as String).toSet(),
-    );
-  }
-}
+// Persist a split's destination so a retry uses the same cluster. A null
+// source resets the person, a source without a destination rejects a group or face.
+typedef PendingPersonEdit = ({
+  String? source,
+  String? faceID,
+  String? destination,
+});
 
 class PersonData {
+  static const unchanged = Object();
+
   final String name;
 
   // Use isIgnored; it also handles legacy hidden names.
@@ -36,120 +23,90 @@ class PersonData {
   final bool hideFromMemories;
 
   String? avatarFaceID;
-  List<ClusterInfo> assigned;
+  List<String> assigned;
   List<String> rejectedFaceIDs;
   List<int> manuallyAssigned;
+
+  PendingPersonEdit? pendingEdit;
 
   // Formatted as yyyy-MM-dd.
   final String? birthDate;
 
-  // Look up the current email by userID; this value can be stale.
-  final String? email;
-  final int? userID;
+  final bool isMe;
 
-  bool hasAvatar() => avatarFaceID != null;
+  bool get canShowInMemories => !isIgnored && !hideFromMemories;
 
   bool get isIgnored =>
       (isHidden || name.isEmpty || name == '(hidden)' || name == '(ignored)');
 
   PersonData({
     required this.name,
-    List<ClusterInfo>? assigned,
+    List<String>? assigned,
     List<String>? rejectedFaceIDs,
     List<int>? manuallyAssigned,
     this.avatarFaceID,
+    this.pendingEdit,
     this.isHidden = false,
     this.isPinned = false,
     this.hideFromMemories = false,
     this.birthDate,
-    this.email,
-    this.userID,
-  }) : assigned = assigned ?? <ClusterInfo>[],
+    this.isMe = false,
+  }) : assigned = assigned ?? <String>[],
        rejectedFaceIDs = rejectedFaceIDs ?? <String>[],
        manuallyAssigned = manuallyAssigned ?? <int>[];
   PersonData copyWith({
     String? name,
-    List<ClusterInfo>? assigned,
+    List<String>? assigned,
     String? avatarFaceId,
     bool? isHidden,
     bool? isPinned,
     bool? hideFromMemories,
-    Object? birthDate = _personDataUnchanged,
-    Object? email = _personDataUnchanged,
-    Object? userID = _personDataUnchanged,
-    List<String>? rejectedFaceIDs,
+    Object? birthDate = unchanged,
+    bool? isMe,
     List<int>? manuallyAssigned,
   }) {
     return PersonData(
       name: name ?? this.name,
       assigned: assigned ?? this.assigned,
       avatarFaceID: avatarFaceId ?? avatarFaceID,
+      pendingEdit: pendingEdit,
       isHidden: isHidden ?? this.isHidden,
       isPinned: isPinned ?? this.isPinned,
       hideFromMemories: hideFromMemories ?? this.hideFromMemories,
-      birthDate: identical(birthDate, _personDataUnchanged)
+      birthDate: identical(birthDate, unchanged)
           ? this.birthDate
           : birthDate as String?,
-      email: identical(email, _personDataUnchanged)
-          ? this.email
-          : email as String?,
-      userID: identical(userID, _personDataUnchanged)
-          ? this.userID
-          : userID as int?,
-      rejectedFaceIDs:
-          rejectedFaceIDs ?? List<String>.from(this.rejectedFaceIDs),
+      isMe: isMe ?? this.isMe,
+      rejectedFaceIDs: List.of(rejectedFaceIDs),
       manuallyAssigned:
           manuallyAssigned ?? List<int>.from(this.manuallyAssigned),
     );
   }
 
-  void logStats() {
-    if (kDebugMode == false) return;
-    final StringBuffer sb = StringBuffer();
-    sb.writeln('Person: $name');
-    int assignedCount = 0;
-    for (final a in assigned) {
-      assignedCount += a.faces.length;
-    }
-    sb.writeln('Assigned: ${assigned.length} withFaces $assignedCount');
-    sb.writeln('Rejected faceIDs: ${rejectedFaceIDs.length}');
-    sb.writeln('Manual fileIDs: ${manuallyAssigned.length}');
-    for (var cluster in assigned) {
-      sb.writeln('Cluster: ${cluster.id} - ${cluster.faces.length}');
-    }
-    debugPrint(sb.toString());
-  }
-
   Map<String, dynamic> toJson() => {
     'name': name,
-    'assigned': assigned.map((e) => e.toJson()).toList(),
+    'assigned': assigned,
     'rejectedFaceIDs': rejectedFaceIDs,
+    if (pendingEdit case final pending?)
+      'pendingEdit': [pending.source, pending.faceID, pending.destination],
     'avatarFaceID': avatarFaceID,
     'isHidden': isHidden,
     'isPinned': isPinned,
     'hideFromMemories': hideFromMemories,
     'birthDate': birthDate,
-    'email': email,
-    'userID': userID,
+    'isMe': isMe,
     'manuallyAssigned': manuallyAssigned,
   };
 
   factory PersonData.fromJson(Map<String, dynamic> json) {
-    final assigned =
-        (json['assigned'] == null ||
-            json['assigned'].length == 0 ||
-            json['assigned'] is! Iterable)
-        ? <ClusterInfo>[]
-        : List<ClusterInfo>.from(
-            json['assigned']
-                .where((x) => x is Map<String, dynamic>)
-                .map((x) => ClusterInfo.fromJson(x as Map<String, dynamic>)),
-          );
-
-    final List<String> rejectedFaceIDs =
-        (json['rejectedFaceIDs'] == null || json['rejectedFaceIDs'].length == 0)
-        ? <String>[]
-        : List<String>.from(json['rejectedFaceIDs']);
+    // Older rows also stored a copy of the faces belonging to each cluster.
+    final assigned = <String>[
+      for (final group in json['assigned'] ?? const [])
+        if (group is String)
+          group
+        else if (group case {'id': final String id})
+          id,
+    ];
     final manualAssignmentData = json['manuallyAssigned'];
     final manuallyAssigned = manualAssignmentData is Iterable
         ? List<int>.from(
@@ -162,15 +119,28 @@ class PersonData {
     return PersonData(
       name: (json['name'] as String?) ?? '',
       assigned: assigned,
-      rejectedFaceIDs: rejectedFaceIDs,
+      rejectedFaceIDs: List<String>.from(json['rejectedFaceIDs'] ?? const []),
+      pendingEdit: switch (json['pendingEdit'] ?? json['pendingRemoval']) {
+        [
+          final String? source,
+          final String? faceID,
+          final String? destination,
+        ] =>
+          (source: source, faceID: faceID, destination: destination),
+        [final String source, final String? faceID] => (
+          source: source,
+          faceID: faceID,
+          destination: null,
+        ),
+        _ => null,
+      },
       manuallyAssigned: manuallyAssigned,
       avatarFaceID: json['avatarFaceID'] as String?,
       isHidden: json['isHidden'] as bool? ?? false,
       isPinned: json['isPinned'] as bool? ?? false,
       hideFromMemories: json['hideFromMemories'] as bool? ?? false,
       birthDate: json['birthDate'] as String?,
-      userID: json['userID'] as int?,
-      email: json['email'] as String?,
+      isMe: json['isMe'] as bool? ?? false,
     );
   }
 }

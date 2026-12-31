@@ -7,45 +7,41 @@ import "package:ente_pure_utils/ente_pure_utils.dart";
 import "package:flutter/foundation.dart";
 import "package:logging/logging.dart";
 import "package:photos/core/event_bus.dart";
-import "package:photos/db/files_db.dart";
-import "package:photos/db/ml/base.dart";
 import "package:photos/db/ml/db.dart";
 import "package:photos/db/offline_files_db.dart";
+import "package:photos/events/files_updated_event.dart";
+import "package:photos/events/local_photos_updated_event.dart";
 import "package:photos/events/ml_consent_changed_event.dart";
 import "package:photos/events/people_changed_event.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/file/file_type.dart";
+import "package:photos/models/file/local_date_time.dart";
 import "package:photos/models/memory_lane/memory_lane_models.dart";
 import "package:photos/models/ml/face/face_with_embedding.dart";
 import "package:photos/models/ml/face/person.dart";
 import "package:photos/service_locator.dart";
+import "package:photos/services/machine_learning/face_ml/face_clustering/graph_face_clustering.dart";
 import "package:photos/services/machine_learning/face_ml/person/person_service.dart";
 import "package:photos/services/machine_learning/ml_result.dart";
+import "package:photos/services/memories/memory_sources.dart"
+    show getVisibleMemoryFiles;
 import "package:photos/services/memory_lane/memory_lane_cache_service.dart";
-import "package:photos/services/search_service.dart";
 import "package:photos/utils/face/face_thumbnail_cache.dart";
 
 class MemoryLaneService {
-  MemoryLaneService._internal() {
-    __isFeatureEnabled = hasGrantedMLConsent;
-  }
+  MemoryLaneService._internal();
 
   static final MemoryLaneService instance = MemoryLaneService._internal();
 
   static const _minimumYears = 2;
   static const _minimumFacesPerYear = 4;
   static const _recomputeCooldown = Duration(hours: 2);
-  static const _timelineLogicVersion = 4;
+  static const _timelineLogicVersion = 5;
   static const _minimumFaceSidePixels = 128;
-  static const _startupBackfillDelay = Duration(seconds: 15);
-  static const _startupBackfillBatchSize = 200;
 
   final Logger _logger = Logger("MemoryLaneService");
   final MemoryLaneCacheService _cacheService = MemoryLaneCacheService.instance;
-  IMLDataDB<int> get _mlDataDB =>
-      isLocalGalleryMode ? MLDataDB.localGalleryInstance : MLDataDB.instance;
-  final FilesDB _filesDB = FilesDB.instance;
-  final OfflineFilesDB _offlineFilesDB = OfflineFilesDB.instance;
+  MLDataDB get _mlDataDB => MLDataDB.localGalleryInstance;
   final TaskQueue<_TimelineRequest, void> _precomputeQueue = TaskQueue(
     maxConcurrentTasks: 1,
     taskTimeout: const Duration(minutes: 5),
@@ -61,18 +57,31 @@ class MemoryLaneService {
     {},
   );
 
-  final Map<String, int> _lastForcedComputeMicros = {};
   final Map<String, _TimelineRequest> _pendingRequests = {};
   final Set<String> _cropReadinessInFlight = {};
+  MemoryLanePersonTimeline? _failedRepair;
+  final _backfillDebouncer = Debouncer(
+    const Duration(seconds: 15),
+    executionInterval: const Duration(seconds: 15),
+    leading: true,
+  );
+  final _fileRefresh = Debouncer(
+    const Duration(milliseconds: 250),
+    executionInterval: const Duration(seconds: 2),
+    leading: true,
+  );
+  final _changedDates = <String>{};
+  int _fileVersion = 0;
+  int _rosterVersion = 0;
+  (int, int) get _revision => (_rosterVersion, _fileVersion);
+  int _lastFullScan = 0;
+  bool _forceFullScan = false;
+  int _pendingCountChecks = 1;
   Set<String> _topNClusters = {};
 
-  bool __isFeatureEnabled = false;
-  // TODO: this should be removed, but flagService does not fire MLConsentChangedEvent on remote flags sync
-  bool get isFeatureEnabled =>
-      hasGrantedMLConsent && __isFeatureEnabled && flagService.facesTimeline;
+  bool get isFeatureEnabled => hasGrantedMLConsent;
   bool _initialized = false;
-
-  Timer? _startupBackfillTimer;
+  bool _hasRoster = false;
 
   Future<void> init() async {
     if (_initialized) {
@@ -81,10 +90,31 @@ class MemoryLaneService {
     try {
       await _cacheService.init();
       await _cacheService.ensureComputeLogVersion(_timelineLogicVersion);
-      await _refreshReadyPersonIds();
       Bus.instance.on<PeopleChangedEvent>().listen(_handlePeopleChange);
-      Bus.instance.on<MLConsentChangedEvent>().listen(_handleMlConsentChange);
-      _scheduleStartupBackfill();
+      Bus.instance.on<LocalPhotosUpdatedEvent>().listen((event) {
+        if (event.affectsSemanticResults && isFeatureEnabled) {
+          _changedDates.addAll(event.changedDateIDs);
+          _fileVersion++;
+          // The initial scan includes these changes once the roster is known.
+          if (_hasRoster) _fileRefresh.run(_refreshReadyPersonIds);
+        }
+      });
+      Bus.instance.on<MLConsentChangedEvent>().listen((event) {
+        _rosterVersion++;
+        if (!event.enabled) {
+          _hasRoster = false;
+          _failedRepair = null;
+          _changedDates.clear();
+          if (readyPersonIds.value.isNotEmpty) readyPersonIds.value = {};
+          for (final id in _pendingRequests.keys.toList()) {
+            _cancelRequest(id);
+          }
+        }
+        _backfillDebouncer.cancelDebounce();
+        _fileRefresh.cancelDebounce();
+        _pendingCountChecks++;
+        if (event.enabled) unawaited(_queueFullRecompute());
+      });
       _initialized = true;
       await _queueFullRecompute();
     } catch (e, s) {
@@ -92,73 +122,95 @@ class MemoryLaneService {
     }
   }
 
-  void _handleMlConsentChange(MLConsentChangedEvent event) {
-    if (event.enabled) {
-      return;
-    }
-    __isFeatureEnabled = false;
-    _startupBackfillTimer?.cancel();
-    _startupBackfillTimer = null;
-  }
-
   Future<void> _queueFullRecompute({bool force = false}) async {
     if (!isFeatureEnabled) {
       return;
     }
-    final List<PersonEntity> persons = [];
-    if (!isLocalGalleryMode) {
-      if (!PersonService.isInitialized) {
-        _logger.warning("Full recompute skipped: PersonService unavailable");
+    // A targeted edit can supersede this snapshot without replacing the
+    // scan. Keep its outstanding work until one full pass succeeds.
+    _forceFullScan |= force;
+    final scan = ++_lastFullScan;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final version = ++_rosterVersion;
+      await _scanRoster(version, force: _forceFullScan);
+      if (scan != _lastFullScan || !isFeatureEnabled) return;
+      if (version == _rosterVersion) {
+        _forceFullScan = false;
         return;
       }
-      persons.addAll(await PersonService.instance.getPersons());
     }
-    final assigned = <String>{};
-    for (final person in persons) {
-      for (final cluster in person.data.assigned) {
-        assigned.add(cluster.id);
-      }
-    }
+    _backfillDebouncer.run(_queueFullRecompute);
+  }
+
+  Future<void> _scanRoster(int version, {required bool force}) async {
+    final pending = _pendingCountChecks;
+    final checkCounts = pending > 0 && !force;
+    final persons = PersonService.isInitialized
+        ? await PersonService.instance.getPersons()
+        : const <PersonEntity>[];
+    final assigned = <String>{
+      for (final person in persons) ...person.data.assigned,
+    };
+    final cache = await _cacheService.getCache();
+    Set<String> clusters;
     try {
-      _topNClusters = await _mlDataDB.getClustersForMemoryLane(assigned);
+      clusters = await _mlDataDB.getClustersForMemoryLane(assigned);
     } catch (e, s) {
       _logger.severe("getClustersForMemoryLane failed:", e, s);
-      final cache = await _cacheService.getCache();
-      _topNClusters = cache.timelines.entries
+      clusters = cache.timelines.entries
           .where(
-            (entry) =>
-                entry.value.isCluster &&
-                !assigned.contains(entry.value.personId),
+            (entry) => entry.value.isCluster && !assigned.contains(entry.key),
           )
           .map((entry) => entry.key)
           .toSet();
     }
-    try {
-      await _scheduleTimelinesForMemoriesStrip(persons);
-    } catch (e, s) {
-      _logger.severe("_scheduleTimelinesForMemoriesStrip failed:", e, s);
-    }
-    if (!isLocalGalleryMode) {
-      for (final person in persons) {
-        if (person.data.isIgnored) {
-          await _invalidateTimeline(person.remoteID);
-          continue;
-        }
-        schedulePersonRecompute(person.remoteID, force: force);
+    // A manual assignment can absorb a cluster while the scan is running.
+    if (version != _rosterVersion) return;
+    _topNClusters = clusters;
+    _hasRoster = true;
+    await _refreshReadyPersonIds(roster: persons);
+    if (version != _rosterVersion) return;
+
+    // Incremental joins report absorbed groups, not the receiving person.
+    // Check all named groups in one read before bypassing the cooldown.
+    final now = DateTime.now().microsecondsSinceEpoch;
+    Map<String, int>? counts;
+    if (checkCounts && assigned.isNotEmpty && cache.computeLog.isNotEmpty) {
+      try {
+        counts = await _mlDataDB.clusterIdToFaceCount();
+      } catch (e, s) {
+        _pendingCountChecks++;
+        _logger.warning("Loading face counts failed", e, s);
       }
     }
-    final cache = await _cacheService.getCache();
-    final List<Future<void>> tasks = [];
+    if (version != _rosterVersion) return;
+    // Joins reported during the scan still need their own count check.
+    _pendingCountChecks -= pending;
+    for (final person in persons) {
+      if (person.data.isIgnored) continue;
+      final id = person.remoteID;
+      if (!force && _inCooldown(cache, id, now)) {
+        if (counts == null) continue;
+        final count = person.data.assigned
+            .map((group) => counts![group] ?? 0)
+            .sum;
+        if (count == cache.computeLog[id]!.faceCount) continue;
+      }
+      // A pending first computation may already have read the pre-join faces.
+      schedulePersonRecompute(id, force: force || checkCounts);
+    }
+    final active = {
+      ..._topNClusters,
+      for (final person in persons)
+        if (!person.data.isIgnored) person.remoteID,
+    };
     for (final timeline in cache.allTimelines) {
-      if (timeline.isCluster && !_topNClusters.contains(timeline.personId)) {
-        tasks.add(_cacheService.removeTimeline(timeline.personId));
-        tasks.add(_cacheService.removeComputeLogEntry(timeline.personId));
+      if (!active.contains(timeline.personId)) {
+        unawaited(_invalidateTimeline(timeline.personId));
       }
-    }
-    if (tasks.isNotEmpty) {
-      unawaited(Future.wait(tasks).then((_) => _refreshReadyPersonIds()));
     }
     for (final cluster in _topNClusters) {
+      if (!force && _inCooldown(cache, cluster, now)) continue;
       schedulePersonRecompute(cluster, isCluster: true, force: force);
     }
   }
@@ -171,11 +223,9 @@ class MemoryLaneService {
     if (personId.isEmpty) {
       return;
     }
-    final pendingRequest = _pendingRequests[personId];
-    if (pendingRequest != null) {
+    if (_pendingRequests.containsKey(personId)) {
       if (!force) return;
-      pendingRequest.isRevoked = true;
-      _precomputeQueue.removeTask(pendingRequest);
+      _cancelRequest(personId);
     }
     final request = _TimelineRequest(force);
     _pendingRequests[personId] = request;
@@ -207,100 +257,204 @@ class MemoryLaneService {
     String personId, {
     bool isCluster = false,
   }) async {
-    if (!isFeatureEnabled) {
+    if (!isFeatureEnabled ||
+        personId.isEmpty ||
+        (isCluster && !_topNClusters.contains(personId))) {
       return;
     }
-    if (personId.isEmpty) {
-      return;
-    }
-    if (isCluster && !_topNClusters.contains(personId)) {
-      return;
-    }
-    final timeline = await _cacheService.getTimeline(personId);
-    if (timeline == null || !timeline.isEligible || timeline.entries.isEmpty) {
-      await _refreshReadyPersonIds();
+    final result = await _verifiedTimeline(personId, isCluster: isCluster);
+    if (result == null) {
       schedulePersonRecompute(personId, isCluster: isCluster);
       return;
     }
-    if (await _areTimelineFaceCropsCached(timeline)) {
-      await _refreshReadyPersonIds();
-      return;
+    final version = _revision;
+    if (result.person?.data.canShowInMemories ?? true) {
+      await _scheduleTimelinesForMemoriesStrip({personId}, only: personId);
     }
-    await _refreshReadyPersonIds();
-    _queueTimelineCropReadiness(personId, isCluster: isCluster);
+    if (version == _revision && isFeatureEnabled) {
+      readyPersonIds.value = {...readyPersonIds.value, personId};
+    }
   }
 
   Future<MemoryLanePersonTimeline?> getTimeline(
     String personId, {
     bool isCluster = false,
+    bool forMemories = false,
+  }) async => (await _verifiedTimeline(
+    personId,
+    isCluster: isCluster,
+    forMemories: forMemories,
+  ))?.timeline;
+
+  Future<({MemoryLanePersonTimeline timeline, PersonEntity? person})?>
+  _verifiedTimeline(
+    String personId, {
+    required bool isCluster,
+    bool forMemories = false,
   }) async {
-    if (!isFeatureEnabled) {
-      return null;
+    // A file update can supersede the check even when this timeline is intact.
+    for (var attempt = 0; attempt < 2 && isFeatureEnabled; attempt++) {
+      final version = _revision;
+      final timeline = await _cacheService.getTimeline(personId);
+      if (timeline == null ||
+          timeline.isCluster != isCluster ||
+          !timeline.isEligible ||
+          timeline.entries.isEmpty) {
+        return null;
+      }
+      final visible = await _visibleTimelines([
+        timeline,
+      ], forMemories: forMemories);
+      final present = visible.containsKey(personId);
+      final ready = present && await _areTimelineFaceCropsCached(timeline);
+      final latest = await _cacheService.getTimeline(personId);
+      if (version != _revision || !identical(latest, timeline)) continue;
+      if (!isFeatureEnabled) return null;
+      if (ready) return (timeline: timeline, person: visible[personId]);
+      if (present) {
+        _removeReady(personId);
+        _queueTimelineCropReadiness(personId);
+      } else if (!forMemories && !_pendingRequests.containsKey(personId)) {
+        await _invalidateTimeline(personId);
+        schedulePersonRecompute(personId, isCluster: isCluster, force: true);
+      }
+      break;
     }
-    final timeline = await _cacheService.getTimeline(personId);
-    if (timeline == null || timeline.entries.isEmpty) {
-      return timeline;
-    }
-    final hiddenFileIds = (await SearchService.instance.getHiddenFiles())
-        .map((file) => file.uploadedFileID)
-        .whereType<int>()
-        .toSet();
-    if (timeline.entries.any((entry) => hiddenFileIds.contains(entry.fileId))) {
-      _logger.info("Removing timeline with hidden files for $personId");
-      await _invalidateTimeline(personId);
-      schedulePersonRecompute(personId, isCluster: isCluster, force: true);
-      return null;
-    }
-    if (timeline.isEligible && !await _areTimelineFaceCropsCached(timeline)) {
-      _logger.info("Missing face crops for $personId");
-      _queueTimelineCropReadiness(personId, isCluster: isCluster);
-      await _refreshReadyPersonIds();
-      return null;
-    }
-    return timeline;
+    return null;
   }
 
-  Future<MemoryLanePersonTimeline?> getScheduledMemoriesStripTimeline() async {
-    if (!isFeatureEnabled) {
-      return null;
-    }
+  Future<MemoryLanePersonTimeline?> getScheduledMemoriesStripTimeline({
+    void Function(PersonEntity?, MemoryLaneSchedule)? onVerified,
+  }) async {
+    if (!isFeatureEnabled) return null;
     final schedule = await _cacheService.getCurrentMemoriesStripSchedule();
-    if (schedule == null) {
+    if (schedule == null) return null;
+    final result = await _verifiedTimeline(
+      schedule.personID,
+      isCluster: schedule.isCluster,
+      forMemories: true,
+    );
+    if (result == null ||
+        !await _cacheService.isCurrentSchedule(schedule, result.timeline)) {
       return null;
     }
-    final timeline = await _cacheService.getTimeline(schedule.personID);
-    if (timeline == null || timeline.entries.isEmpty) {
-      return null;
-    }
-    if (!schedule.isCluster) {
-      if (!PersonService.isInitialized) {
-        return null;
-      }
-      final person = await PersonService.instance.getPerson(schedule.personID);
-      if (person == null) {
-        await _invalidateTimeline(schedule.personID);
-        return null;
-      }
-      if (person.data.isIgnored || person.data.hideFromMemories) {
-        return null;
-      }
-    }
-    final hiddenFileIds = (await SearchService.instance.getHiddenFiles())
-        .map((file) => file.uploadedFileID)
-        .whereType<int>()
-        .toSet();
-    if (timeline.entries.any((entry) => hiddenFileIds.contains(entry.fileId))) {
-      return null;
-    }
-
-    if (!await areFullFaceCropsCached(
-      timeline.entries.map((entry) => entry.faceId),
-      useTempCache: false,
-    )) {
-      return null;
-    }
-    return timeline;
+    onVerified?.call(result.person, schedule);
+    return result.timeline;
   }
+
+  Future<bool> isTimelineVisible(
+    MemoryLanePersonTimeline timeline, {
+    bool forMemories = false,
+    LocalPhotosUpdatedEvent? change,
+  }) async {
+    try {
+      if (change != null && change.type != EventType.backgroundSync) {
+        final ids = timeline.entries.map((e) => e.fileId).toSet();
+        final local = await OfflineFilesDB.instance.getLocalIdsForIntIds(ids);
+        if (local.length != ids.length) return false;
+        if (!local.values.any(
+          (id) =>
+              change.affectsContentOf(id) || change.changedDateIDs.contains(id),
+        )) {
+          return true;
+        }
+        if (change.isRemoval) return false;
+      }
+      final visible = await _visibleTimelines([
+        timeline,
+      ], forMemories: forMemories);
+      return visible.containsKey(timeline.personId);
+    } catch (e, s) {
+      _logger.warning("Could not verify Memory Lane subject", e, s);
+      return false;
+    }
+  }
+
+  // The graph can retain a group's ID and count while replacing its faces.
+  // Resolve only the files and faces selected for the requested timelines.
+  Future<Map<String, PersonEntity?>> _visibleTimelines(
+    List<MemoryLanePersonTimeline> timelines, {
+    bool forMemories = false,
+    List<PersonEntity>? roster,
+    Set<String>? datesChanged,
+  }) async {
+    if (!isFeatureEnabled) return {};
+    // Ineligible timelines have no entries. Map corrected photos back to
+    // their subjects so restoring a year can bypass the compute cooldown.
+    final correctedFaces = <String>{};
+    if (datesChanged != null && _changedDates.isNotEmpty) {
+      final ids = await OfflineFilesDB.instance.getLocalIntIdsForLocalIds(
+        _changedDates,
+      );
+      for (final id in ids.values) {
+        final faces = await _mlDataDB.getFacesForGivenFileID(id);
+        if (faces != null) {
+          correctedFaces.addAll(faces.map((face) => face.faceID));
+        }
+      }
+    }
+    if (timelines.isEmpty && correctedFaces.isEmpty) return {};
+    final entries = timelines.expand((timeline) => timeline.entries);
+    final named = [
+      for (final t in timelines)
+        if (!t.isCluster) t.personId,
+    ];
+    final persons = <String, PersonEntity>{
+      if (named.isNotEmpty && PersonService.isInitialized)
+        for (final person
+            in roster ?? await PersonService.instance.getCertainPersons(named))
+          person.remoteID: person,
+    };
+    final files = await getTimelineFiles(entries.map((e) => e.fileId).toSet());
+    final groups = await _mlDataDB.getFaceIdsToClusterIds({
+      ...correctedFaces,
+      for (final e in entries) e.faceId,
+    });
+    final owners = await _mlDataDB.getClusterIDToPersonID();
+    for (final face in correctedFaces) {
+      final group = groups[face];
+      if (group != null) datesChanged?.add(owners[group] ?? group);
+    }
+    final visible = <String, PersonEntity?>{};
+    for (final timeline in timelines) {
+      final id = timeline.personId;
+      final person = persons[id]?.data;
+      if (!timeline.isCluster &&
+          (person == null ||
+              (forMemories ? !person.canShowInMemories : person.isIgnored))) {
+        continue;
+      }
+      final cutoff = _eligibleCreationTimeCutoffMicros(person?.birthDate);
+      if (timeline.entries.any((entry) {
+        final file = files[entry.fileId];
+        if (file != null && file.captureWallClock != entry.creationTimeMicros) {
+          datesChanged?.add(id);
+          return true;
+        }
+        return file == null ||
+            (cutoff != null && file.captureWallClock < cutoff);
+      })) {
+        continue;
+      }
+      if (_timelineFacesMissing(timeline, groups, owners)) continue;
+      visible[id] = persons[id];
+    }
+    return visible;
+  }
+
+  bool _timelineFacesMissing(
+    MemoryLanePersonTimeline timeline,
+    Map<String, String?> groups,
+    Map<String, String> owners,
+  ) => timeline.entries.any((entry) {
+    final group = groups[entry.faceId];
+    if (group == null || tryGetFileIdFromFaceId(entry.faceId) != entry.fileId) {
+      return true;
+    }
+    return timeline.isCluster
+        ? group != timeline.personId || owners.containsKey(group)
+        : owners[group] != timeline.personId;
+  });
 
   bool hasReadyTimelineSync(String personId, {bool isCluster = false}) {
     if (!isFeatureEnabled) {
@@ -321,15 +475,12 @@ class MemoryLaneService {
     );
   }
 
-  void _queueTimelineCropReadiness(String personId, {required bool isCluster}) {
-    if (_cropReadinessInFlight.contains(personId)) {
-      return;
-    }
-    _cropReadinessInFlight.add(personId);
+  void _queueTimelineCropReadiness(String personId) {
+    if (!_cropReadinessInFlight.add(personId)) return;
     _cropReadinessQueue
         .addTask(personId, () async {
           try {
-            await _repairTimelineCropReadiness(personId, isCluster: isCluster);
+            await _repairTimelineCropReadiness(personId);
           } finally {
             _cropReadinessInFlight.remove(personId);
           }
@@ -340,281 +491,121 @@ class MemoryLaneService {
         });
   }
 
-  Future<void> _repairTimelineCropReadiness(
-    String personId, {
-    required bool isCluster,
-  }) async {
+  Future<void> _repairTimelineCropReadiness(String personId) async {
     if (!isFeatureEnabled) {
       return;
     }
-    if (!isCluster && !PersonService.isInitialized) {
-      _logger.warning(
-        "Crop repair skipped for $personId: PersonService unavailable",
-      );
-      return;
-    }
     final timeline = await _cacheService.getTimeline(personId);
-    if (timeline == null || !timeline.isEligible || timeline.entries.isEmpty) {
-      await _refreshReadyPersonIds();
+    if (timeline == null ||
+        !timeline.isEligible ||
+        timeline.entries.isEmpty ||
+        !await isTimelineVisible(timeline)) {
+      _removeReady(personId);
       return;
     }
-    if (await _areTimelineFaceCropsCached(timeline)) {
-      await _refreshReadyPersonIds();
-      return;
-    }
-    if (isCluster) {
-      final faceIds = await _mlDataDB.getFaceIDsForCluster(personId);
-      if (faceIds.isEmpty) {
-        await _invalidateTimeline(personId);
-        return;
-      }
-    } else {
-      final person = await PersonService.instance.getPerson(personId);
-      if (person == null || person.data.isIgnored) {
-        await _invalidateTimeline(personId);
-        return;
-      }
-    }
-
     final fileIds = timeline.entries.map((entry) => entry.fileId).toSet();
     final filesById = await getTimelineFiles(fileIds);
     final cropsReady = await _ensureFaceCrops(
       personId,
       timeline.entries,
       filesById,
-      isCluster: isCluster,
     );
-    await _refreshReadyPersonIds();
     if (!cropsReady) {
       _logger.warning("Crop repair failed for $personId");
+      final slot = await _cacheService.getCurrentMemoriesStripSchedule();
+      if (slot?.personID == personId && isFeatureEnabled) {
+        // A replacement may already be scheduled, or still computing.
+        _failedRepair = timeline;
+        await _refreshReadyPersonIds();
+        return;
+      }
+    }
+    await _refreshReadyPersonIds(only: personId);
+  }
+
+  void _removeReady(String id) {
+    if (readyPersonIds.value.contains(id)) {
+      readyPersonIds.value = {...readyPersonIds.value}..remove(id);
+    }
+  }
+
+  void _cancelRequest(String id) {
+    final pending = _pendingRequests.remove(id);
+    if (pending != null) {
+      pending.isRevoked = true;
+      _precomputeQueue.removeTask(pending);
     }
   }
 
   Future<void> _invalidateTimeline(String id) async {
-    _pendingRequests.remove(id);
+    _cancelRequest(id);
+    _removeReady(id);
     await _cacheService.removeTimeline(id);
-    await _refreshReadyPersonIds();
   }
 
   void _handlePeopleChange(PeopleChangedEvent event) {
-    if (!isFeatureEnabled) {
-      return;
-    }
-    if (event.type == PeopleEventType.removedFilesFromCluster ||
+    if (!isFeatureEnabled) return;
+    if (event.person != null ||
         event.type == PeopleEventType.removedFaceFromCluster) {
-      unawaited(_processClusterChange(event));
-      return;
+      _rosterVersion++;
     }
-    if (event.type != PeopleEventType.syncDone) {
-      unawaited(_processPeopleChange(event));
-    }
-  }
-
-  Future<void> _processClusterChange(PeopleChangedEvent event) async {
-    final clusterID = event.source;
-    if (clusterID.isEmpty) return;
-    if (!_topNClusters.contains(clusterID)) return;
-    schedulePersonRecompute(clusterID, isCluster: true, force: true);
+    unawaited(_processPeopleChange(event));
   }
 
   Future<void> _processPeopleChange(PeopleChangedEvent event) async {
-    final persons = event.persons;
-    if (persons != null) {
-      final hiddenTimelineIds = <String>{
-        for (final person in persons)
-          if (person.data.hideFromMemories) ...{
-            person.remoteID,
-            ...person.data.assigned.map((cluster) => cluster.id),
-          },
-      };
-      await _cacheService.updateMemoriesStripSchedule(hiddenTimelineIds, null);
-      return;
-    }
     final person = event.person;
     if (person == null) {
-      _logger.warning("${event.type.name} event missing person");
-      _scheduleStartupBackfill();
+      if (event.type == PeopleEventType.removedFaceFromCluster) {
+        await _invalidateTimeline(event.source);
+        if (_topNClusters.contains(event.source)) {
+          schedulePersonRecompute(event.source, isCluster: true, force: true);
+        }
+      } else if (event.type == PeopleEventType.regroupedFaces) {
+        _backfillDebouncer.cancelDebounce();
+        await _queueFullRecompute(force: true);
+      } else {
+        if (event.mayHavePersonJoins) _pendingCountChecks++;
+        _backfillDebouncer.run(_queueFullRecompute);
+      }
       return;
+    }
+    for (final id in person.data.assigned) {
+      if (_topNClusters.remove(id)) {
+        await _invalidateTimeline(id);
+      }
     }
     if (person.data.hideFromMemories) {
-      for (final id in {
+      await _cacheService.updateMemoriesStripSchedule({
         person.remoteID,
-        ...person.data.assigned.map((cluster) => cluster.id),
-        ...?event.newClusterIDs,
-      }) {
-        await _cacheService.removeMemoriesStripSchedule(id);
-      }
+        ...person.data.assigned,
+      }, null);
     }
-    if (person.data.isIgnored) {
+    if (person.data.isIgnored ||
+        event.type == PeopleEventType.removedFaceFromCluster) {
       await _invalidateTimeline(person.remoteID);
-      for (final cluster
-          in person.data.assigned
-              .map((c) => c.id)
-              .followedBy(event.newClusterIDs ?? [])) {
-        if (!_topNClusters.contains(cluster)) continue;
-        await _invalidateTimeline(cluster);
-      }
-      return;
+    }
+    if (!person.data.canShowInMemories) {
+      _fileRefresh.run(_refreshReadyPersonIds);
+      if (person.data.isIgnored) return;
     }
     final logEntry = await _cacheService.getComputeLogEntry(person.remoteID);
-    if (logEntry == null) {
+    if (logEntry == null ||
+        event.type == PeopleEventType.addedClusterToPerson ||
+        _pendingRequests.containsKey(person.remoteID) ||
+        (logEntry.birthDate ?? "") != (person.data.birthDate ?? "")) {
+      _removeReady(person.remoteID);
       schedulePersonRecompute(person.remoteID, force: true);
-      return;
-    }
-    final Set<String> faceIds = await _mlDataDB.getFaceIDsForPerson(
-      person.remoteID,
-    );
-    final currentFaceCount = faceIds.length;
-    final bool nameChanged = (logEntry.name ?? "") != person.data.name;
-    final bool birthDateChanged =
-        (logEntry.birthDate ?? "") != (person.data.birthDate ?? "");
-    final bool faceCountChanged = logEntry.faceCount != currentFaceCount;
-
-    if (!nameChanged && !birthDateChanged && !faceCountChanged) {
-      return;
-    }
-
-    final timeline = await _cacheService.getTimeline(person.remoteID);
-    final Set<String> currentFaceIdSet = faceIds;
-
-    if (_timelineFacesMissing(timeline, currentFaceIdSet)) {
-      schedulePersonRecompute(person.remoteID);
-      return;
-    }
-
-    if (birthDateChanged) {
-      schedulePersonRecompute(person.remoteID);
-      return;
-    }
-
-    if (!faceCountChanged) {
-      return;
-    }
-
-    final facesPerYear = await _countEligibleFacesByYear(
-      faceIds,
-      _eligibleCreationTimeCutoffMicros(person.data.birthDate),
-    );
-    if (_hasNewYearWithTenFaces(timeline, facesPerYear)) {
-      schedulePersonRecompute(person.remoteID);
-      return;
     }
   }
 
-  void _scheduleStartupBackfill() {
-    _startupBackfillTimer?.cancel();
-    _startupBackfillTimer = Timer(_startupBackfillDelay, () {
-      unawaited(_runStartupBackfill());
-    });
-  }
-
-  Future<void> _runStartupBackfill() async {
-    if (!isFeatureEnabled) {
-      return;
-    }
-    if (!PersonService.isInitialized) {
-      _logger.warning("Startup backfill skipped: PersonService unavailable");
-      return;
-    }
-    try {
-      final persons = await PersonService.instance.getPersons();
-      final computeLog = await _cacheService.getComputeLog();
-      final alreadyComputed = computeLog.values
-          .where((entry) => entry.logicVersion == _timelineLogicVersion)
-          .map((entry) => entry.personId)
-          .toSet();
-      final missingIds = <String>[];
-      for (final person in persons) {
-        if (person.data.isIgnored) {
-          continue;
-        }
-        if (alreadyComputed.contains(person.remoteID)) {
-          continue;
-        }
-        missingIds.add(person.remoteID);
-        if (missingIds.length >= _startupBackfillBatchSize) {
-          break;
-        }
-      }
-      if (missingIds.isEmpty) {
-        return;
-      }
-      for (final personId in missingIds) {
-        schedulePersonRecompute(personId, force: true);
-      }
-    } catch (e, s) {
-      _logger.severe("Startup backfill failed", e, s);
-    }
-  }
-
-  Future<Map<int, int>> _countEligibleFacesByYear(
-    Iterable<String> faceIds,
-    int? minCreationTimeMicros,
-  ) async {
-    if (faceIds.isEmpty) {
-      return {};
-    }
-    final uniqueFileIds = faceIds
-        .map(getFileIdFromFaceId<int>)
-        .toSet()
-        .toList();
-    final fileMap = await _filesDB.getFileIDToFileFromIDs(uniqueFileIds);
-    final hiddenFiles = await SearchService.instance.getHiddenFiles();
-    final hiddenFileIds = hiddenFiles
-        .map((e) => e.uploadedFileID)
-        .whereType<int>()
-        .toSet();
-    final counts = <int, int>{};
-    for (final faceId in faceIds) {
-      final fileId = getFileIdFromFaceId<int>(faceId);
-      if (hiddenFileIds.contains(fileId)) {
-        continue;
-      }
-      final file = fileMap[fileId];
-      final creationTime = file?.creationTime;
-      if (creationTime == null || creationTime <= 0) {
-        continue;
-      }
-      if (minCreationTimeMicros != null &&
-          creationTime < minCreationTimeMicros) {
-        continue;
-      }
-      final year = DateTime.fromMicrosecondsSinceEpoch(creationTime).year;
-      counts[year] = (counts[year] ?? 0) + 1;
-    }
-    return counts;
-  }
-
-  bool _timelineFacesMissing(
-    MemoryLanePersonTimeline? timeline,
-    Set<String> currentFaceIds,
-  ) {
-    if (timeline == null || timeline.entries.isEmpty) {
+  bool _inCooldown(MemoryLaneCachePayload cache, String id, int now) {
+    if (cache.computeLog[id]?.logicVersion != _timelineLogicVersion) {
       return false;
     }
-    for (final entry in timeline.entries) {
-      if (!currentFaceIds.contains(entry.faceId)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  bool _hasNewYearWithTenFaces(
-    MemoryLanePersonTimeline? timeline,
-    Map<int, int> facesPerYear,
-  ) {
-    if (facesPerYear.isEmpty) {
-      return false;
-    }
-    final timelineYears =
-        timeline?.entries.map((entry) => entry.year).toSet() ?? {};
-    for (final entry in facesPerYear.entries) {
-      if (!timelineYears.contains(entry.key) && entry.value >= 10) {
-        return true;
-      }
-    }
-    return false;
+    // A worker can regroup faces while Gallery is closed, retaining the ID.
+    final updated = cache[id]?.updatedAtMicros ?? 0;
+    return updated > now - _recomputeCooldown.inMicroseconds &&
+        updated >= GraphFaceClustering.lastRegroupedAt;
   }
 
   Future<void> _recomputeTimelineForPerson(
@@ -622,7 +613,6 @@ class MemoryLaneService {
     required bool isCluster,
     required _TimelineRequest request,
   }) async {
-    final force = request.force;
     if (!isFeatureEnabled || request.isRevoked) {
       return;
     }
@@ -644,27 +634,9 @@ class MemoryLaneService {
     }
 
     final nowMicros = DateTime.now().microsecondsSinceEpoch;
-    final existing = await _cacheService.getTimeline(personId);
-    final logEntry = await _cacheService.getComputeLogEntry(personId);
-    final cooldownApplies =
-        !force && logEntry?.logicVersion == _timelineLogicVersion;
-    final lastComputedMicros = existing?.updatedAtMicros;
-    final lastForcedMicros = _lastForcedComputeMicros[personId];
-    if (cooldownApplies && lastComputedMicros != null) {
-      final remaining = nowMicros - lastComputedMicros;
-      if (remaining < _recomputeCooldown.inMicroseconds) {
-        return;
-      }
-    }
-    if (cooldownApplies && lastForcedMicros != null) {
-      final remaining = nowMicros - lastForcedMicros;
-      if (remaining < _recomputeCooldown.inMicroseconds) {
-        return;
-      }
-    }
-
-    if (force) {
-      _lastForcedComputeMicros[personId] = nowMicros;
+    if (!request.force &&
+        _inCooldown(await _cacheService.getCache(), personId, nowMicros)) {
+      return;
     }
 
     final faceIds = isCluster
@@ -677,6 +649,10 @@ class MemoryLaneService {
       _eligibleCreationTimeCutoffMicros(person?.data.birthDate),
       isCluster: isCluster,
     );
+    if (request.isRevoked || !isFeatureEnabled) return;
+    if (timeline.isEligible && !await isTimelineVisible(timeline)) {
+      return;
+    }
     await _cacheService.upsertTimelineAndLog(
       timeline,
       MemoryLaneComputeLogEntry(
@@ -689,22 +665,29 @@ class MemoryLaneService {
         isCluster: isCluster,
       ),
       () =>
-          !request.isRevoked && identical(_pendingRequests[personId], request),
+          isFeatureEnabled &&
+          (!isCluster || _topNClusters.contains(personId)) &&
+          !request.isRevoked &&
+          identical(_pendingRequests[personId], request),
     );
     if (!timeline.isEligible) {
-      await _refreshReadyPersonIds();
+      // A confirmed withdrawal may leave today's slot open for another subject.
+      final slots = (await _cacheService.getCache()).memoriesStripSchedule;
+      await _refreshReadyPersonIds(
+        only: slots.containsKey(personId) ? null : personId,
+      );
       return;
     }
     final cropsReady = await _ensureFaceCrops(
       personId,
       timeline.entries,
       filesById,
-      isCluster: isCluster,
     );
-    await _refreshReadyPersonIds();
+    if (request.isRevoked || !isFeatureEnabled) return;
+    await _refreshReadyPersonIds(only: personId);
     if (!cropsReady) {
       _logger.warning("Crop repair failed for $personId");
-      _queueTimelineCropReadiness(personId, isCluster: isCluster);
+      _queueTimelineCropReadiness(personId);
     }
   }
 
@@ -733,25 +716,15 @@ class MemoryLaneService {
         .toSet()
         .toList();
     final fileMap = await getTimelineFiles(uniqueFileIds);
-    final hiddenFiles = await SearchService.instance.getHiddenFiles();
-    final hiddenFileIds = hiddenFiles
-        .map((e) => e.uploadedFileID)
-        .whereType<int>()
-        .toSet();
-
     final faces = <_TimelineFaceData>[];
     final facesByFileId = <int, Map<String, FaceWithoutEmbedding>>{};
     for (final faceId in faceIds) {
       final fileId = getFileIdFromFaceId<int>(faceId);
-      if (hiddenFileIds.contains(fileId)) {
-        continue;
-      }
       final file = fileMap[fileId];
       if (file == null || file.fileType == FileType.video) {
         continue;
       }
-      final creationTime = file.creationTime;
-      if (creationTime == null || creationTime <= 0) {
+      if ((file.creationTime ?? 0) <= 0) {
         continue;
       }
       Map<String, FaceWithoutEmbedding>? facesForFile = facesByFileId[fileId];
@@ -770,13 +743,13 @@ class MemoryLaneService {
       }
       final faceScore = faceDetails?.score ?? 0.0;
       final blurScore = faceDetails?.blur ?? 0.0;
-      final date = DateTime.fromMicrosecondsSinceEpoch(creationTime);
+      final captureTime = file.captureWallClock;
       faces.add(
         _TimelineFaceData(
           faceId: faceId,
           fileId: fileId,
-          creationTimeMicros: creationTime,
-          year: date.year,
+          creationTimeMicros: captureTime,
+          year: wallClockDateTime(captureTime).year,
           score: faceScore,
           blur: blurScore,
         ),
@@ -868,9 +841,8 @@ class MemoryLaneService {
   Future<bool> _ensureFaceCrops(
     String personId,
     List<MemoryLaneEntry> entries,
-    Map<int, EnteFile> fileMap, {
-    required bool isCluster,
-  }) async {
+    Map<int, EnteFile> fileMap,
+  ) async {
     if (entries.isEmpty) {
       return false;
     }
@@ -932,12 +904,8 @@ class MemoryLaneService {
       return;
     }
     try {
-      final timeline = await _cacheService.getTimeline(personId);
-      if (timeline == null ||
-          !timeline.isEligible ||
-          timeline.entries.isEmpty) {
-        return;
-      }
+      final timeline = await getTimeline(personId, isCluster: isCluster);
+      if (timeline == null) return;
       final entries = timeline.entries.take(frameCount).toList();
       if (entries.isEmpty) {
         return;
@@ -976,34 +944,112 @@ class MemoryLaneService {
     }
   }
 
-  Future<void> _refreshReadyPersonIds() async {
-    final cache = await _cacheService.getCache();
+  Future<void> _refreshReadyPersonIds({
+    String? only,
+    List<PersonEntity>? roster,
+  }) async {
+    final version = _revision;
     final current = <String>{};
-    for (final timeline in cache.allTimelines) {
-      if (!timeline.isEligible) {
-        continue;
+    final eligible = <String>{};
+    final datesChanged = <String>{};
+    final repair = <String>{};
+    try {
+      final cache = await _cacheService.getCache();
+      final timelines = only == null ? cache.allTimelines : [?cache[only]];
+      final candidates = timelines
+          .where((t) => t.isEligible && t.entries.isNotEmpty)
+          .toList();
+      final visible = await _visibleTimelines(
+        candidates,
+        roster: roster,
+        datesChanged:
+            only == null &&
+                (cache.timelines.isNotEmpty || _pendingRequests.isNotEmpty)
+            ? datesChanged
+            : null,
+      );
+      for (final t in candidates) {
+        if (version != _revision) break;
+        final id = t.personId;
+        if (!visible.containsKey(id)) continue;
+        final canShow =
+            visible[id]?.data.canShowInMemories ?? _topNClusters.contains(id);
+        if (await _areTimelineFaceCropsCached(t)) {
+          current.add(id);
+          if (canShow) eligible.add(id);
+        } else if (canShow) {
+          repair.add(id);
+        }
       }
-      if (await _areTimelineFaceCropsCached(timeline)) {
-        current.add(timeline.personId);
+      if (only == null &&
+          version == _revision &&
+          !identical(
+            cache.timelines,
+            (await _cacheService.getCache()).timelines,
+          )) {
+        _fileRefresh.run(_refreshReadyPersonIds);
+        return;
       }
+      if (version == _revision && only == null) {
+        _changedDates.clear();
+        for (final id in datesChanged) {
+          if (cache[id] == null && !_pendingRequests.containsKey(id)) continue;
+          schedulePersonRecompute(
+            id,
+            isCluster: cache[id]?.isCluster ?? _topNClusters.contains(id),
+            force: true,
+          );
+        }
+      }
+    } catch (e, s) {
+      // Never discard a schedule because verification failed.
+      _logger.warning("Could not verify Memory Lane timelines", e, s);
+      if (version == _revision) {
+        if (only == null) {
+          readyPersonIds.value = {};
+        } else {
+          _removeReady(only);
+        }
+      }
+      return;
     }
-    readyPersonIds.value = current;
+    if (!isFeatureEnabled) return;
+    if (version != _revision) {
+      // A targeted person change alone won't recheck the other affected files.
+      if (roster == null && only == null && version.$2 == _fileVersion) {
+        _fileRefresh.run(_refreshReadyPersonIds);
+      }
+      return;
+    }
+    // A temporary gap cannot reserve a new slot or erase a seen timestamp.
+    final changed = await _scheduleTimelinesForMemoriesStrip(
+      eligible,
+      only: only,
+      retain: {...repair, ...datesChanged},
+    );
+    if (version != _revision || !isFeatureEnabled) return;
+    if (only == null) {
+      if (changed || !setEquals(current, readyPersonIds.value)) {
+        readyPersonIds.value = current;
+      }
+    } else {
+      readyPersonIds.value = {...readyPersonIds.value}
+        ..remove(only)
+        ..addAll(current);
+    }
+    if (only == null && repair.isNotEmpty) {
+      final slot = await _cacheService.getCurrentMemoriesStripSchedule();
+      if (version != _revision) return;
+      _queueTimelineCropReadiness(
+        slot != null && repair.contains(slot.personID)
+            ? slot.personID
+            : repair.first,
+      );
+    }
   }
 
-  Future<Map<int, EnteFile>> getTimelineFiles(Iterable<int> fileIds) async {
-    if (!isLocalGalleryMode) {
-      return _filesDB.getFileIDToFileFromIDs(fileIds.toList());
-    }
-    final idToLocalId = await _offlineFilesDB.getLocalIdsForIntIds(fileIds);
-    final localIdToId = idToLocalId.map((id, localId) => MapEntry(localId, id));
-    final files = await _filesDB.getLocalFiles(
-      idToLocalId.values.toList(),
-      dedupeByLocalID: true,
-    );
-    return Map.fromEntries(
-      files.map((file) => MapEntry(localIdToId[file.localID]!, file)),
-    );
-  }
+  Future<Map<int, EnteFile>> getTimelineFiles(Iterable<int> fileIds) =>
+      getVisibleMemoryFiles(fileIds);
 
   Future<({Uint8List oldest, Uint8List newest})?> getOldestAndNewestFaceCrops(
     MemoryLanePersonTimeline timeline,
@@ -1029,82 +1075,112 @@ class MemoryLaneService {
     return (oldest: crops.first, newest: crops.last);
   }
 
-  Future<void> _scheduleTimelinesForMemoriesStrip(
-    List<PersonEntity> persons,
-  ) async {
-    if (!isFeatureEnabled) {
-      return;
-    }
+  Future<bool> _scheduleTimelinesForMemoriesStrip(
+    Set<String> eligibleIds, {
+    String? only,
+    Set<String> retain = const {},
+  }) async {
+    if (!isFeatureEnabled || !_hasRoster) return false;
     final scheduleWindowMicros =
         MemoryLaneSchedule.displayDuration.inMicroseconds;
     final cooldownMicros = const Duration(days: 30).inMicroseconds;
+    final version = _revision;
     final cache = await _cacheService.getCache();
+    if (version != _revision || !isFeatureEnabled) return false;
     final nowMicros = DateTime.now().microsecondsSinceEpoch;
-    final eligiblePersonIds = persons
-        .where(
-          (person) => !person.data.isIgnored && !person.data.hideFromMemories,
-        )
-        .map((person) => person.remoteID)
-        .toSet();
-
+    final slots = cache.memoriesStripSchedule;
     final invalid = <String>{};
-    for (final entry in cache.memoriesStripSchedule.entries) {
-      final isInCooldown =
-          nowMicros - entry.value.beginShowingAt < cooldownMicros;
-      if ((entry.value.isCluster
-              ? !_topNClusters.contains(entry.key)
-              : !eligiblePersonIds.contains(entry.key)) ||
-          !isInCooldown) {
+    for (final entry in slots.entries) {
+      final age = nowMicros - entry.value.beginShowingAt;
+      // Keep display history. A targeted check can only retire its own slot.
+      if (age >= cooldownMicros ||
+          (age < scheduleWindowMicros &&
+              (only == null || only == entry.key) &&
+              !eligibleIds.contains(entry.key) &&
+              !retain.contains(entry.key))) {
         invalid.add(entry.key);
       }
     }
 
-    final valid = cache.memoriesStripSchedule.entries.where(
-      (entry) => !invalid.contains(entry.key),
+    final valid = slots.entries.where((entry) => !invalid.contains(entry.key));
+    final current = valid.firstWhereOrNull((e) {
+      final age = nowMicros - e.value.beginShowingAt;
+      return age >= 0 && age < scheduleWindowMicros;
+    });
+    final next = minBy(
+      valid.where((e) => e.value.beginShowingAt > nowMicros),
+      (e) => e.value.beginShowingAt,
     );
-    final alreadyScheduledAhead = valid.any(
-      (s) => s.value.beginShowingAt >= nowMicros + scheduleWindowMicros,
-    );
-    if (alreadyScheduledAhead) {
-      await _cacheService.updateMemoriesStripSchedule(invalid, null);
-      return;
+    if (current == null ||
+        !identical(_failedRepair, cache[current.key]) ||
+        eligibleIds.contains(current.key)) {
+      _failedRepair = null;
     }
-
-    final timelines = cache.allTimelines.toList()..shuffle();
-    final timeline = timelines.firstWhereOrNull(
-      (t) =>
-          t.isEligible &&
-          t.entries.isNotEmpty &&
-          (t.isCluster
-              ? _topNClusters.contains(t.personId)
-              : eligiblePersonIds.contains(t.personId)) &&
-          (!cache.memoriesStripSchedule.containsKey(t.personId) ||
-              invalid.contains(t.personId)),
-    );
-    if (timeline == null) {
-      await _cacheService.updateMemoriesStripSchedule(invalid, null);
-      return;
+    final failed = _failedRepair;
+    final active = current != null && failed == null;
+    MemoryLaneSchedule? schedule;
+    MemoryLaneSchedule? deferred;
+    if (!active || next == null) {
+      final ids =
+          eligibleIds
+              .where((id) => !slots.containsKey(id) || invalid.contains(id))
+              .toList()
+            ..shuffle();
+      // Bring a verified future card forward if the current one was withdrawn.
+      final id = !active && next != null && eligibleIds.contains(next.key)
+          ? next.key
+          : ids.firstOrNull;
+      final timeline = id == null ? null : cache[id];
+      if (timeline != null &&
+          timeline.isEligible &&
+          timeline.entries.isNotEmpty) {
+        // If both slots need repairs, let the replacement finish the
+        // current window and keep the failed card in cooldown history.
+        final keepNext = current != null && next != null && next.key != id;
+        final begin = keepNext
+            ? current.value.beginShowingAt
+            : active
+            ? current.value.beginShowingAt + scheduleWindowMicros
+            : nowMicros;
+        schedule = MemoryLaneSchedule(
+          personID: timeline.personId,
+          isCluster: timeline.isCluster,
+          beginShowingAt: begin,
+          lastCompletelySeenAt: id == next?.key
+              ? next?.value.lastCompletelySeenAt
+              : null,
+        );
+        final waiting = failed == null ? next : current;
+        final end = begin + scheduleWindowMicros;
+        if (waiting != null &&
+            waiting.key != id &&
+            waiting.value.beginShowingAt < end) {
+          deferred = MemoryLaneSchedule(
+            personID: waiting.key,
+            isCluster: waiting.value.isCluster,
+            beginShowingAt: keepNext ? begin - scheduleWindowMicros : end,
+            lastCompletelySeenAt: waiting.value.lastCompletelySeenAt,
+          );
+        }
+      }
     }
-
-    final newBeginShowingAt = valid
-        .map((entry) => entry.value.beginShowingAt + scheduleWindowMicros)
-        .followedBy([nowMicros])
-        .max;
-    await _cacheService.updateMemoriesStripSchedule(
-      invalid,
-      MemoryLaneSchedule(
-        personID: timeline.personId,
-        isCluster: timeline.isCluster,
-        beginShowingAt: newBeginShowingAt,
-      ),
-    );
-
-    unawaited(
-      ensureTimelineReachability(
-        timeline.personId,
-        isCluster: timeline.isCluster,
-      ),
-    );
+    final id = schedule?.personID;
+    try {
+      return await _cacheService.updateMemoriesStripSchedule(
+        invalid,
+        schedule,
+        deferred: deferred,
+        isCurrent: (current) =>
+            version == _revision &&
+            isFeatureEnabled &&
+            identical(slots, current.memoriesStripSchedule) &&
+            (failed == null || identical(failed, current[failed.personId])) &&
+            (id == null || identical(cache[id], current[id])),
+      );
+    } catch (e, s) {
+      _logger.warning("Could not schedule Memory Lane", e, s);
+      return false;
+    }
   }
 }
 
@@ -1219,7 +1295,7 @@ List<_TimelineFaceData> _pickFacesForYear(List<_TimelineFaceData> faces) {
   });
 
   final byDays = groupBy(byQuality, (face) {
-    final date = DateTime.fromMicrosecondsSinceEpoch(face.creationTimeMicros);
+    final date = wallClockDateTime(face.creationTimeMicros);
     return date.year * 10000 + date.month * 100 + date.day;
   });
 
@@ -1245,8 +1321,8 @@ int? _eligibleCreationTimeCutoffMicros(String? birthDateString) {
     return null;
   }
   final year = birthDate.year + 3;
-  final lastDay = DateTime(year, birthDate.month + 1, 0).day;
-  return DateTime(
+  final lastDay = DateTime.utc(year, birthDate.month + 1, 0).day;
+  return DateTime.utc(
     year,
     birthDate.month,
     birthDate.day.clamp(1, lastDay),

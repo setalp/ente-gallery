@@ -2,11 +2,13 @@ package io.ente.photos.platform.localmedia
 
 import android.app.PendingIntent
 import android.net.Uri
+import android.provider.MediaStore
 
-internal enum class LocalMediaMutationAction {
-    DELETE,
-    MOVE_TO_TRASH,
-    RESTORE_FROM_TRASH,
+internal enum class LocalMediaMutationAction(val matchTrashed: Int) {
+    // An item selected in Trash may have been restored by another app.
+    DELETE(MediaStore.MATCH_ONLY),
+    MOVE_TO_TRASH(MediaStore.MATCH_EXCLUDE),
+    RESTORE_FROM_TRASH(MediaStore.MATCH_ONLY),
 }
 
 internal enum class LocalMediaMutationStatus {

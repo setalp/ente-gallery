@@ -7,7 +7,6 @@ import "package:photos/db/ml/db.dart";
 import "package:photos/db/offline_files_db.dart";
 import 'package:photos/models/file/file.dart';
 import "package:photos/models/ml/face/face_with_embedding.dart";
-import "package:photos/service_locator.dart" show isLocalGalleryMode;
 import "package:photos/theme/ente_theme.dart";
 import "package:photos/ui/viewer/file/thumbnail_widget.dart";
 import "package:photos/utils/face/face_thumbnail_cache.dart";
@@ -108,11 +107,9 @@ class _FileFaceWidgetState extends State<FileFaceWidget> {
       return widget.faceCrop;
     }
     try {
-      final mlDataDB = isLocalGalleryMode
-          ? MLDataDB.localGalleryInstance
-          : MLDataDB.instance;
+      final mlDataDB = MLDataDB.localGalleryInstance;
       int? recentFileID;
-      if (isLocalGalleryMode) {
+      {
         final localId = widget.file.localID;
         if (localId == null || localId.isEmpty) {
           _logger.severe("Missing local ID for face crop generation");
@@ -121,12 +118,6 @@ class _FileFaceWidgetState extends State<FileFaceWidget> {
         recentFileID = await OfflineFilesDB.instance.getOrCreateLocalIntId(
           localId,
         );
-      } else {
-        recentFileID = widget.file.uploadedFileID;
-      }
-      if (recentFileID == null) {
-        _logger.severe("Missing file ID for face crop generation");
-        return null;
       }
       final FaceWithoutEmbedding? faceToUse =
           widget.face ??
@@ -157,7 +148,7 @@ class _FileFaceWidgetState extends State<FileFaceWidget> {
       }
     } catch (e, s) {
       _logger.severe(
-        "Failed to get face crop for file ${widget.file.uploadedFileID}",
+        "Failed to get face crop for file ${widget.file.localID}",
         e,
         s,
       );

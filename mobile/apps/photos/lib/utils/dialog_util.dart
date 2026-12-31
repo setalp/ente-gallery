@@ -1,17 +1,12 @@
 import "package:dio/dio.dart";
-import "package:ente_base/models/accounts.dart";
 import "package:ente_components/ente_components.dart";
+import "package:ente_pure_utils/ente_pure_utils.dart" show routeToPage;
 import "package:ente_strings/ente_strings.dart";
 import 'package:ente_ui/components/loading_widget.dart';
-import "package:flutter/foundation.dart";
 import 'package:flutter/material.dart';
 import "package:flutter/services.dart";
-import 'package:flutter_inappwebview/flutter_inappwebview.dart';
-import 'package:photos/core/constants.dart';
 import 'package:photos/models/button_result.dart';
 import 'package:photos/models/typedefs.dart';
-import "package:photos/module/download/manager.dart";
-import "package:photos/service_locator.dart";
 import 'package:photos/ui/common/progress_dialog.dart';
 import 'package:photos/ui/components/action_sheet_widget.dart';
 import "package:photos/ui/components/alert_bottom_sheet.dart";
@@ -19,7 +14,7 @@ import 'package:photos/ui/components/buttons/button_widget.dart';
 import "package:photos/ui/components/buttons/button_widget_v2.dart";
 import 'package:photos/ui/components/dialog_widget.dart';
 import 'package:photos/ui/components/models/button_type.dart';
-import "package:photos/utils/email_util.dart";
+import "package:photos/ui/settings/support/help_support_page.dart";
 
 Future<ButtonResult?> showInfoDialog(
   BuildContext context, {
@@ -69,52 +64,11 @@ Future<ButtonResult?> showErrorDialog(
   );
 }
 
-Future<ButtonResult?> showErrorDialogForException({
-  required BuildContext context,
-  required Exception exception,
-  bool isDismissible = true,
-  String apiErrorPrefix = "It looks like something went wrong.",
-  String? message,
-}) async {
-  String errorMessage =
-      message ?? context.strings.tempErrorContactSupportIfPersists;
-  if (exception is DioException &&
-      exception.response != null &&
-      exception.response!.data["code"] != null) {
-    errorMessage =
-        "$apiErrorPrefix\n\nReason: " + exception.response!.data["code"];
-  }
-  return showDialogWidget(
-    context: context,
-    title: context.strings.error,
-    icon: Icons.error_outline_outlined,
-    body: errorMessage,
-    isDismissible: isDismissible,
-    buttons: [
-      ButtonWidget(
-        buttonType: ButtonType.secondary,
-        labelText: context.strings.ok,
-        isInAlert: true,
-      ),
-    ],
-  );
-}
-
 String parseErrorForUI(
   BuildContext context,
   String genericError, {
   Object? error,
-  bool surfaceError = kDebugMode,
 }) {
-  if (error == null) {
-    return genericError;
-  }
-  if (error is AccountsError_Network) {
-    return context.strings.networkConnectionRefusedErr;
-  }
-  if (error.toString() == DownloadManager.applePhotosUnsupportedResourceError) {
-    return context.strings.applePhotosUnsupportedResource;
-  }
   if (error is DioException) {
     final DioException dioError = error;
     if (dioError.type == DioExceptionType.receiveTimeout ||
@@ -129,45 +83,6 @@ String parseErrorForUI(
     }
   }
 
-  if (error is WebResourceError) {
-    if (error.type == WebResourceErrorType.HOST_LOOKUP ||
-        error.type == WebResourceErrorType.NOT_CONNECTED_TO_INTERNET ||
-        error.type == WebResourceErrorType.NETWORK_CONNECTION_LOST ||
-        error.type == WebResourceErrorType.TIMEOUT) {
-      return context.strings.networkHostLookUpErr;
-    } else if (error.type == WebResourceErrorType.CANNOT_CONNECT_TO_HOST ||
-        error.type == WebResourceErrorType.SERVER_UNREACHABLE) {
-      return context.strings.networkConnectionRefusedErr;
-    }
-  }
-
-  if (!(flagService.internalUser && kDebugMode)) {
-    return genericError;
-  }
-  String errorInfo = "";
-  if (error is DioException) {
-    final DioException dioError = error;
-    if (dioError.type == DioExceptionType.badResponse) {
-      if (dioError.response?.data["code"] != null) {
-        errorInfo = "Reason: " + dioError.response!.data["code"];
-      } else {
-        errorInfo = "Reason: " + dioError.response!.data.toString();
-      }
-    } else if (dioError.type == DioExceptionType.badCertificate) {
-      errorInfo = "Reason: " + dioError.error.toString();
-    } else {
-      errorInfo = "Reason: " + dioError.type.toString();
-    }
-  } else {
-    if (kDebugMode) {
-      errorInfo = error.toString();
-    } else {
-      errorInfo = error.toString().split('Source stack')[0];
-    }
-  }
-  if (errorInfo.isNotEmpty) {
-    return "$genericError\n\n$errorInfo";
-  }
   return genericError;
 }
 
@@ -197,49 +112,15 @@ Future<ButtonResult?> showGenericErrorDialog({
       ),
       ButtonWidget(
         buttonType: ButtonType.secondary,
-        labelText: context.strings.contactSupport,
+        labelText: context.strings.helpAndSupport,
         buttonAction: ButtonAction.second,
         onTap: () async {
-          await sendLogs(
-            context,
-            context.strings.contactSupport,
-            "support@ente.com",
-            postShare: () {},
-          );
+          await routeToPage(context, const HelpSupportPage());
         },
       ),
     ],
   );
   return result;
-}
-
-Future<ButtonResult?> showDownloadDecryptionFailedDialog({
-  required BuildContext context,
-}) async {
-  final title = context.strings.downloadFailed;
-  return showDialogWidget(
-    context: context,
-    title: title,
-    icon: Icons.error_outline_outlined,
-    body: context.strings.downloadDecryptionFailedMessage,
-    buttons: [
-      ButtonWidget(
-        buttonType: ButtonType.primary,
-        labelText: context.strings.contactUs,
-        buttonAction: ButtonAction.first,
-        isInAlert: true,
-        onTap: () async {
-          await sendLogs(
-            context,
-            title,
-            supportEmail,
-            subject: title,
-            postShare: () {},
-          );
-        },
-      ),
-    ],
-  );
 }
 
 Future<void> showGenericErrorBottomSheet({
@@ -259,14 +140,9 @@ Future<void> showGenericErrorBottomSheet({
     buttons: [
       ButtonWidgetV2(
         buttonType: ButtonTypeV2.secondary,
-        labelText: context.strings.contactSupport,
+        labelText: context.strings.helpAndSupport,
         onTap: () async {
-          await sendLogs(
-            context,
-            context.strings.contactSupport,
-            "support@ente.com",
-            postShare: () {},
-          );
+          await routeToPage(context, const HelpSupportPage());
         },
       ),
     ],

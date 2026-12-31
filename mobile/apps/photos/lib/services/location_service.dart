@@ -1,16 +1,13 @@
 import "dart:convert";
-import "dart:math";
 
-import "package:computer/computer.dart";
 import "package:connectivity_plus/connectivity_plus.dart";
 import "package:ente_photos_platform/ente_photos_platform.dart";
 import "package:logging/logging.dart";
 import "package:path_provider/path_provider.dart";
-import "package:photos/core/constants.dart";
 import "package:photos/core/event_bus.dart";
+import "package:photos/core/network/network.dart";
 import "package:photos/events/location_tag_updated_event.dart";
 import "package:photos/gateways/entity/models/type.dart";
-import "package:photos/models/base_location.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/local_entity_data.dart";
 import "package:photos/models/location/location.dart";
@@ -18,23 +15,24 @@ import 'package:photos/models/location_tag/location_tag.dart';
 import "package:photos/service_locator.dart";
 import "package:photos/services/native_country_locales.dart";
 import "package:photos/src/rust/api/location_api.dart" as rust;
-import "package:photos/utils/rust_isolate_util.dart";
 
 class LocationService {
   final Logger _logger = Logger((LocationService).toString());
-  final Computer _computer = Computer.shared();
 
   // Refresh discovery if it ran before the city index loaded.
-  bool reloadLocationDiscoverySection = false;
+  bool needsPlaceNames = false;
+  bool get loadingPlaceNames => _loading != null;
+  bool get downloadsEnabled =>
+      ServiceLocator.instance.prefs.getBool(
+        NetworkClient.locationDownloadsKey,
+      ) ??
+      false;
 
   rust.LocationIndex? _index;
   Future<rust.LocationIndex?>? _loading;
   bool _indexLoadFailed = false;
   bool _retryIndexAfterLoad = false;
   final _countryNames = <String, CountryNames>{};
-
-  // TODO: lau: consider actually using this in location section
-  List<BaseLocation> baseLocations = [];
 
   LocationService() {
     Connectivity().onConnectivityChanged.listen((connections) {
@@ -53,37 +51,21 @@ class LocationService {
     });
   }
 
-  Future<Iterable<LocalEntity<LocationTag>>> _getStoredLocationTags() async {
-    final data = await entityService.getEntities(EntityType.location);
-    return data.map(
-      (e) => LocalEntity(LocationTag.fromJson(json.decode(e.data)), e.id),
-    );
-  }
-
-  Future<Map<LocationTag, int>> getLocationTagsToOccurrence(
-    List<EnteFile> files,
-  ) async {
-    final locationTagEntities = await locationService.getLocationTags();
-
-    final locationTagToOccurrence = await _computer.compute(
-      _getLocationTagsToOccurrenceForIsolate,
-      param: {"files": files, "locationTagEntities": locationTagEntities},
-    );
-
-    return locationTagToOccurrence;
-  }
-
   Future<Map<City, List<EnteFile>>> getFilesInCity(
     List<EnteFile> allFiles,
     String query,
   ) async {
-    final index = await _loadIndex();
-    if (index == null) {
-      if (allFiles.isNotEmpty && query.isEmpty) {
-        reloadLocationDiscoverySection = true;
+    // A missing or downloading city index should never block the other search sections.
+    if (query.isEmpty) {
+      needsPlaceNames = allFiles.isNotEmpty && _index == null;
+      if (allFiles.isEmpty) return {};
+      if (needsPlaceNames) {
+        _loadIndex().ignore();
+        return {};
       }
-      return {};
     }
+    final index = await _loadIndex();
+    if (index == null) return {};
     final files = allFiles.where((file) => file.hasLocation).toList();
     final groups = await index.groupCities(
       coordinates: _coordinates(files),
@@ -127,10 +109,16 @@ class LocationService {
 
   Future<rust.LocationIndex?> getLocationIndex() => _loadIndex();
 
-  Future<List<City>> getCities() async {
-    final index = await _loadIndex();
-    if (index == null) return [];
-    return (await index.cities()).map(_city).toList();
+  Future<void> setDownloadsEnabled(bool enabled) async {
+    await ServiceLocator.instance.prefs.setBool(
+      NetworkClient.locationDownloadsKey,
+      enabled,
+    );
+    if (!enabled) return;
+    // An in-flight cache-only lookup may have started before the opt-in.
+    await _loading;
+    _indexLoadFailed = false;
+    await _loadIndex();
   }
 
   City _city(rust.LocationCity city) => City(
@@ -150,16 +138,13 @@ class LocationService {
     final startTime = DateTime.now();
     try {
       final root = (await getApplicationSupportDirectory()).path;
-      _index = await rust.openLocationIndex(assetRoot: root);
+      _index = downloadsEnabled
+          ? await rust.openLocationIndex(assetRoot: root)
+          : await rust.openCachedLocationIndex(assetRoot: root);
+      if (_index == null) return null;
       _logger.info(
-        "Loaded location index in ${DateTime.now().difference(startTime).inMilliseconds}ms, reloadingDiscovery: $reloadLocationDiscoverySection",
+        "Loaded location index in ${DateTime.now().difference(startTime).inMilliseconds}ms",
       );
-      if (reloadLocationDiscoverySection) {
-        reloadLocationDiscoverySection = false;
-        Bus.instance.fire(
-          LocationTagUpdatedEvent(LocTagEventType.dataSetLoaded),
-        );
-      }
       return _index;
     } catch (e) {
       _logger.warning("Failed to load location index: $e");
@@ -168,6 +153,10 @@ class LocationService {
       final retryAfterLoad = _retryIndexAfterLoad;
       _retryIndexAfterLoad = false;
       _loading = null;
+      if (needsPlaceNames) {
+        needsPlaceNames = _index == null;
+        Bus.instance.fire(LocationTagUpdatedEvent());
+      }
       if (_index == null) {
         if (retryAfterLoad) {
           _loadIndex().ignore();
@@ -178,60 +167,32 @@ class LocationService {
     }
   }
 
-  Future<Iterable<LocalEntity<LocationTag>>> getLocationTags() {
-    return _getStoredLocationTags();
+  Future<List<LocalEntity<LocationTag>>> getLocationTags() async {
+    final data = await entityService.getEntities(EntityType.location);
+    return [
+      for (final entry in data)
+        LocalEntity(LocationTag.fromJson(json.decode(entry.data)), entry.id),
+    ];
   }
 
-  Future<void> addLocation(
-    String location,
+  Future<LocalEntity<LocationTag>> saveLocation(
+    String name,
     Location centerPoint,
-    double radius,
-  ) async {
-    // A circular radius on the globe maps to an ellipse in Mercator
-    // coordinates. Store its axes in degrees for latitude/longitude checks.
-
-    try {
-      final a =
-          (radius * scaleFactor(centerPoint.latitude!)) / kilometersPerDegree;
-      final b = radius / kilometersPerDegree;
-      final locationTag = LocationTag(
-        name: location,
-        radius: radius,
-        aSquare: a * a,
-        bSquare: b * b,
-        centerPoint: centerPoint,
-      );
-      await entityService.addOrUpdate(
-        EntityType.location,
-        locationTag.toJson(),
-      );
-      Bus.instance.fire(LocationTagUpdatedEvent(LocTagEventType.add));
-    } catch (e, s) {
-      _logger.severe("Failed to add location tag", e, s);
-    }
-  }
-
-  Future<List<LocalEntity<LocationTag>>> enclosingLocationTags(
-    Location fileCoordinates,
-  ) async {
-    try {
-      final result = List<LocalEntity<LocationTag>>.of([]);
-      final locationTagEntities = await getLocationTags();
-      for (LocalEntity<LocationTag> locationTagEntity in locationTagEntities) {
-        final locationTag = locationTagEntity.item;
-        if (isFileInsideLocationTag(
-          locationTag.centerPoint,
-          fileCoordinates,
-          locationTag.radius,
-        )) {
-          result.add(locationTagEntity);
-        }
-      }
-      return result;
-    } catch (e, s) {
-      _logger.severe("Failed to get enclosing location tags", e, s);
-      rethrow;
-    }
+    double radius, {
+    String? id,
+  }) async {
+    final tag = LocationTag(
+      name: name,
+      radius: radius,
+      centerPoint: centerPoint,
+    );
+    final saved = await entityService.addOrUpdate(
+      EntityType.location,
+      tag.toJson(),
+      id: id,
+    );
+    Bus.instance.fire(LocationTagUpdatedEvent());
+    return LocalEntity(tag, saved.id);
   }
 
   List<String>? convertLocationToDMS(Location centerPoint) {
@@ -258,110 +219,10 @@ class LocationService {
     return [degrees, minutes, seconds];
   }
 
-  Future<void> updateLocationTag({
-    required LocalEntity<LocationTag> locationTagEntity,
-    double? newRadius,
-    Location? newCenterPoint,
-    String? newName,
-  }) async {
-    try {
-      final radius = newRadius ?? locationTagEntity.item.radius;
-      final centerPoint = newCenterPoint ?? locationTagEntity.item.centerPoint;
-      final name = newName ?? locationTagEntity.item.name;
-
-      final locationTag = locationTagEntity.item;
-      if (radius == locationTag.radius &&
-          centerPoint == locationTag.centerPoint &&
-          name == locationTag.name) {
-        return;
-      }
-      final a =
-          (radius * scaleFactor(centerPoint.latitude!)) / kilometersPerDegree;
-      final b = radius / kilometersPerDegree;
-      final updatedLoationTag = locationTagEntity.item.copyWith(
-        centerPoint: centerPoint,
-        aSquare: a * a,
-        bSquare: b * b,
-        radius: radius,
-        name: name,
-      );
-
-      await entityService.addOrUpdate(
-        EntityType.location,
-        updatedLoationTag.toJson(),
-        id: locationTagEntity.id,
-      );
-      Bus.instance.fire(
-        LocationTagUpdatedEvent(
-          LocTagEventType.update,
-          updatedLocTagEntities: [
-            LocalEntity(updatedLoationTag, locationTagEntity.id),
-          ],
-        ),
-      );
-    } catch (e, s) {
-      _logger.severe("Failed to update location tag", e, s);
-      rethrow;
-    }
-  }
-
   Future<void> deleteLocationTag(String locTagEntityId) async {
-    try {
-      await entityService.deleteEntry(locTagEntityId);
-      Bus.instance.fire(LocationTagUpdatedEvent(LocTagEventType.delete));
-    } catch (e, s) {
-      _logger.severe("Failed to delete location tag", e, s);
-      rethrow;
-    }
+    await entityService.deleteEntry(locTagEntityId);
+    Bus.instance.fire(LocationTagUpdatedEvent());
   }
-}
-
-Future<Map<LocationTag, int>> _getLocationTagsToOccurrenceForIsolate(
-  Map args,
-) async {
-  await ensureRustInitialized();
-  final List<EnteFile> files = args["files"];
-  final locationTagEntities =
-      args["locationTagEntities"] as Iterable<LocalEntity<LocationTag>>;
-  final uploadedFilesWithLocation = files
-      .where(
-        (file) =>
-            file.uploadedFileID != null &&
-            file.uploadedFileID != -1 &&
-            file.hasLocation,
-      )
-      .toList();
-
-  final locationTagToOccurrence = <LocationTag, int>{};
-  for (LocalEntity<LocationTag> locationTagEntity in locationTagEntities) {
-    final locationTag = locationTagEntity.item;
-    final occurrence = filesInsideLocationTag(
-      uploadedFilesWithLocation,
-      locationTag.centerPoint,
-      locationTag.radius,
-    ).length;
-    if (occurrence > 0) {
-      locationTagToOccurrence.update(
-        locationTag,
-        (value) => value + occurrence,
-        ifAbsent: () => occurrence,
-      );
-    }
-  }
-
-  return locationTagToOccurrence;
-}
-
-bool isFileInsideLocationTag(
-  Location centerPoint,
-  Location fileCoordinates,
-  double radius,
-) {
-  return rust.isWithinRadiusKm(
-    point: _coordinate(fileCoordinates),
-    center: _coordinate(centerPoint),
-    radiusKm: radius,
-  );
 }
 
 List<EnteFile> filesInsideLocationTag(
@@ -386,12 +247,6 @@ rust.LocationCoordinate _coordinate(Location location) =>
       latitude: location.latitude!,
       longitude: location.longitude!,
     );
-
-// Mercator stretches longitude by sec(latitude), so a circle's horizontal
-// radius must scale with latitude.
-double scaleFactor(double lat) {
-  return 1 / cos(lat * (pi / 180));
-}
 
 class City {
   final String city;

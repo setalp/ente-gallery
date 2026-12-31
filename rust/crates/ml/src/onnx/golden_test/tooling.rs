@@ -228,8 +228,8 @@ mod tests {
     use super::{PinnedModel, verify_goldens_against_pins};
 
     fn pinned_production_models() -> Vec<PinnedModel> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../infra/ml/test/ml_indexing/assets.json");
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/assets.json");
         let contents = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
         let lock: serde_json::Value = serde_json::from_str(&contents).expect("parse assets.json");

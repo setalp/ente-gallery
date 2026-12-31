@@ -14,7 +14,7 @@ internal class MediaStoreUriResolver(
     @RequiresApi(Build.VERSION_CODES.R)
     fun resolve(
         localIds: List<String>,
-        includeTrashed: Boolean = true,
+        action: LocalMediaMutationAction,
     ): ResolvedMediaBatch {
         val uniqueIds = LinkedHashSet(localIds)
         if (uniqueIds.isEmpty()) {
@@ -44,10 +44,7 @@ internal class MediaStoreUriResolver(
                 val queryArgs = Bundle().apply {
                     putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
                     putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
-                    putInt(
-                        MediaStore.QUERY_ARG_MATCH_TRASHED,
-                        if (includeTrashed) MediaStore.MATCH_INCLUDE else MediaStore.MATCH_EXCLUDE,
-                    )
+                    putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, action.matchTrashed)
                 }
                 val cursor = contentResolver.query(filesUri, projection, queryArgs, null)
                     ?: throw IllegalStateException("MediaStore query returned no cursor")

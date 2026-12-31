@@ -49,7 +49,7 @@ void main() {
     test("legacy people entries still decode and hydrate", () {
       final cached = ToShowMemory.fromJson({
         "title": "Stored people title",
-        "fileUploadedIDs": [101, 102],
+        "fileLocalIntIDs": [101, 102],
         "type": "people",
         "firstTimeToShow": 10,
         "lastTimeToShow": 20,
@@ -75,7 +75,7 @@ void main() {
     test("legacy non-people entries still hydrate through fallback path", () {
       final cached = ToShowMemory.fromJson({
         "title": "Stored trip title",
-        "fileUploadedIDs": [201, 202],
+        "fileLocalIntIDs": [201, 202],
         "type": "trips",
         "firstTimeToShow": 10,
         "lastTimeToShow": 20,
@@ -211,7 +211,7 @@ void main() {
 
       final legacyEntry = ToShowMemory.fromJson({
         "title": "Stored legacy trip title",
-        "fileUploadedIDs": [901],
+        "fileLocalIntIDs": [901],
         "type": "trips",
         "firstTimeToShow": 10,
         "lastTimeToShow": 20,

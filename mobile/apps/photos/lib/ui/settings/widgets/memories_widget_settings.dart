@@ -81,7 +81,6 @@ class _MemoriesWidgetSettingsState extends State<MemoriesWidgetSettings> {
   }
 
   Future<void> updateVariables() async {
-    _changeMemoriesSettings.run(MemoryHomeWidgetService.instance.memoryChanged);
     await MemoryHomeWidgetService.instance.setLastYearMemoriesSelected(
       isYearlyMemoriesEnabled!,
     );
@@ -91,7 +90,7 @@ class _MemoriesWidgetSettingsState extends State<MemoriesWidgetSettings> {
     await MemoryHomeWidgetService.instance.setOnThisDayMemoriesSelected(
       isOnThisDayMemoriesEnabled!,
     );
-    await MemoryHomeWidgetService.instance.memoryChanged();
+    _changeMemoriesSettings.run(MemoryHomeWidgetService.instance.memoryChanged);
   }
 
   @override

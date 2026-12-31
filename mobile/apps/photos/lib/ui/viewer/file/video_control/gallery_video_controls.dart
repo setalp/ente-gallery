@@ -1,3 +1,4 @@
+import "package:ente_lock_screen/ui/app_lock.dart";
 import "package:flutter/foundation.dart";
 import "package:flutter/material.dart";
 import "package:photos/states/detail_page_state.dart";
@@ -13,6 +14,10 @@ const kVideoCaptionGap = 6.0;
 const kVideoCaptionLineHeight = 16.0;
 const kVideoScrimTopPadding = 12.0;
 const kVideoLongPressPlaybackSpeed = 2.0;
+
+bool canPlayVideo(BuildContext context) =>
+    WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+    !(AppLock.of(context)?.isHidingContent ?? false);
 
 OverlayEntry showVideoLongPressSpeedIndicator(BuildContext context) {
   final entry = OverlayEntry(

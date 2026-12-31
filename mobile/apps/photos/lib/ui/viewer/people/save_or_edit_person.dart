@@ -1,4 +1,5 @@
 import "dart:math" as math;
+import "dart:typed_data";
 
 import "package:ente_components/ente_components.dart";
 import "package:ente_components/hugeicons.dart";
@@ -6,41 +7,35 @@ import "package:ente_pure_utils/ente_pure_utils.dart";
 import "package:ente_strings/ente_strings.dart";
 import "package:flutter/material.dart";
 import "package:logging/logging.dart";
-import "package:photos/core/configuration.dart";
-import "package:photos/core/event_bus.dart";
 import "package:photos/ente_theme_data.dart";
-import "package:photos/events/people_changed_event.dart";
-import "package:photos/models/file/file.dart";
 import "package:photos/models/ml/face/person.dart";
 import "package:photos/models/search/generic_search_result.dart";
-import "package:photos/services/machine_learning/face_ml/feedback/cluster_feedback.dart";
 import "package:photos/services/machine_learning/face_ml/person/person_service.dart";
 import "package:photos/theme/ente_theme.dart";
 import "package:photos/ui/common/date_input.dart";
 import "package:photos/ui/components/action_sheet_widget.dart";
 import "package:photos/ui/components/buttons/button_widget.dart";
 import "package:photos/ui/components/models/button_type.dart";
-import "package:photos/ui/notification/toast.dart";
 import "package:photos/ui/viewer/file/no_thumbnail_widget.dart";
 import "package:photos/ui/viewer/gallery/hooks/pick_person_avatar.dart";
 import "package:photos/ui/viewer/people/face_thumbnail_squircle.dart";
 import "package:photos/ui/viewer/people/merge_clusters_to_person_sheet.dart";
 import "package:photos/ui/viewer/people/person_clusters_page.dart";
 import "package:photos/ui/viewer/people/person_face_widget.dart";
-import "package:photos/utils/contact_string_util.dart";
 import "package:photos/utils/dialog_util.dart";
-import "package:photos/utils/person_contact_linking_util.dart";
 
 class SaveOrEditPerson extends StatefulWidget {
   final String? clusterID;
-  final EnteFile? file;
+  final String? faceID;
+  final Uint8List? faceCrop;
   final bool isEditing;
   final PersonEntity? person;
 
   const SaveOrEditPerson(
     this.clusterID, {
     super.key,
-    this.file,
+    this.faceID,
+    this.faceCrop,
     this.person,
     this.isEditing = false,
   }) : assert(
@@ -57,57 +52,26 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
   String _inputName = "";
   String? _selectedDate;
   bool _isBirthdayValid = true;
-  String? _email;
   bool _isMe = false;
   bool _isMeAssignedToAnotherPerson = true;
-  bool _isPinned = false;
-  bool _hideFromMemories = false;
   bool userAlreadyAssigned = false;
   late final Logger _logger = Logger("_SavePersonState");
   PersonEntity? person;
-  String? _mergeSuggestionPersonId;
   final _nameFocsNode = FocusNode();
   List<PersonEntity> _allPersons = [];
   List<GenericSearchResult> _mergeablePersons = [];
 
-  String? get _emailToSave => trimToNull(_email);
-
-  int? get _currentUserIDToSave =>
-      currentUserIDForContactLinkEmail(_emailToSave);
-
-  bool get _initiallyIsMe => isCurrentUserContactLink(
-    email: widget.person?.data.email,
-    userID: widget.person?.data.userID,
-  );
+  bool get _initiallyIsMe => widget.person?.data.isMe ?? false;
 
   bool get _isMeChanged => widget.isEditing && _isMe != _initiallyIsMe;
-
-  bool get _contactLinkEmailChanged =>
-      widget.isEditing && _emailToSave != trimToNull(person?.data.email);
-
-  bool get _shouldClearContactUserID =>
-      person?.data.userID != null &&
-      ((_isMeChanged && !_isMe) ||
-          (_contactLinkEmailChanged && _currentUserIDToSave == null));
-
-  bool get _shouldSetCurrentUserID =>
-      widget.isEditing &&
-      _currentUserIDToSave != null &&
-      person?.data.userID != _currentUserIDToSave;
-
-  bool get _shouldUpdateContactUserID =>
-      _shouldClearContactUserID || _shouldSetCurrentUserID;
 
   @override
   void initState() {
     super.initState();
     _inputName = widget.person?.data.name ?? "";
     _selectedDate = widget.person?.data.birthDate;
-    _email = widget.person?.data.email;
     person = widget.person;
     _isMe = _initiallyIsMe;
-    _isPinned = widget.person?.data.isPinned ?? false;
-    _hideFromMemories = widget.person?.data.hideFromMemories ?? false;
     _nameFocsNode.addListener(_handleNameFocusChange);
     _loadPersons();
   }
@@ -178,7 +142,6 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
                             if (_mergeablePersons.isNotEmpty) ...[
                               _MergeWithExistingSection(
                                 clusterId: widget.clusterID!,
-                                suggestedPersonId: _mergeSuggestionPersonId,
                                 onTap: _onMergeWithExisting,
                               ),
                               const SizedBox(height: Spacing.xxl),
@@ -266,9 +229,7 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
     );
   }
 
-  bool get _showThisIsMe =>
-      Configuration.instance.getEmail() != null &&
-      (_isMe || !_isMeAssignedToAnotherPerson);
+  bool get _showThisIsMe => (_isMe || !_isMeAssignedToAnotherPerson);
 
   Widget _buildAvatar() {
     const size = 108.0;
@@ -282,6 +243,8 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
                 key: ValueKey(person!.data.avatarFaceID ?? ""),
                 personId: person!.remoteID,
               )
+            : widget.faceCrop != null
+            ? Image.memory(widget.faceCrop!, fit: BoxFit.cover)
             : widget.clusterID != null
             ? PersonFaceWidget(clusterID: widget.clusterID)
             : const NoThumbnailWidget(addBorder: false),
@@ -326,23 +289,11 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
     }
     _logger.info('Person avatar updated');
     setState(() => person = result);
-    Bus.instance.fire(
-      PeopleChangedEvent(
-        type: PeopleEventType.saveOrEditPerson,
-        source: "_SaveOrEditPersonState",
-        person: result,
-      ),
-    );
   }
 
   void _setIsMe(bool selected) {
     setState(() {
       _isMe = selected;
-      _email = selected
-          ? Configuration.instance.getEmail()
-          : _initiallyIsMe
-          ? null
-          : widget.person?.data.email;
     });
   }
 
@@ -359,7 +310,6 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
       text: _inputName,
       clusterID: widget.clusterID!,
       birthdate: _selectedDate,
-      email: _email,
     );
     if (newPersonEntity != null && mounted) {
       Navigator.pop(context, newPersonEntity);
@@ -374,7 +324,7 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
     final selection = await showMergeClustersToPersonPage(
       context,
       initialPersons: _mergeablePersons,
-      seedClusterId: clusterId,
+      seedClusterId: widget.faceID == null ? clusterId : null,
     );
     if (!mounted || selection == null || selection.personId.isEmpty) {
       return;
@@ -386,20 +336,27 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
     if (selectedPerson == null) {
       return;
     }
-    if (selection.person == null || selection.seedClusterId != clusterId) {
-      if (userAlreadyAssigned) {
-        return;
-      }
-      userAlreadyAssigned = true;
-      await ClusterFeedbackService.instance.addClusterToExistingPerson(
-        person: selectedPerson,
-        clusterID: clusterId,
-      );
-    }
-    if (!mounted) {
+    if (selection.person != null && selection.seedClusterId == clusterId) {
+      if (mounted) Navigator.pop(context, selectedPerson);
       return;
     }
-    Navigator.pop(context, selectedPerson);
+    await _mergeInto(selectedPerson);
+  }
+
+  Future<void> _mergeInto(PersonEntity selectedPerson) async {
+    if (userAlreadyAssigned || !mounted) return;
+    userAlreadyAssigned = true;
+    try {
+      await PersonService.instance.addClusterToExistingPerson(
+        personID: selectedPerson.remoteID,
+        clusterID: widget.clusterID!,
+        faceID: widget.faceID,
+      );
+      if (mounted) Navigator.pop(context, selectedPerson);
+    } catch (error) {
+      userAlreadyAssigned = false;
+      if (mounted) await showGenericErrorDialog(context: context, error: error);
+    }
   }
 
   void _handleNameFocusChange() {
@@ -417,45 +374,15 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
       _allPersons = persons;
       _isMeAssignedToAnotherPerson = persons.any(
         (candidate) =>
-            candidate.remoteID != person?.remoteID &&
-            isCurrentUserContactLink(
-              email: candidate.data.email,
-              userID: candidate.data.userID,
-            ),
+            candidate.remoteID != person?.remoteID && candidate.data.isMe,
       );
     });
-    if (!widget.isEditing) {
+    if (!widget.isEditing && persons.isNotEmpty) {
       final mergeablePersons = await loadMergeablePersons();
       if (!mounted) {
         return;
       }
       setState(() => _mergeablePersons = mergeablePersons);
-      if (mergeablePersons.isNotEmpty) {
-        await _loadMergeSuggestion();
-      }
-    }
-  }
-
-  Future<void> _loadMergeSuggestion() async {
-    final clusterId = widget.clusterID;
-    if (clusterId == null) {
-      return;
-    }
-    try {
-      final suggestions = await ClusterFeedbackService.instance
-          .getAllLargePersonSuggestions();
-      for (final suggestion in suggestions) {
-        if (suggestion.clusterIDToMerge == clusterId) {
-          if (mounted) {
-            setState(
-              () => _mergeSuggestionPersonId = suggestion.person.remoteID,
-            );
-          }
-          return;
-        }
-      }
-    } catch (error, stackTrace) {
-      _logger.warning("Failed to load merge suggestion", error, stackTrace);
     }
   }
 
@@ -499,21 +426,7 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
       person: selectedPerson,
       clusterId: clusterId,
     );
-    if (!mounted || shouldMerge != true) {
-      return;
-    }
-    if (userAlreadyAssigned) {
-      return;
-    }
-    userAlreadyAssigned = true;
-    await ClusterFeedbackService.instance.addClusterToExistingPerson(
-      person: selectedPerson,
-      clusterID: clusterId,
-    );
-    if (!mounted) {
-      return;
-    }
-    Navigator.pop(context, selectedPerson);
+    if (shouldMerge == true) await _mergeInto(selectedPerson);
   }
 
   Future<bool?> _showMergeConfirmationSheet(
@@ -550,7 +463,6 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
                   text: _inputName,
                   clusterID: widget.clusterID!,
                   birthdate: _selectedDate,
-                  email: _email,
                 );
               } catch (e) {
                 _logger.severe("Error updating person", e);
@@ -591,24 +503,7 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
     String text = '',
     required String clusterID,
     String? birthdate,
-    String? email,
   }) async {
-    if (email != null && email.isNotEmpty) {
-      final linkedPerson = await findPersonLinkedToEmail(email);
-      if (linkedPerson != null) {
-        _logger.severe(
-          "Failed to addNewPerson, email is already assigned to a person",
-        );
-        if (!context.mounted) return null;
-        await showAlreadyLinkedEmailDialog(
-          context,
-          email,
-          linkedPerson: linkedPerson,
-        );
-        return null;
-      }
-    }
-
     try {
       if (userAlreadyAssigned) {
         return null;
@@ -617,32 +512,13 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
         return null;
       }
       userAlreadyAssigned = true;
-      final personEntity = await PersonService.instance.addPerson(
-        name: text,
+      return await PersonService.instance.addPerson(
+        name: text.trim(),
+        faceID: widget.faceID,
         clusterID: clusterID,
-        isPinned: _isPinned,
-        hideFromMemories: _hideFromMemories,
         birthdate: birthdate,
-        email: email,
-        userID: currentUserIDForContactLinkEmail(email),
+        isMe: _isMe,
       );
-      final bool extraPhotosFound =
-          await ClusterFeedbackService.instance.checkAndDoAutomaticMerges(
-            personEntity,
-            personClusterID: clusterID,
-          ) !=
-          null;
-      if (extraPhotosFound && context.mounted) {
-        showShortToast(context, context.strings.extraPhotosFound);
-      }
-      Bus.instance.fire(
-        PeopleChangedEvent(
-          type: PeopleEventType.saveOrEditPerson,
-          source: "_SaveOrEditPersonState addNewPerson",
-          person: personEntity,
-        ),
-      );
-      return personEntity;
     } catch (e) {
       _logger.severe("Error adding new person", e);
       userAlreadyAssigned = false;
@@ -655,10 +531,7 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
   bool get changed => widget.isEditing
       ? (_inputName.trim() != person!.data.name ||
             _selectedDate != person!.data.birthDate ||
-            _emailToSave != trimToNull(person!.data.email) ||
-            _isMeChanged ||
-            _isPinned != person!.data.isPinned ||
-            _hideFromMemories != person!.data.hideFromMemories)
+            _isMeChanged)
       : _inputName.trim().isNotEmpty;
 
   bool get _canSave =>
@@ -666,55 +539,12 @@ class _SaveOrEditPersonState extends State<SaveOrEditPerson> {
 
   Future<PersonEntity?> updatePerson(BuildContext context) async {
     try {
-      final emailToSave = _emailToSave;
-      if (emailToSave != null &&
-          emailToSave != trimToNull(person!.data.email)) {
-        final linkedPerson = await findPersonLinkedToEmail(
-          emailToSave,
-          excludedPersonId: person!.remoteID,
-        );
-        if (linkedPerson != null) {
-          if (!context.mounted) return null;
-          await showAlreadyLinkedEmailDialog(
-            context,
-            emailToSave,
-            linkedPerson: linkedPerson,
-          );
-          return null;
-        }
-      }
-      final String name = _inputName.trim();
-      final String? birthDate = _selectedDate;
-      final userIDToSave = _shouldClearContactUserID
-          ? null
-          : _currentUserIDToSave;
-      final personEntity = _shouldUpdateContactUserID
-          ? await PersonService.instance.updateAttributes(
-              person!.remoteID,
-              name: name,
-              birthDate: birthDate,
-              isPinned: _isPinned,
-              hideFromMemories: _hideFromMemories,
-              email: emailToSave,
-              userID: userIDToSave,
-            )
-          : await PersonService.instance.updateAttributes(
-              person!.remoteID,
-              name: name,
-              birthDate: birthDate,
-              isPinned: _isPinned,
-              hideFromMemories: _hideFromMemories,
-              email: emailToSave,
-            );
-
-      Bus.instance.fire(
-        PeopleChangedEvent(
-          type: PeopleEventType.saveOrEditPerson,
-          source: "_SaveOrEditPersonState updatePerson",
-          person: personEntity,
-        ),
+      return await PersonService.instance.updateAttributes(
+        person!.remoteID,
+        name: _inputName.trim(),
+        birthDate: _selectedDate,
+        isMe: _isMe,
       );
-      return personEntity;
     } catch (e) {
       _logger.severe("Error adding updating person", e);
       if (!context.mounted) return null;
@@ -757,12 +587,10 @@ class _AvatarEditButton extends StatelessWidget {
 class _MergeWithExistingSection extends StatelessWidget {
   const _MergeWithExistingSection({
     required this.clusterId,
-    required this.suggestedPersonId,
     required this.onTap,
   });
 
   final String clusterId;
-  final String? suggestedPersonId;
   final Future<void> Function() onTap;
 
   @override
@@ -782,10 +610,7 @@ class _MergeWithExistingSection extends StatelessWidget {
       ),
       child: Column(
         children: [
-          _MergeWithExistingGraphic(
-            clusterId: clusterId,
-            suggestedPersonId: suggestedPersonId,
-          ),
+          _MergeWithExistingGraphic(clusterId: clusterId),
           const SizedBox(height: Spacing.sm),
           Text(
             context.strings.mergeWithExisting,
@@ -807,13 +632,9 @@ class _MergeWithExistingSection extends StatelessWidget {
 }
 
 class _MergeWithExistingGraphic extends StatelessWidget {
-  const _MergeWithExistingGraphic({
-    required this.clusterId,
-    required this.suggestedPersonId,
-  });
+  const _MergeWithExistingGraphic({required this.clusterId});
 
   final String clusterId;
-  final String? suggestedPersonId;
 
   @override
   Widget build(BuildContext context) {
@@ -844,29 +665,23 @@ class _MergeWithExistingGraphic extends StatelessWidget {
             top: 3,
             child: Transform.rotate(
               angle: 7 * math.pi / 180,
-              child: suggestedPersonId != null
-                  ? _MergeFaceThumbnail(
-                      size: thumbnailSize,
-                      personId: suggestedPersonId,
-                      cachedPixelWidth: cachedPixelWidth,
-                    )
-                  : Container(
-                      width: thumbnailSize,
-                      height: thumbnailSize,
-                      decoration: BoxDecoration(
-                        color: colors.backgroundBase,
-                        borderRadius: faceThumbnailSquircleBorderRadius(
-                          thumbnailSize,
-                        ),
-                      ),
-                      alignment: Alignment.center,
-                      child: HugeIcon(
-                        icon: HugeIcons.strokeRoundedUser,
-                        color: colors.textLight,
-                        size: IconSizes.small,
-                        strokeWidth: 1.5,
-                      ),
-                    ),
+              child: Container(
+                width: thumbnailSize,
+                height: thumbnailSize,
+                decoration: BoxDecoration(
+                  color: colors.backgroundBase,
+                  borderRadius: faceThumbnailSquircleBorderRadius(
+                    thumbnailSize,
+                  ),
+                ),
+                alignment: Alignment.center,
+                child: HugeIcon(
+                  icon: HugeIcons.strokeRoundedUser,
+                  color: colors.textLight,
+                  size: IconSizes.small,
+                  strokeWidth: 1.5,
+                ),
+              ),
             ),
           ),
           Positioned(

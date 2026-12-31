@@ -1,4 +1,3 @@
-import "dart:developer" as dev;
 import "dart:math";
 
 import "package:flutter/material.dart";
@@ -6,8 +5,6 @@ import "package:photos/core/constants.dart";
 import "package:photos/db/files_db.dart";
 import "package:photos/models/file_load_result.dart";
 import "package:photos/service_locator.dart";
-import "package:photos/services/collections_service.dart";
-import "package:photos/services/filter/db_filters.dart";
 import "package:photos/services/location_service.dart";
 import "package:photos/settings/local_settings.dart";
 import 'package:photos/states/location_state.dart';
@@ -31,24 +28,13 @@ class DynamicLocationGalleryWidget extends StatefulWidget {
 class _DynamicLocationGalleryWidgetState
     extends State<DynamicLocationGalleryWidget> {
   late final Future<FileLoadResult> fileLoadResult;
-  double heightOfGallery = 0;
 
   @override
   void initState() {
-    final collectionsToHide = CollectionsService.instance
-        .archivedOrHiddenCollectionIds();
-    fileLoadResult = FilesDB.instance
-        .fetchAllUploadedAndSharedFilesWithLocation(
-          galleryLoadStartTime,
-          galleryLoadEndTime,
-          limit: null,
-          asc: false,
-          filterOptions: DBFilterOptions(
-            ignoredCollectionIDs: collectionsToHide,
-            hideIgnoredForUpload: true,
-          ),
-        );
-
+    fileLoadResult = FilesDB.instance.fetchLocalFilesWithLocation(
+      galleryLoadStartTime,
+      galleryLoadEndTime,
+    );
     super.initState();
   }
 
@@ -59,26 +45,20 @@ class _DynamicLocationGalleryWidgetState
     final centerPoint = InheritedLocationTagData.of(context).centerPoint;
     Future<FileLoadResult> filterFiles() async {
       final FileLoadResult result = await fileLoadResult;
-      final stopWatch = Stopwatch()..start();
+      if (!mounted) return FileLoadResult([], false);
       final copyOfFiles = filesInsideLocationTag(
         result.files,
         centerPoint,
         selectedRadius,
       );
-      dev.log(
-        "Time taken to get all files in a location tag: ${stopWatch.elapsedMilliseconds} ms",
-      );
-      stopWatch.stop();
       widget.memoriesCountNotifier.value = copyOfFiles.length;
       final limitedResults = copyOfFiles.take(galleryFilesLimit).toList();
 
-      return Future.value(FileLoadResult(limitedResults, result.hasMore));
+      return FileLoadResult(limitedResults, result.hasMore);
     }
 
     return FutureBuilder(
-      key: ValueKey(
-        "${InheritedLocationTagData.of(context).centerPoint}$selectedRadius",
-      ),
+      key: ValueKey((centerPoint, selectedRadius)),
       builder: (context, snapshot) {
         if (snapshot.hasData) {
           return LayoutBuilder(

@@ -1,0 +1,82 @@
+name: Android gallery
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'codex/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gallery-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gallery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: ./.github/actions/setup-flutter
+      - name: Prepare toolchain
+        run: |
+          flutter config --no-analytics
+          dart --disable-analytics
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt
+          rustup default 1.99.0
+          rustup target add aarch64-linux-android
+          cargo install cargo-expand --version 1.0.129 --locked
+          sdkmanager 'platforms;android-36' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+      - name: Resolve and generate
+        run: |
+          cd mobile
+          flutter pub get --enforce-lockfile
+          cd packages/strings
+          flutter gen-l10n
+          cd ../../../rust
+          cargo codegen frb photos
+      - name: Check retained sources
+        run: |
+          python3 tool/check_gallery_repo.py
+          cd mobile
+          dart analyze apps/photos packages/logging packages/lock_screen
+      - name: Test Rust and build the Flutter bridge for the host
+        working-directory: rust
+        run: |
+          cargo test --locked -p ente-assets -p ente-exif -p ente-lock
+          cargo test --locked -p ente-photos -p ente-photos-frb --lib
+          cargo test --locked -p ente-ml --features ml-assets --test ml_indexing
+          cargo build --locked -p ente-photos-frb --features flutter
+      - name: Test local behavior and native integration
+        working-directory: mobile/apps/photos
+        env:
+          ENTE_PHOTOS_FRB_LIBRARY: ${{ github.workspace }}/rust/target/debug/libente_photos_frb.so
+        run: |
+          test -f "$ENTE_PHOTOS_FRB_LIBRARY"
+          scripts/test_gallery.sh
+      - name: Build ARM64 APK
+        working-directory: mobile/apps/photos
+        run: flutter build apk --debug --no-pub --flavor gallery --target-platform android-arm64
+      - name: Test Android gallery plugins
+        working-directory: mobile/apps/photos/android
+        run: ./gradlew :ente_photos_platform:testDebugUnitTest :media_extension:testDebugUnitTest :native_video_editor:testDebugUnitTest
+      - name: Verify packaged manifest
+        run: |
+          apkanalyzer manifest print mobile/apps/photos/build/app/outputs/flutter-apk/app-gallery-debug.apk > "$RUNNER_TEMP/gallery-manifest.xml"
+          python3 mobile/apps/photos/tool/check_gallery_manifest.py "$RUNNER_TEMP/gallery-manifest.xml"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gallery-arm64-debug
+          path: mobile/apps/photos/build/app/outputs/flutter-apk/app-gallery-debug.apk

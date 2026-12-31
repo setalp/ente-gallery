@@ -2,16 +2,12 @@ import "dart:async";
 import 'dart:io';
 
 import "package:android_intent_plus/android_intent.dart";
-import "package:flutter/services.dart";
 import "package:flutter/widgets.dart";
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import "package:flutter_timezone/flutter_timezone.dart";
 import "package:logging/logging.dart";
 import "package:package_info_plus/package_info_plus.dart";
 import "package:permission_handler/permission_handler.dart";
-import "package:photos/core/configuration.dart";
-import "package:photos/services/language_service.dart";
-import "package:photos/services/notification_key_service.dart";
 import "package:photos/services/timezone_aliases.dart";
 import "package:shared_preferences/shared_preferences.dart";
 import 'package:timezone/data/latest_10y.dart' as tzdb;
@@ -20,10 +16,6 @@ import "package:timezone/timezone.dart" as tz;
 class NotificationService {
   static final NotificationService instance =
       NotificationService._privateConstructor();
-  static const String keyShouldShowNotificationsForSharedPhotos =
-      "notifications_enabled_shared_photos";
-  static const String keyShouldShowSocialNotifications =
-      "notifications_enabled_social";
   static const String _keyHasAttemptedNotificationPermission =
       "has_attempted_notification_permission";
 
@@ -41,48 +33,6 @@ class NotificationService {
   void init(SharedPreferences preferences) {
     _preferences = preferences;
     unawaited(preferences.remove("notification_permission_granted"));
-    unawaited(_shareNotificationPreferencesWithNSE());
-  }
-
-  Future<void> handlePushNotification(
-    Map<String, dynamic> data, {
-    required Future<void> Function() onSync,
-  }) async {
-    if (!data.containsKey('notificationCiphertext')) {
-      if (data['action'] == 'sync') await onSync();
-      return;
-    }
-    if (!Platform.isAndroid) return;
-    Map<String, dynamic>? event;
-    try {
-      event = await NotificationKeyService.decrypt(data);
-    } catch (_) {
-      _logger.warning('Could not decrypt notification');
-    }
-    if (event == null) {
-      await _preferences.reload();
-      if (!_preferences.containsKey(Configuration.hasSecureTokenKey) &&
-          !_preferences.containsKey(Configuration.tokenKey)) {
-        return;
-      }
-      if (shouldShowNotificationsForSharedPhotosAndAlbums() &&
-          shouldShowSocialNotifications()) {
-        final strings = await LanguageService.locals;
-        await showNotification(
-          strings.entePhotos,
-          strings.notificationNewActivity,
-          id: -1,
-        );
-      }
-      return;
-    }
-    if (event['eventType'] == 'album_shared' ||
-        event['eventType'] == 'file_liked' ||
-        event['eventType'] == 'file_commented' ||
-        event['eventType'] == 'comment_replied') {
-      _logger.info('Received encrypted ${event['eventType']} push');
-      await onSync();
-    }
   }
 
   bool timezoneInitialized = false;
@@ -279,44 +229,6 @@ class NotificationService {
     return await impl?.areNotificationsEnabled() ?? false;
   }
 
-  bool shouldShowNotificationsForSharedPhotosAndAlbums() {
-    final result = _preferences.getBool(
-      keyShouldShowNotificationsForSharedPhotos,
-    );
-    return result ?? true;
-  }
-
-  Future<void> setShouldShowNotificationsForSharedPhotosAndAlbums(
-    bool value,
-  ) async {
-    await _preferences.setBool(
-      keyShouldShowNotificationsForSharedPhotos,
-      value,
-    );
-    await _shareNotificationPreferencesWithNSE();
-  }
-
-  bool shouldShowSocialNotifications() {
-    final result = _preferences.getBool(keyShouldShowSocialNotifications);
-    return result ?? true;
-  }
-
-  Future<void> setShouldShowSocialNotifications(bool value) async {
-    await _preferences.setBool(keyShouldShowSocialNotifications, value);
-    await _shareNotificationPreferencesWithNSE();
-  }
-
-  Future<void> _shareNotificationPreferencesWithNSE() async {
-    if (!Platform.isIOS) return;
-    try {
-      await const MethodChannel(
-        'io.ente.frame.notifications',
-      ).invokeMethod<void>('sharePreferences');
-    } on PlatformException catch (e, s) {
-      _logger.warning('Could not share notification preferences', e, s);
-    }
-  }
-
   Future<void> showNotification(
     String title,
     String message, {
@@ -349,34 +261,6 @@ class NotificationService {
       message,
       platformChannelSpecs,
       payload: payload,
-    );
-  }
-
-  Future<void> showBackgroundDebugNotification(
-    String title,
-    String message,
-  ) async {
-    await _ensurePluginInitialized();
-    const channelID = "io.ente.photos.background.debug";
-    const androidSpecs = AndroidNotificationDetails(
-      channelID,
-      "Background debug",
-      importance: Importance.min,
-      priority: Priority.min,
-      playSound: false,
-      enableVibration: false,
-      icon: 'notification_icon',
-    );
-    const iosSpecs = DarwinNotificationDetails(
-      threadIdentifier: channelID,
-      presentSound: false,
-    );
-    await _notificationsPlugin.show(
-      DateTime.now().microsecondsSinceEpoch.remainder(1 << 31),
-      title,
-      message,
-      const NotificationDetails(android: androidSpecs, iOS: iosSpecs),
-      payload: "ente://home",
     );
   }
 
@@ -490,11 +374,5 @@ class NotificationService {
     } catch (e, s) {
       _logger.severe("Something is wrong with scheduled notifications", e, s);
     }
-  }
-
-  Future<int> pendingNotifications() async {
-    await _ensurePluginInitialized();
-    final pending = await _notificationsPlugin.pendingNotificationRequests();
-    return pending.length;
   }
 }

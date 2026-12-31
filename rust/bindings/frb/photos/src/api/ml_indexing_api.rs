@@ -1,8 +1,12 @@
 use std::path::Path;
 
-use ente_assets::{AssetStore, download::Error as DownloadError};
+use ente_assets::{
+    AssetStore,
+    download::{CancellationToken, Error as DownloadError},
+};
 use ente_ml::{assets, error::MlError, indexing, types};
-use flutter_rust_bridge::spawn_blocking_with;
+use ente_photos::ml_commit::{Indexed, IndexedFace};
+use flutter_rust_bridge::{frb, spawn_blocking_with};
 
 #[cfg(any(feature = "flutter", frb_expand))]
 use crate::frb_generated::StreamSink;
@@ -13,7 +17,6 @@ pub struct AnalyzeImageRequest {
     pub image_path: String,
     pub run_faces: bool,
     pub run_clip: bool,
-    pub run_pets: bool,
     pub assets_dir: String,
 }
 
@@ -26,12 +29,6 @@ pub enum RustMlError {
 }
 
 #[derive(Clone, Debug)]
-pub struct RustDimensions {
-    pub width: i32,
-    pub height: i32,
-}
-
-#[derive(Clone, Debug)]
 pub struct RustDetection {
     pub score: f32,
     pub box_xyxy: Vec<f32>,
@@ -39,72 +36,64 @@ pub struct RustDetection {
 }
 
 #[derive(Clone, Debug)]
-pub struct RustAlignmentResult {
-    pub affine_matrix: Vec<Vec<f32>>,
-    pub center: Vec<f32>,
-    pub size: f32,
-    pub rotation: f32,
-}
-
-#[derive(Clone, Debug)]
 pub struct RustFaceResult {
     pub detection: RustDetection,
     pub blur_value: f32,
-    pub alignment: RustAlignmentResult,
     pub embedding: Vec<f32>,
     pub face_id: String,
 }
 
-#[derive(Clone, Debug)]
-pub struct RustClipResult {
-    pub embedding: Vec<f32>,
+#[frb(opaque)]
+pub struct MlAnalysis {
+    pub(crate) indexed: Indexed,
+    used_coreml: bool,
+    used_webgpu: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct RustPetFaceDetectionResult {
-    pub score: f64,
-    pub box_xyxy: Vec<f64>,
-    // [left eye, right eye, nose], each as [x, y].
-    pub keypoints: Vec<Vec<f64>>,
-}
+impl MlAnalysis {
+    #[frb(sync)]
+    pub fn faces_ran(&self) -> bool {
+        self.indexed.faces.is_some()
+    }
 
-#[derive(Clone, Debug)]
-pub struct RustPetAlignmentResult {
-    pub center: Vec<f64>,
-    pub angle: f64,
-    pub crop_size: f64,
-}
+    #[frb(sync)]
+    pub fn clip_ran(&self) -> bool {
+        self.indexed.clip.is_some()
+    }
 
-#[derive(Clone, Debug)]
-pub struct RustPetFaceResult {
-    pub detection: RustPetFaceDetectionResult,
-    pub alignment: RustPetAlignmentResult,
-    // 0 = dog, 1 = cat.
-    pub species: u8,
-    pub face_embedding: Vec<f64>,
-    pub pet_face_id: String,
-}
+    #[frb(sync)]
+    pub fn used_coreml(&self) -> bool {
+        self.used_coreml
+    }
 
-#[derive(Clone, Debug)]
-pub struct RustPetBodyResult {
-    pub box_xyxy: Vec<f64>,
-    pub score: f64,
-    // COCO class: 15 = cat, 16 = dog.
-    pub coco_class: u8,
-    pub pet_body_id: String,
-    pub body_embedding: Vec<f64>,
-}
+    #[frb(sync)]
+    pub fn used_webgpu(&self) -> bool {
+        self.used_webgpu
+    }
 
-#[derive(Clone, Debug)]
-pub struct AnalyzeImageResult {
-    pub file_id: i64,
-    pub decoded_image_size: RustDimensions,
-    pub faces: Option<Vec<RustFaceResult>>,
-    pub clip: Option<RustClipResult>,
-    pub pet_faces: Option<Vec<RustPetFaceResult>>,
-    pub pet_bodies: Option<Vec<RustPetBodyResult>>,
-    pub used_coreml: bool,
-    pub used_webgpu: bool,
+    #[frb(sync)]
+    pub fn faces(&self) -> Option<Vec<RustFaceResult>> {
+        self.indexed.faces.as_ref().map(|faces| {
+            faces
+                .iter()
+                .map(|face| RustFaceResult {
+                    detection: RustDetection {
+                        score: face.score,
+                        box_xyxy: face.box_xyxy.to_vec(),
+                        all_keypoints: face.landmarks.iter().map(|point| point.to_vec()).collect(),
+                    },
+                    blur_value: face.blur,
+                    embedding: face.embedding.clone(),
+                    face_id: face.face_id.clone(),
+                })
+                .collect()
+        })
+    }
+
+    #[frb(sync)]
+    pub fn clip(&self) -> Option<Vec<f32>> {
+        self.indexed.clip.clone()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +114,28 @@ pub enum ModelDownloadEvent {
     },
 }
 
+/// A per-request capability; a cancelled request cannot start or continue HTTP.
+#[frb(opaque)]
+pub struct ModelDownloadCancellation {
+    pub(crate) token: CancellationToken,
+}
+
+impl ModelDownloadCancellation {
+    #[frb(sync)]
+    pub fn new(allow_downloads: bool) -> Self {
+        let token = CancellationToken::default();
+        if !allow_downloads {
+            token.cancel();
+        }
+        Self { token }
+    }
+
+    #[frb(sync)]
+    pub fn cancel(&self) {
+        self.token.cancel();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RunClipTextResult {
     pub embedding: Vec<f64>,
@@ -140,17 +151,10 @@ pub async fn init_ml_runtime(
     assets_dir: String,
     run_faces: bool,
     run_clip: bool,
-    run_pets: bool,
 ) -> Result<(), RustMlError> {
     let store = AssetStore::new(&assets_dir);
-    let paths = assets::ensure_indexing_models(
-        &store,
-        Path::new(&assets_dir),
-        run_faces,
-        run_clip,
-        run_pets,
-    )
-    .await?;
+    assets::require_cached_models(&store, &assets::indexing_assets(run_faces, run_clip, false))?;
+    let paths = assets::indexing_model_paths(&store, run_faces, run_clip, false);
     spawn_blocking_with(move || indexing::init_ml_runtime(paths), ())
         .await
         .map_err(task_error)
@@ -160,24 +164,23 @@ pub fn release_ml_runtime() {
     indexing::release_ml_runtime();
 }
 
-pub async fn analyze_image_rust(
-    req: AnalyzeImageRequest,
-) -> Result<AnalyzeImageResult, RustMlError> {
+pub fn release_clip_text_model() {
+    indexing::release_clip_text_model();
+}
+
+pub async fn analyze_image_rust(req: AnalyzeImageRequest) -> Result<MlAnalysis, RustMlError> {
     let store = AssetStore::new(&req.assets_dir);
-    let model_paths = assets::ensure_indexing_models(
+    assets::require_cached_models(
         &store,
-        Path::new(&req.assets_dir),
-        req.run_faces,
-        req.run_clip,
-        req.run_pets,
-    )
-    .await?;
+        &assets::indexing_assets(req.run_faces, req.run_clip, false),
+    )?;
+    let model_paths = assets::indexing_model_paths(&store, req.run_faces, req.run_clip, false);
     let shared_req = indexing::AnalyzeImageRequest {
         file_id: req.file_id,
         source: indexing::ImageSource::Path(req.image_path),
         run_faces: req.run_faces,
         run_clip: req.run_clip,
-        run_pets: req.run_pets,
+        run_pets: false,
         generate_face_crops: false,
         model_paths,
     };
@@ -191,7 +194,8 @@ pub async fn analyze_image_rust(
 
 pub async fn run_clip_text_rust(req: RunClipTextRequest) -> Result<RunClipTextResult, RustMlError> {
     let store = AssetStore::new(&req.assets_dir);
-    let paths = assets::ensure_clip_text(&store, Path::new(&req.assets_dir)).await?;
+    assets::require_cached_models(&store, &[assets::clip_text_asset()])?;
+    let paths = assets::clip_text_paths(&store);
     let shared_req = indexing::RunClipTextRequest {
         text: req.text,
         model_path: paths.model.to_string_lossy().into_owned(),
@@ -220,12 +224,12 @@ pub async fn preload_ml_models(
     assets_dir: String,
     run_faces: bool,
     run_clip: bool,
-    run_pets: bool,
     include_clip_text: bool,
+    cancellation: &ModelDownloadCancellation,
     progress: StreamSink<ModelDownloadEvent>,
 ) {
     let store = AssetStore::new(&assets_dir);
-    let mut selected = assets::indexing_assets(run_faces, run_clip, run_pets);
+    let mut selected = assets::indexing_assets(run_faces, run_clip, false);
     let mut labels = Vec::new();
     if run_faces {
         labels.extend(["face-detection", "face-embedding"]);
@@ -233,34 +237,42 @@ pub async fn preload_ml_models(
     if run_clip {
         labels.push("clip-image");
     }
-    if run_pets {
-        labels.extend([
-            "pet-face-detection",
-            "pet-body-detection",
-            "pet-face-embedding-dog",
-            "pet-face-embedding-cat",
-            "pet-body-embedding-dog",
-            "pet-body-embedding-cat",
-        ]);
-    }
     if include_clip_text {
         selected.push(assets::clip_text_asset());
         labels.push("clip-text");
     }
-    if let Err(error) =
-        assets::ensure_mobile_models(&store, Path::new(&assets_dir), &selected, |update| {
+    if let Err(error) = assets::ensure_mobile_models_with_cancellation(
+        &store,
+        Path::new(&assets_dir),
+        &selected,
+        |update| {
             let _ = progress.add(ModelDownloadEvent::Progress {
                 model: labels[update.asset_index].to_string(),
                 downloaded_bytes: update.asset_progress.downloaded_bytes,
                 total_bytes: update.asset_progress.total_bytes,
             });
-        })
-        .await
+        },
+        cancellation.token.clone(),
+    )
+    .await
     {
         let _ = progress.add(ModelDownloadEvent::Failed {
             error: error.into(),
         });
     }
+}
+
+pub fn are_ml_models_downloaded(
+    assets_dir: String,
+    run_faces: bool,
+    run_clip: bool,
+    include_clip_text: bool,
+) -> bool {
+    let mut selected = assets::indexing_assets(run_faces, run_clip, false);
+    if include_clip_text {
+        selected.push(assets::clip_text_asset());
+    }
+    assets::require_cached_models(&AssetStore::new(assets_dir), &selected).is_ok()
 }
 
 pub fn is_clip_text_downloaded(assets_dir: String, include_vocab: bool) -> bool {
@@ -280,7 +292,10 @@ fn task_error(error: impl std::fmt::Display) -> RustMlError {
 impl From<MlError> for RustMlError {
     fn from(value: MlError) -> Self {
         match value {
-            MlError::Decode(message) | MlError::Image(message) => Self::InvalidImage { message },
+            MlError::Decode(message)
+            | MlError::UnsupportedImage(message)
+            | MlError::ImageTooLarge(message)
+            | MlError::Image(message) => Self::InvalidImage { message },
             MlError::CorruptModel(message) => Self::CorruptModel { message },
             MlError::InvalidRequest(message)
             | MlError::Preprocess(message)
@@ -304,7 +319,7 @@ impl From<DownloadError> for RustMlError {
 
 fn is_expected_download_error(error: &DownloadError) -> bool {
     match error {
-        DownloadError::Network(_) | DownloadError::Http(_) => true,
+        DownloadError::Cancelled | DownloadError::Network(_) | DownloadError::Http(_) => true,
         DownloadError::Target { source, .. } => is_expected_download_error(source),
         DownloadError::Fallback { single, ranged } => {
             is_expected_download_error(single) && is_expected_download_error(ranged)
@@ -313,112 +328,30 @@ fn is_expected_download_error(error: &DownloadError) -> bool {
     }
 }
 
-fn to_api_analyze_image_result(result: indexing::AnalyzeImageResult) -> AnalyzeImageResult {
-    AnalyzeImageResult {
-        file_id: result.file_id,
-        decoded_image_size: RustDimensions {
-            width: result.decoded_image_size.width as i32,
-            height: result.decoded_image_size.height as i32,
+fn to_api_analyze_image_result(result: indexing::AnalyzeImageResult) -> MlAnalysis {
+    MlAnalysis {
+        indexed: Indexed {
+            file_id: result.file_id,
+            width: i64::from(result.decoded_image_size.width),
+            height: i64::from(result.decoded_image_size.height),
+            faces: result
+                .faces
+                .map(|faces| faces.into_iter().map(indexed_face).collect()),
+            clip: result.clip.map(|clip| clip.embedding),
         },
-        faces: result
-            .faces
-            .map(|faces| faces.into_iter().map(to_api_face_result).collect()),
-        clip: result.clip.map(|clip| RustClipResult {
-            embedding: clip.embedding,
-        }),
-        pet_faces: result
-            .pet_faces
-            .map(|faces| faces.into_iter().map(to_api_pet_face_result).collect()),
-        pet_bodies: result
-            .pet_bodies
-            .map(|bodies| bodies.into_iter().map(to_api_pet_body_result).collect()),
         used_coreml: result.used_coreml,
         used_webgpu: result.used_webgpu,
     }
 }
 
-fn to_api_face_result(result: types::FaceResult) -> RustFaceResult {
-    RustFaceResult {
-        detection: RustDetection {
-            score: result.detection.score,
-            box_xyxy: result.detection.box_xyxy.into_iter().collect(),
-            all_keypoints: result
-                .detection
-                .keypoints
-                .into_iter()
-                .map(|point| point.into_iter().collect())
-                .collect(),
-        },
-        blur_value: result.blur_value,
-        alignment: RustAlignmentResult {
-            affine_matrix: result
-                .alignment
-                .affine_matrix
-                .into_iter()
-                .map(|row| row.into_iter().collect())
-                .collect(),
-            center: result.alignment.center.into_iter().collect(),
-            size: result.alignment.size,
-            rotation: result.alignment.rotation,
-        },
-        embedding: result.embedding,
+fn indexed_face(result: types::FaceResult) -> IndexedFace {
+    IndexedFace {
         face_id: result.face_id,
-    }
-}
-
-fn to_api_pet_face_result(result: types::PetFaceResult) -> RustPetFaceResult {
-    RustPetFaceResult {
-        detection: RustPetFaceDetectionResult {
-            score: result.detection.score as f64,
-            box_xyxy: result
-                .detection
-                .box_xyxy
-                .into_iter()
-                .map(|v| v as f64)
-                .collect(),
-            keypoints: result
-                .detection
-                .keypoints
-                .into_iter()
-                .map(|point| point.into_iter().map(|v| v as f64).collect())
-                .collect(),
-        },
-        alignment: RustPetAlignmentResult {
-            center: result
-                .alignment
-                .center
-                .into_iter()
-                .map(|v| v as f64)
-                .collect(),
-            angle: result.alignment.angle as f64,
-            crop_size: result.alignment.crop_size as f64,
-        },
-        species: result.species,
-        face_embedding: result
-            .face_embedding
-            .into_iter()
-            .map(|v| v as f64)
-            .collect(),
-        pet_face_id: result.pet_face_id,
-    }
-}
-
-fn to_api_pet_body_result(result: types::PetBodyResult) -> RustPetBodyResult {
-    RustPetBodyResult {
-        box_xyxy: result
-            .detection
-            .box_xyxy
-            .into_iter()
-            .map(|v| v as f64)
-            .collect(),
-        score: result.detection.score as f64,
-        coco_class: result.detection.coco_class,
-        pet_body_id: result.pet_body_id,
-        body_embedding: result
-            .body_embedding
-            .into_iter()
-            .map(|v| v as f64)
-            .collect(),
+        box_xyxy: result.detection.box_xyxy,
+        landmarks: result.detection.keypoints.to_vec(),
+        score: result.detection.score,
+        blur: result.blur_value,
+        embedding: result.embedding,
     }
 }
 
@@ -427,10 +360,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn network_and_http_download_failures_keep_their_classification() {
+    fn network_and_policy_interruptions_keep_their_classification() {
         for error in [
             DownloadError::Network("timed out".into()),
             DownloadError::Http(503),
+            // A change in network or consent cancels the active transfer.
+            DownloadError::Target {
+                label: "CLIP".into(),
+                source: Box::new(DownloadError::Cancelled),
+            },
             DownloadError::Target {
                 label: "CLIP".into(),
                 source: Box::new(DownloadError::Fallback {
@@ -459,7 +397,6 @@ mod tests {
                 actual: 5,
             },
             DownloadError::InvalidTarget("invalid asset".into()),
-            DownloadError::Cancelled,
         ] {
             let error = DownloadError::Target {
                 label: "CLIP".into(),

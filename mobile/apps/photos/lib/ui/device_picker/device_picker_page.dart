@@ -13,6 +13,7 @@ import "package:photos/models/selected_files.dart";
 import "package:photos/module/metadata/local_file.dart";
 import "package:photos/ui/components/bottom_action_bar/action_bar_widget.dart";
 import "package:photos/ui/components/collection_share_badge.dart";
+import "package:photos/ui/components/progress_button.dart";
 import "package:photos/ui/components/selection_preview_button.dart";
 import "package:photos/ui/components/thumbnail_list_item.dart";
 import "package:photos/ui/device_picker/device_media_library.dart";
@@ -25,6 +26,7 @@ import "package:photos/ui/viewer/gallery/state/gallery_boundaries_provider.dart"
 
 Future<List<AssetEntity>?> showDevicePicker(
   BuildContext context, {
+  SelectionIdentities? identities,
   RequestType requestType = RequestType.common,
   int? selectionLimit = maxPickAssetLimit,
   bool allowEmptySelection = false,
@@ -33,6 +35,7 @@ Future<List<AssetEntity>?> showDevicePicker(
 }) => Navigator.of(context).push<List<AssetEntity>>(
   MaterialPageRoute(
     builder: (_) => DevicePickerPage(
+      identities: identities,
       requestType: requestType,
       selectionLimit: selectionLimit,
       allowEmptySelection: allowEmptySelection,
@@ -44,16 +47,15 @@ Future<List<AssetEntity>?> showDevicePicker(
 
 typedef DevicePickerContents = ({
   DevicePickerController model,
-  Widget Function(SelectedFiles files, {DevicePickerFileLoader? loadFiles})
-  media,
+  Widget Function(SelectedFiles files) media,
   Widget Function(ValueChanged<AssetPathEntity>) albums,
-  Widget Function(Widget media, Widget preview, Widget addButton) browser,
 });
 
 class DevicePickerPage extends StatefulWidget {
   const DevicePickerPage({
     super.key,
     this.library,
+    this.identities,
     this.requestType = RequestType.common,
     this.selectionLimit = maxPickAssetLimit,
     this.allowEmptySelection = false,
@@ -64,6 +66,7 @@ class DevicePickerPage extends StatefulWidget {
 
   final Widget Function(DevicePickerContents)? contentBuilder;
   final DeviceMediaLibrary? library;
+  final SelectionIdentities? identities;
   final RequestType requestType;
   final int? selectionLimit;
   final bool allowEmptySelection;
@@ -175,7 +178,7 @@ class _DevicePickerPageState extends State<DevicePickerPage>
     if (_model.selection.isEmpty || _model.confirming) return;
     setState(() => _albumMenu = false);
     final files = _model.selection
-        .map((asset) => fileFromAsset('', asset)..duration = asset.duration)
+        .map((asset) => fileFromAsset('', asset))
         .toList();
     final shouldAdd = await Navigator.of(context).push<bool>(
       MaterialPageRoute<bool>(
@@ -193,7 +196,6 @@ class _DevicePickerPageState extends State<DevicePickerPage>
                   files.length - 1,
                   'device_picker_selection',
                   mode: DetailPageMode.selection,
-                  isLocalOnlyContext: true,
                   showEditAction: false,
                   showGalleryFilmstrip: true,
                   selectionLimit: widget.selectionLimit,
@@ -243,18 +245,8 @@ class _DevicePickerPageState extends State<DevicePickerPage>
   @override
   Widget build(BuildContext context) {
     if (widget.contentBuilder case final builder?) {
-      return builder((
-        model: _model,
-        media: _grid,
-        albums: _albumList,
-        browser: _browser,
-      ));
+      return builder((model: _model, media: _grid, albums: _albumList));
     }
-    return _browser();
-  }
-
-  Widget _browser([Widget? media, Widget? preview, Widget? addButton]) {
-    final external = media != null;
     final colors = context.componentColors;
     return GalleryBoundariesProvider(
       child: AnnotatedRegion<SystemUiOverlayStyle>(
@@ -286,22 +278,16 @@ class _DevicePickerPageState extends State<DevicePickerPage>
                       child: Row(
                         children: [
                           IconButtonComponent(
-                            icon: external
-                                ? const BackButtonIcon()
-                                : const HugeIcon(
-                                    icon: HugeIcons.strokeRoundedCancel01,
-                                    size: IconSizes.medium,
-                                  ),
-                            tooltip: external
-                                ? context.strings.back
-                                : context.strings.close,
+                            icon: const HugeIcon(
+                              icon: HugeIcons.strokeRoundedCancel01,
+                              size: IconSizes.medium,
+                            ),
+                            tooltip: context.strings.close,
                             size: 48,
                             iconSize: IconSizes.medium,
                             onTap: () {
                               if (_albumMenu) {
                                 setState(() => _albumMenu = false);
-                              } else if (external) {
-                                Navigator.maybePop(context);
                               } else {
                                 Navigator.pop(context);
                               }
@@ -339,24 +325,21 @@ class _DevicePickerPageState extends State<DevicePickerPage>
                           ),
                           SizedBox.square(
                             dimension: 48,
-                            child:
-                                preview ??
-                                ListenableBuilder(
-                                  listenable: _model.selectionChanges,
-                                  builder: (context, _) =>
-                                      _model.selection.isEmpty
-                                      ? const SizedBox.shrink()
-                                      : SelectionPreviewButton(
-                                          file: fileFromAsset(
-                                            '',
-                                            _model.selection.last,
-                                          ),
-                                          count: _model.selectionCount,
-                                          onTap: _model.confirming
-                                              ? null
-                                              : _previewSelection,
-                                        ),
-                                ),
+                            child: ListenableBuilder(
+                              listenable: _model.selectionChanges,
+                              builder: (context, _) => _model.selection.isEmpty
+                                  ? const SizedBox.shrink()
+                                  : SelectionPreviewButton(
+                                      file: fileFromAsset(
+                                        '',
+                                        _model.selection.last,
+                                      ),
+                                      count: _model.selectionCount,
+                                      onTap: _model.confirming
+                                          ? null
+                                          : _previewSelection,
+                                    ),
+                            ),
                           ),
                         ],
                       ),
@@ -372,18 +355,13 @@ class _DevicePickerPageState extends State<DevicePickerPage>
                               Expanded(
                                 child: Stack(
                                   children: [
-                                    Positioned.fill(
-                                      child: media ?? _grid(null),
-                                    ),
+                                    Positioned.fill(child: _grid(null)),
                                     PositionedDirectional(
                                       end: Spacing.lg,
                                       bottom: Spacing.sm,
                                       child: ListenableBuilder(
                                         listenable: _model.selectionChanges,
                                         builder: (context, _) {
-                                          if (external) {
-                                            return const SizedBox.shrink();
-                                          }
                                           final count = _model.selectionCount;
                                           final limit = _model.selectionLimit;
                                           final summary = limit == null
@@ -418,11 +396,10 @@ class _DevicePickerPageState extends State<DevicePickerPage>
                                   ],
                                 ),
                               ),
-                              addButton ??
-                                  _DevicePickerBoundary(
-                                    position: BoundaryPosition.bottom,
-                                    child: _addButton(_addSelected),
-                                  ),
+                              _DevicePickerBoundary(
+                                position: BoundaryPosition.bottom,
+                                child: _addButton(_addSelected),
+                              ),
                             ],
                           ),
                         ),
@@ -506,10 +483,7 @@ class _DevicePickerPageState extends State<DevicePickerPage>
     );
   }
 
-  Widget _grid(
-    SelectedFiles? selectedFiles, {
-    DevicePickerFileLoader? loadFiles,
-  }) {
+  Widget _grid(SelectedFiles? selectedFiles) {
     if (!_model.hasAccess && !_model.refreshing) {
       return _DevicePickerMessage(
         message: context.strings.devicePickerPermissionHint,
@@ -551,7 +525,7 @@ class _DevicePickerPageState extends State<DevicePickerPage>
     return DevicePickerGallery(
       model: _model,
       selectedFiles: selectedFiles,
-      loadFiles: loadFiles,
+      identities: widget.identities,
       header: limitedAccessNotice,
       footer: Column(
         children: [
@@ -616,32 +590,13 @@ class PickerAddButton extends StatelessWidget {
           Spacing.xl,
           Spacing.sm,
         ),
-        child: Stack(
-          children: [
-            ButtonComponent(
-              label: progressLabel ?? label ?? context.strings.addSelected,
-              variant: progressLabel == null
-                  ? ButtonComponentVariant.primary
-                  : ButtonComponentVariant.neutral,
-              isDisabled: isDisabled && progressLabel == null,
-              isBusy: progressLabel != null,
-              onTap: onTap,
-              shouldSurfaceExecutionStates: progressLabel == null,
-              shouldShowSuccessState: false,
-            ),
-            if (progressLabel != null)
-              Positioned(
-                left: Radii.button,
-                right: Radii.button,
-                bottom: 0,
-                child: LinearProgressIndicator(
-                  value: progress,
-                  minHeight: Spacing.xs,
-                  color: context.componentColors.primaryDark,
-                  backgroundColor: Colors.transparent,
-                ),
-              ),
-          ],
+        child: ProgressButton(
+          label: label ?? context.strings.addSelected,
+          isDisabled: isDisabled,
+          onTap: onTap,
+          shouldShowSuccessState: false,
+          progressLabel: progressLabel,
+          progress: progress,
         ),
       ),
     ),

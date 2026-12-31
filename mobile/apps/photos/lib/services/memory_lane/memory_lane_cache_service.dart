@@ -5,6 +5,7 @@ import "package:logging/logging.dart";
 import "package:path/path.dart" as p;
 import "package:path_provider/path_provider.dart";
 import "package:photos/models/memory_lane/memory_lane_models.dart";
+import "package:photos/utils/cache_util.dart";
 import "package:synchronized/synchronized.dart";
 
 class MemoryLaneCacheService {
@@ -38,8 +39,7 @@ class MemoryLaneCacheService {
     await _lock.synchronized(() async {
       _cacheFile = file;
       if (!await file.exists()) {
-        _cache = MemoryLaneCachePayload.empty();
-        await _writeCacheUnsafe();
+        await _writeCacheUnsafe(MemoryLaneCachePayload.empty());
       } else {
         await _loadCacheUnsafe();
       }
@@ -49,10 +49,7 @@ class MemoryLaneCacheService {
 
   Future<MemoryLaneCachePayload> getCache() async {
     await _ensureInitialized();
-    return _lock.synchronized(() async {
-      _cache ??= await _loadCacheUnsafe();
-      return _cache!;
-    });
+    return _lock.synchronized(_loadCacheUnsafe);
   }
 
   Future<MemoryLanePersonTimeline?> getTimeline(String personId) async {
@@ -60,8 +57,10 @@ class MemoryLaneCacheService {
     return cache[personId];
   }
 
-  Future<MemoryLaneSchedule?> getCurrentMemoriesStripSchedule() async {
-    final cache = await getCache();
+  Future<MemoryLaneSchedule?> getCurrentMemoriesStripSchedule() async =>
+      _currentSchedule(await getCache());
+
+  MemoryLaneSchedule? _currentSchedule(MemoryLaneCachePayload cache) {
     final nowMicros = DateTime.now().microsecondsSinceEpoch;
     for (final entry in cache.memoriesStripSchedule.entries) {
       final timeline = cache.timelines[entry.key];
@@ -79,72 +78,71 @@ class MemoryLaneCacheService {
     return null;
   }
 
+  Future<bool> isCurrentSchedule(
+    MemoryLaneSchedule schedule,
+    MemoryLanePersonTimeline timeline,
+  ) async => _isCurrent(await getCache(), schedule, timeline);
+
+  // Both the slot and its entries can be replaced for the same subject.
+  bool _isCurrent(
+    MemoryLaneCachePayload cache,
+    MemoryLaneSchedule schedule,
+    MemoryLanePersonTimeline timeline,
+  ) =>
+      identical(_currentSchedule(cache), schedule) &&
+      identical(cache[schedule.personID], timeline);
+
   Future<MemoryLaneComputeLogEntry?> getComputeLogEntry(String personId) async {
     final cache = await getCache();
     return cache.computeLog[personId];
   }
 
-  Future<Map<String, MemoryLaneComputeLogEntry>> getComputeLog() async {
-    final cache = await getCache();
-    return Map<String, MemoryLaneComputeLogEntry>.from(cache.computeLog);
-  }
-
-  Future<void> updateMemoriesStripSchedule(
+  Future<bool> updateMemoriesStripSchedule(
     Set<String> invalid,
-    MemoryLaneSchedule? schedule,
-  ) async {
+    MemoryLaneSchedule? schedule, {
+    MemoryLaneSchedule? deferred,
+    bool Function(MemoryLaneCachePayload)? isCurrent,
+  }) async {
     if (invalid.isEmpty && schedule == null) {
-      return;
+      return false;
     }
     await _ensureInitialized();
-    await _lock.synchronized(() async {
+    return _lock.synchronized(() async {
       final currentCache = await _loadCacheUnsafe();
-      var updatedCache = currentCache.copyWithoutMemoriesStripScheduleEntries(
+      if (isCurrent != null && !isCurrent(currentCache)) return false;
+      if (schedule == null &&
+          !invalid.any(currentCache.memoriesStripSchedule.containsKey)) {
+        return false;
+      }
+      final updatedCache = currentCache.copyWithoutMemoriesStripScheduleEntries(
         invalid,
       );
-      if (schedule != null) {
-        updatedCache = updatedCache.copyWithMemoriesStripScheduleEntry(
-          schedule.personID,
-          schedule,
-        );
+      for (final slot in [?schedule, ?deferred]) {
+        updatedCache.memoriesStripSchedule[slot.personID] = slot;
       }
-      _cache = updatedCache;
-      await _writeCacheUnsafe();
+      await _writeCacheUnsafe(updatedCache, removalOnly: schedule == null);
+      return identical(_cache, updatedCache);
     });
   }
 
-  Future<void> markScheduleCompletelySeen(MemoryLaneSchedule schedule) async {
+  Future<void> markScheduleCompletelySeen(
+    MemoryLaneSchedule schedule,
+    MemoryLanePersonTimeline timeline,
+  ) async {
     await _ensureInitialized();
     await _lock.synchronized(() async {
       final currentCache = await _loadCacheUnsafe();
-      final current = currentCache.memoriesStripSchedule[schedule.personID];
-      if (current == null ||
-          current.beginShowingAt != schedule.beginShowingAt ||
-          current.isCluster != schedule.isCluster) {
-        return;
-      }
-      _cache = currentCache.copyWithMemoriesStripScheduleEntry(
-        current.personID,
+      if (!_isCurrent(currentCache, schedule, timeline)) return;
+      final updatedCache = currentCache.copyWithMemoriesStripScheduleEntry(
+        schedule.personID,
         MemoryLaneSchedule(
-          personID: current.personID,
-          isCluster: current.isCluster,
-          beginShowingAt: current.beginShowingAt,
+          personID: schedule.personID,
+          isCluster: schedule.isCluster,
+          beginShowingAt: schedule.beginShowingAt,
           lastCompletelySeenAt: DateTime.now().microsecondsSinceEpoch,
         ),
       );
-      await _writeCacheUnsafe();
-    });
-  }
-
-  Future<void> removeMemoriesStripSchedule(String personId) async {
-    await _ensureInitialized();
-    await _lock.synchronized(() async {
-      final currentCache = await _loadCacheUnsafe();
-      if (!currentCache.memoriesStripSchedule.containsKey(personId)) {
-        return;
-      }
-      _cache = currentCache.copyWithoutMemoriesStripScheduleEntries({personId});
-      await _writeCacheUnsafe();
+      await _writeCacheUnsafe(updatedCache);
     });
   }
 
@@ -155,30 +153,12 @@ class MemoryLaneCacheService {
   ) async {
     await _ensureInitialized();
     await _lock.synchronized(() async {
-      if (!isCurrent()) return false;
       final currentCache = await _loadCacheUnsafe();
-      _cache = currentCache
+      if (!isCurrent()) return;
+      final updatedCache = currentCache
           .copyWithTimeline(timeline)
           .copyWithComputeLogEntry(log);
-      await _writeCacheUnsafe();
-    });
-  }
-
-  Future<void> removeComputeLogEntry(String personId) async {
-    await _ensureInitialized();
-    await _lock.synchronized(() async {
-      final currentCache = await _loadCacheUnsafe();
-      if (!currentCache.computeLog.containsKey(personId)) {
-        return;
-      }
-      final updatedLog = Map<String, MemoryLaneComputeLogEntry>.from(
-        currentCache.computeLog,
-      )..remove(personId);
-      _cache = currentCache.copyWithComputeLog(
-        entries: updatedLog,
-        logVersion: currentCache.computeLogVersion,
-      );
-      await _writeCacheUnsafe();
+      await _writeCacheUnsafe(updatedCache);
     });
   }
 
@@ -189,41 +169,27 @@ class MemoryLaneCacheService {
       if (currentCache.computeLogVersion == version) {
         return;
       }
-      _cache = currentCache.copyWithComputeLog(
+      final updatedCache = currentCache.copyWithComputeLog(
         entries: {},
         logVersion: version,
       );
-      await _writeCacheUnsafe();
+      await _writeCacheUnsafe(updatedCache);
     });
   }
 
-  Future<bool> removeTimeline(String personId) async {
+  Future<void> removeTimeline(String personId) async {
     await _ensureInitialized();
-    return await _lock.synchronized(() async {
+    await _lock.synchronized(() async {
       final currentCache = await _loadCacheUnsafe();
-      if (!currentCache.timelines.containsKey(personId)) {
-        return false;
+      if (!currentCache.timelines.containsKey(personId) &&
+          !currentCache.memoriesStripSchedule.containsKey(personId) &&
+          !currentCache.computeLog.containsKey(personId)) {
+        return;
       }
-      final updatedCache = currentCache.copyWithoutPerson(personId);
-      _cache = updatedCache;
-      await _writeCacheUnsafe();
-      return true;
-    });
-  }
-
-  Future<void> replaceAll(MemoryLaneCachePayload payload) async {
-    await _ensureInitialized();
-    await _lock.synchronized(() async {
-      _cache = payload;
-      await _writeCacheUnsafe();
-    });
-  }
-
-  Future<void> clear() async {
-    await _ensureInitialized();
-    await _lock.synchronized(() async {
-      _cache = MemoryLaneCachePayload.empty();
-      await _writeCacheUnsafe();
+      await _writeCacheUnsafe(
+        currentCache.copyWithoutPerson(personId),
+        removalOnly: true,
+      );
     });
   }
 
@@ -252,26 +218,31 @@ class MemoryLaneCacheService {
       }
       _cache = MemoryLaneCachePayload.fromJson(decoded);
       return _cache!;
+    } on FileSystemException {
+      rethrow;
     } catch (error, stackTrace) {
       _logger.severe("Failed to read Memory Lane cache", error, stackTrace);
-      _cache = MemoryLaneCachePayload.empty();
-      await _writeCacheUnsafe();
+      await _writeCacheUnsafe(MemoryLaneCachePayload.empty());
       return _cache!;
     }
   }
 
-  Future<void> _writeCacheUnsafe() async {
+  Future<void> _writeCacheUnsafe(
+    MemoryLaneCachePayload payload, {
+    bool removalOnly = false,
+  }) async {
     final file = _cacheFile;
     if (file == null) {
       _logger.severe("Faces timeline cache file missing during write");
       return;
     }
-    final payload = _cache ?? MemoryLaneCachePayload.empty();
     try {
-      await file.writeAsString(payload.toEncodedJson(), flush: true);
-    } catch (error, stackTrace) {
+      await writeJsonAtomically(file, payload.toEncodedJson(), flush: true);
+    } on FileSystemException catch (error, stackTrace) {
       _logger.severe("Failed to write Memory Lane cache", error, stackTrace);
-      rethrow;
+      // A hidden person must disappear even if the cache is unwritable.
+      if (!removalOnly) rethrow;
     }
+    _cache = payload;
   }
 }

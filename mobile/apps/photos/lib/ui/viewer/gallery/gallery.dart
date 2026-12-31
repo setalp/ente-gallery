@@ -1,6 +1,7 @@
 import 'dart:async';
 import "dart:io";
 
+import 'package:collection/collection.dart' show lowerBound;
 import "package:ente_components/ente_components.dart" show AppBarCollapseSpacer;
 import "package:ente_pure_utils/ente_pure_utils.dart";
 import 'package:ente_ui/components/loading_widget.dart';
@@ -17,6 +18,7 @@ import "package:photos/events/gallery_layout_changed_event.dart";
 import "package:photos/events/homepage_swipe_to_select_in_progress_event.dart";
 import 'package:photos/events/local_photos_updated_event.dart';
 import 'package:photos/events/tab_changed_event.dart';
+import 'package:photos/models/file/extensions/file_props.dart';
 import 'package:photos/models/file/file.dart';
 import "package:photos/models/file/file_sort_order.dart";
 import 'package:photos/models/file_load_result.dart';
@@ -38,11 +40,9 @@ import "package:photos/ui/viewer/gallery/state/boundary_reporter_mixin.dart";
 import "package:photos/ui/viewer/gallery/state/gallery_boundaries_provider.dart";
 import "package:photos/ui/viewer/gallery/state/gallery_context_state.dart";
 import "package:photos/ui/viewer/gallery/state/gallery_files_inherited_widget.dart";
-import "package:photos/ui/viewer/gallery/state/inherited_search_filter_data.dart";
 import "package:photos/ui/viewer/gallery/swipe_selection_wrapper.dart";
 import "package:photos/ui/viewer/gallery/swipe_to_select_helper.dart";
 import "package:photos/utils/file_sort_util.dart";
-import "package:photos/utils/hierarchical_search_util.dart";
 import "package:photos/utils/widget_util.dart";
 
 typedef GalleryLoader =
@@ -65,7 +65,6 @@ class Gallery extends StatefulWidget {
   final List<EnteFile>? initialFiles;
   final Stream<FilesUpdatedEvent>? reloadEvent;
   final List<Stream<Event>>? forceReloadEvents;
-  final Set<EventType> removalEventTypes;
   final SelectedFiles? selectedFiles;
   final String tagPrefix;
   final GalleryAppBarConfig? appBar;
@@ -115,7 +114,6 @@ class Gallery extends StatefulWidget {
     this.initialFiles,
     this.reloadEvent,
     this.forceReloadEvents,
-    this.removalEventTypes = const {},
     this.header,
     this.scrollInitialPlaceholder = false,
     this.footer = const SizedBox(height: 212),
@@ -182,6 +180,8 @@ class GalleryState extends State<Gallery> with WidgetsBindingObserver {
   ModalRoute<dynamic>? _layoutPreviewRoute;
   bool _needsLayoutRefresh = false;
   int _activeFileLoads = 0;
+  bool _isLoadingFiles = false;
+  bool _needsAnotherFullReload = false;
   List<EnteFile> _allGalleryFiles = [];
   final _scrollController = ScrollController();
   final _headerKey = GlobalKey();
@@ -195,7 +195,6 @@ class GalleryState extends State<Gallery> with WidgetsBindingObserver {
   List<EnteFile> _allFilesWithDummies = [];
   SwipeToSelectHelper? _swipeHelper;
   final _swipeActiveNotifier = ValueNotifier<bool>(false);
-  InheritedSearchFilterData? _inheritedSearchFilterData;
   InheritedGalleryBoundaries? _boundariesProvider;
   late String _automationScrollIdentifier;
 
@@ -236,20 +235,22 @@ class GalleryState extends State<Gallery> with WidgetsBindingObserver {
         });
     if (widget.reloadEvent != null) {
       _reloadEventSubscription = widget.reloadEvent!.listen((event) async {
-        bool shouldReloadFromDB = true;
-        if (event.source == 'uploadCompleted') {
-          shouldReloadFromDB = _shouldReloadOnUploadCompleted(event);
-        } else if (event.source == 'fileMissingLocal') {
-          shouldReloadFromDB = _shouldReloadOnFileMissingLocal(event);
-        }
-        if (!shouldReloadFromDB) {
-          final bool hasCalledSetState = _onFilesLoaded(_allGalleryFiles);
-          _logger.info(
-            'Skip softRefresh from DB on ${event.reason}, processed updated in memory with setStateReload $hasCalledSetState',
-          );
+        if (event.type == EventType.metadataUpdated &&
+            (widget.galleryType == GalleryType.homepage ||
+                widget.fileToJumpTo != null) &&
+            _allFilesLoaded &&
+            _activeFileLoads == 0 &&
+            event.updatedFiles.every(_applyMetadata)) {
           return;
         }
-
+        final selection = widget.selectedFiles;
+        if (event is LocalPhotosUpdatedEvent &&
+            event.isRemoval &&
+            selection != null &&
+            selection.files.isNotEmpty) {
+          final removed = selection.files.where(event.removes).toSet();
+          if (removed.isNotEmpty) selection.unSelectAll(removed);
+        }
         if (event is LocalPhotosAddedEvent &&
             await _tryAddNewLocalFiles(event)) {
           return;
@@ -267,14 +268,7 @@ class GalleryState extends State<Gallery> with WidgetsBindingObserver {
           _logger.info(
             "${isPriorityEvent ? 'Priority' : 'Soft'} refresh on ${event.reason}",
           );
-          final result = await _loadFiles();
-          final bool hasTriggeredSetState = _onFilesLoaded(result.files);
-          if (hasTriggeredSetState && kDebugMode) {
-            _logger.info("Reloaded gallery on ${event.reason}");
-          }
-          if (!hasTriggeredSetState && mounted) {
-            _updateGalleryGroups();
-          }
+          _loadFilesOneAtATime();
         });
       });
     }
@@ -306,8 +300,7 @@ class GalleryState extends State<Gallery> with WidgetsBindingObserver {
                 if (!mounted) return;
                 groupHeaderExtent = measuredHeaderExtent ?? groupHeaderExtent;
               }
-              final result = await _loadFiles();
-              _setFilesAndReload(result.files);
+              _loadFilesOneAtATime();
             });
           }),
         );
@@ -319,16 +312,7 @@ class GalleryState extends State<Gallery> with WidgetsBindingObserver {
       _onFilesLoaded(widget.initialFiles!);
     }
 
-    _loadFiles(limit: kInitialLoadLimit).then((result) async {
-      _setFilesAndReload(result.files);
-      if (result.hasMore) {
-        final result = await _loadFiles();
-        _setFilesAndReload(result.files);
-        _allFilesLoaded = true;
-      } else {
-        _allFilesLoaded = true;
-      }
-    });
+    _loadFilesOneAtATime(firstLimit: kInitialLoadLimit);
 
     if (!_groupType.showGroupHeader()) {
       groupHeaderExtent = GalleryGroups.spacing;
@@ -383,7 +367,6 @@ class GalleryState extends State<Gallery> with WidgetsBindingObserver {
       ++_layoutChangeGeneration;
       if (groupHeaderExtent == null) _needsLayoutRefresh = true;
     }
-    _inheritedSearchFilterData = InheritedSearchFilterData.maybeOf(context);
     final boundaries = GalleryBoundariesProvider.of(context);
     if (_boundariesProvider != boundaries) {
       _boundariesProvider?.selectionSheetMinHeightNotifier.removeListener(
@@ -713,101 +696,42 @@ class GalleryState extends State<Gallery> with WidgetsBindingObserver {
   }
 
   void _setFilesAndReload(List<EnteFile> files) {
-    final hasReloaded = _onFilesLoaded(files);
-    if (!hasReloaded && mounted) {
+    _onFilesLoaded(files);
+    if (mounted) {
       _updateGalleryGroups();
     }
   }
 
-  bool _shouldReloadOnUploadCompleted(FilesUpdatedEvent event) {
-    bool shouldReloadFromDB = true;
-    if (event.source == 'uploadCompleted') {
-      final Map<int, EnteFile> genIDToUploadedFiles = {};
-      for (int i = 0; i < event.updatedFiles.length; i++) {
-        if (event.updatedFiles[i].generatedID == null) {
-          return true;
-        }
-        genIDToUploadedFiles[event.updatedFiles[i].generatedID!] =
-            event.updatedFiles[i];
-      }
-      for (int i = 0; i < _allGalleryFiles.length; i++) {
-        final file = _allGalleryFiles[i];
-        if (file.generatedID == null) {
-          continue;
-        }
-        final updateFile = genIDToUploadedFiles[file.generatedID!];
-        if (updateFile != null &&
-            updateFile.localID == file.localID &&
-            areFromSameDay(
-              updateFile.creationTime ?? 0,
-              file.creationTime ?? 0,
-            )) {
-          final file = _allGalleryFiles[i];
-          if (widget.selectedFiles != null) {
-            widget.selectedFiles!.mutateFile(file, () {
-              file.applyUploadedData(updateFile);
-            });
-          } else {
-            file.applyUploadedData(updateFile);
-          }
-          genIDToUploadedFiles.remove(file.generatedID!);
-        }
-      }
-      shouldReloadFromDB = genIDToUploadedFiles.isNotEmpty;
-    }
-    return shouldReloadFromDB;
-  }
-
-  bool _shouldReloadOnFileMissingLocal(FilesUpdatedEvent event) {
-    bool shouldReloadFromDB = true;
-    if (event.source != 'fileMissingLocal' ||
-        event.type != EventType.deletedFromEverywhere) {
-      _logger.warning(
-        "Invalid event source or type for fileMissingLocal: ${event.source} ${event.type}",
-      );
-      return true;
-    }
-    final Map<int, EnteFile> genIDToUploadedFiles = {};
-    for (int i = 0; i < event.updatedFiles.length; i++) {
-      if (event.updatedFiles[i].generatedID == null ||
-          event.updatedFiles[i].localID == null ||
-          event.updatedFiles[i].isUploaded) {
-        _logger.warning(
-          "Invalid file in updatedFiles: ${event.updatedFiles[i].localID} ${event.updatedFiles[i].generatedID} ${event.updatedFiles[i].isUploaded}",
-        );
-        return shouldReloadFromDB;
-      }
-      genIDToUploadedFiles[event.updatedFiles[i].generatedID!] =
-          event.updatedFiles[i];
-    }
-    final List<EnteFile> newAllGalleryFiles = [];
-    for (int i = 0; i < _allGalleryFiles.length; i++) {
-      final file = _allGalleryFiles[i];
-      if (file.generatedID == null) {
-        newAllGalleryFiles.add(file);
-        continue;
-      }
-      final updateFile = genIDToUploadedFiles[file.generatedID!];
-      if (updateFile != null &&
-          areFromSameDay(
-            updateFile.creationTime ?? 0,
-            file.creationTime ?? 0,
-          )) {
-        genIDToUploadedFiles.remove(file.generatedID!);
-      } else {
-        newAllGalleryFiles.add(file);
-      }
-    }
-    shouldReloadFromDB = genIDToUploadedFiles.isNotEmpty;
-    if (!shouldReloadFromDB) {
-      _allGalleryFiles = newAllGalleryFiles;
-    }
-    return shouldReloadFromDB;
-  }
-
-  bool _onFilesLoaded(List<EnteFile> files) {
+  void _onFilesLoaded(List<EnteFile> files) {
     _allGalleryFiles = files;
     _hasLoadedFiles = true;
+  }
+
+  // Home and date jumps are in capture order. Avoid reloading for each
+  // EXIF batch unless an item changed position, dimensions or identity.
+  bool _applyMetadata(EnteFile update) {
+    final files = _allGalleryFiles;
+    final start = lowerBound(files, update, compare: _compareGalleryFiles);
+    for (var i = start; i < files.length; i++) {
+      final file = files[i];
+      if (_compareGalleryFiles(file, update) != 0) break;
+      if (file.generatedID != update.generatedID ||
+          file.localID != update.localID) {
+        continue;
+      }
+      if (file.mediaRevision != update.mediaRevision ||
+          file.isLiveOrMotionPhoto != update.isLiveOrMotionPhoto ||
+          file.width != update.width ||
+          file.height != update.height) {
+        return false;
+      }
+      file
+        ..fileSize = update.fileSize
+        ..metadataVersion = update.metadataVersion
+        ..location = update.location
+        ..pubMmdEncodedJson = update.pubMmdEncodedJson;
+      return true;
+    }
     return false;
   }
 
@@ -841,11 +765,19 @@ class GalleryState extends State<Gallery> with WidgetsBindingObserver {
             .toList()
           ..sort(_compareGalleryFiles);
     if (filesToAdd.isNotEmpty) {
+      if (_allGalleryFiles.isNotEmpty &&
+          _carriesLocalDateTime(_allGalleryFiles) !=
+              _carriesLocalDateTime(filesToAdd)) {
+        return false;
+      }
       _setFilesAndReload(_mergeGalleryFiles(filesToAdd));
     }
     _logger.info('Added ${filesToAdd.length} new local files in memory');
     return true;
   }
+
+  bool _carriesLocalDateTime(List<EnteFile> files) =>
+      files.any((file) => file.localDateTime != null);
 
   List<EnteFile> _mergeGalleryFiles(List<EnteFile> filesToAdd) {
     final merged = <EnteFile>[];
@@ -869,7 +801,9 @@ class GalleryState extends State<Gallery> with WidgetsBindingObserver {
   }
 
   int _compareGalleryFiles(EnteFile first, EnteFile second) {
-    var result = (first.creationTime ?? 0).compareTo(second.creationTime ?? 0);
+    var result = (first.localDateTime ?? first.creationTime ?? 0).compareTo(
+      second.localDateTime ?? second.creationTime ?? 0,
+    );
     if (result == 0) {
       result = (first.modificationTime ?? 0).compareTo(
         second.modificationTime ?? 0,
@@ -885,6 +819,49 @@ class GalleryState extends State<Gallery> with WidgetsBindingObserver {
         allFiles: _allFilesWithDummies,
         selectedFiles: widget.selectedFiles!,
       );
+    }
+  }
+
+  void _loadFilesOneAtATime({int? firstLimit}) {
+    if (_isLoadingFiles) {
+      _needsAnotherFullReload = true;
+      return;
+    }
+    _isLoadingFiles = true;
+    unawaited(
+      _drainFileLoads(firstLimit).whenComplete(() => _isLoadingFiles = false),
+    );
+  }
+
+  Future<void> _drainFileLoads(int? firstLimit) async {
+    int? limit = firstLimit;
+    do {
+      _needsAnotherFullReload = false;
+      try {
+        await _loadAndShowFiles(limit);
+      } catch (_) {
+        if (!_needsAnotherFullReload || !mounted) rethrow;
+      }
+      limit = null;
+    } while (_needsAnotherFullReload && mounted);
+  }
+
+  Future<void> _loadAndShowFiles(int? limit) async {
+    final result = await _loadFiles(limit: limit);
+    _setFilesAndReload(result.files);
+    if (limit != null && result.hasMore) {
+      _needsAnotherFullReload = true;
+    } else {
+      _allFilesLoaded = true;
+      final selection = widget.selectedFiles;
+      // External picker searches share their selection across filtered views.
+      if (mounted &&
+          widget.galleryType == GalleryType.homepage &&
+          !widget.inSelectionMode &&
+          selection != null &&
+          selection.files.isNotEmpty) {
+        selection.retainFiles(result.files.toSet());
+      }
     }
   }
 
@@ -913,23 +890,6 @@ class GalleryState extends State<Gallery> with WidgetsBindingObserver {
 
       if (sortOrder.isFilename) {
         sortFilesByName(result.files, sortOrder);
-      }
-
-      if (!result.hasMore) {
-        if (!mounted) {
-          return result;
-        }
-        final inheritedSearchFilterData = _inheritedSearchFilterData;
-        final searchFilterDataProvider =
-            inheritedSearchFilterData?.isHierarchicalSearchable == true
-            ? inheritedSearchFilterData!.searchFilterDataProvider
-            : null;
-        if (searchFilterDataProvider != null &&
-            !searchFilterDataProvider.isSearchingNotifier.value) {
-          unawaited(
-            curateFilters(searchFilterDataProvider, result.files, context),
-          );
-        }
       }
 
       return result;
@@ -1119,7 +1079,6 @@ class GalleryState extends State<Gallery> with WidgetsBindingObserver {
                       limitSelectionToOne: false,
                       tag: widget.tagPrefix,
                       photoGridSize: photoGridSize,
-                      currentUserID: null,
                     ),
                   ),
                 ),

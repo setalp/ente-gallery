@@ -3,8 +3,6 @@ import "package:ente_components/hugeicons.dart";
 import "package:ente_strings/ente_strings.dart";
 import "package:flutter/material.dart";
 import "package:logging/logging.dart";
-import "package:photos/core/event_bus.dart";
-import "package:photos/events/people_changed_event.dart";
 import "package:photos/models/file_load_result.dart";
 import "package:photos/models/ml/face/person.dart";
 import "package:photos/models/selected_files.dart";
@@ -43,7 +41,8 @@ class _PickPersonCoverPhotoWidgetState
   @override
   void initState() {
     super.initState();
-    _selectedFiles = SelectedFiles()..addListener(_onSelectionChanged);
+    _selectedFiles = SelectedFiles.forPicker()
+      ..addListener(_onSelectionChanged);
   }
 
   @override
@@ -61,20 +60,11 @@ class _PickPersonCoverPhotoWidgetState
         widget.personEntity,
         selectedFile,
       );
-      Bus.instance.fire(
-        PeopleChangedEvent(
-          type: PeopleEventType.saveOrEditPerson,
-          person: result.person,
-        ),
-      );
       if (!mounted) return;
-      if (result.contactPictureUpdateFailed) {
-        showShortToast(context, "Failed to update contact picture");
-      }
-      Navigator.pop(context, result.person);
+      Navigator.pop(context, result);
     } catch (e, s) {
       _logger.warning(
-        "Failed to update cover for person ${widget.personEntity.remoteID} using file ${selectedFile.uploadedFileID}",
+        "Failed to update cover for person ${widget.personEntity.remoteID} using file ${selectedFile.localID}",
         e,
         s,
       );
@@ -88,10 +78,9 @@ class _PickPersonCoverPhotoWidgetState
   }
 
   Future<FileLoadResult> loadPersonFiles() async {
-    final sortedFiles = await SearchService.instance.getFilesForPersonID(
-      widget.personEntity.remoteID,
+    final sortedFiles = await SearchService.instance.getFilesForPerson(
+      widget.personEntity,
       includeManualAssigned: false,
-      sortOnTime: true,
     );
     return FileLoadResult(sortedFiles, false);
   }

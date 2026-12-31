@@ -1,12 +1,10 @@
 import "dart:async";
-import "dart:io" show File;
 import "dart:math" show pow;
 
 import "package:ente_pure_utils/ente_pure_utils.dart";
 import "package:flutter/foundation.dart";
 import "package:logging/logging.dart";
 import "package:photos/core/cache/lru_map.dart";
-import "package:photos/db/files_db.dart";
 import "package:photos/db/ml/db.dart";
 import "package:photos/db/offline_files_db.dart";
 import "package:photos/models/file/file.dart";
@@ -15,7 +13,6 @@ import "package:photos/models/ml/face/box.dart";
 import "package:photos/models/ml/face/face_with_embedding.dart";
 import "package:photos/module/download/file.dart";
 import "package:photos/module/download/thumbnail.dart";
-import "package:photos/service_locator.dart" show isLocalGalleryMode;
 import "package:photos/services/machine_learning/face_thumbnail_generator.dart";
 
 final _logger = Logger("FaceCropUtils");
@@ -26,14 +23,16 @@ final LRUMap<String, Uint8List?> _faceCropThumbnailCache = LRUMap(100);
 
 final LRUMap<String, String> _personOrClusterIdToCachedFaceID = LRUMap(2000);
 
-TaskQueue<String, Map<String, Uint8List>?> _queueFullFileFaceGenerations =
-    TaskQueue<String, Map<String, Uint8List>?>(
+typedef _FaceCrops = ({Map<String, Uint8List> crops, bool useFullFile});
+
+TaskQueue<String, _FaceCrops?> _queueFullFileFaceGenerations =
+    TaskQueue<String, _FaceCrops?>(
       maxConcurrentTasks: 5,
       taskTimeout: const Duration(minutes: 1),
       maxQueueSize: 100,
     );
-TaskQueue<String, Map<String, Uint8List>?> _queueThumbnailFaceGenerations =
-    TaskQueue<String, Map<String, Uint8List>?>(
+TaskQueue<String, _FaceCrops?> _queueThumbnailFaceGenerations =
+    TaskQueue<String, _FaceCrops?>(
       maxConcurrentTasks: 5,
       taskTimeout: const Duration(minutes: 1),
       maxQueueSize: 100,
@@ -87,9 +86,7 @@ Future<String?> checkUsedFaceIDForPersonOrClusterId(
     personOrClusterID,
   );
   if (cachedFaceID != null) return cachedFaceID;
-  final mlDataDB = isLocalGalleryMode
-      ? MLDataDB.localGalleryInstance
-      : MLDataDB.instance;
+  final mlDataDB = MLDataDB.localGalleryInstance;
   final String? faceIDFromDB = await mlDataDB.getFaceIdUsedForPersonOrCluster(
     personOrClusterID,
   );
@@ -103,9 +100,7 @@ Future<void> putFaceIdCachedForPersonOrCluster(
   String personOrClusterID,
   String faceID,
 ) async {
-  final mlDataDB = isLocalGalleryMode
-      ? MLDataDB.localGalleryInstance
-      : MLDataDB.instance;
+  final mlDataDB = MLDataDB.localGalleryInstance;
   await mlDataDB.putFaceIdCachedForPersonOrCluster(personOrClusterID, faceID);
   _personOrClusterIdToCachedFaceID.put(personOrClusterID, faceID);
 }
@@ -121,17 +116,44 @@ Future<void> _putCachedCropForFaceID(
   }
 }
 
+Future<void> invalidateEditedFaceCrops(int fileID) async {
+  final faces = await MLDataDB.instance.getFacesForGivenFileID(fileID);
+  if (faces == null) return;
+  for (final face in faces) {
+    for (final temp in [false, true]) {
+      final file = cachedFaceCropPath(face.faceID, temp);
+      try {
+        if (await file.exists()) await file.delete();
+      } catch (e, s) {
+        _logger.warning("Could not invalidate edited face crop", e, s);
+      }
+    }
+    _faceCropCache.remove(face.faceID);
+    _faceCropThumbnailCache.remove(face.faceID);
+  }
+}
+
+void clearCachedFaceID(String personOrClusterID) {
+  _personOrClusterIdToCachedFaceID.remove(personOrClusterID);
+}
+
+void clearCachedFaceIDsForPersonsAndClusters({bool includeCrops = false}) {
+  _personOrClusterIdToCachedFaceID.clear();
+  if (includeCrops) {
+    _faceCropCache.clear();
+    _faceCropThumbnailCache.clear();
+  }
+}
+
 Future<void> checkRemoveCachedFaceIDForPersonOrClusterId(
   String personOrClusterID,
 ) async {
-  final mlDataDB = isLocalGalleryMode
-      ? MLDataDB.localGalleryInstance
-      : MLDataDB.instance;
+  final mlDataDB = MLDataDB.localGalleryInstance;
   final String? cachedFaceID = await mlDataDB.getFaceIdUsedForPersonOrCluster(
     personOrClusterID,
   );
   if (cachedFaceID != null) {
-    _personOrClusterIdToCachedFaceID.remove(personOrClusterID);
+    clearCachedFaceID(personOrClusterID);
     await mlDataDB.removeFaceIdCachedForPersonOrCluster(personOrClusterID);
   }
 }
@@ -156,7 +178,7 @@ Future<Map<String, Uint8List>?> getCachedFaceCrops(
         faceIdToCrop[face.faceID] = cachedFace;
       } else {
         final faceCropCacheFile = cachedFaceCropPath(face.faceID, useTempCache);
-        if ((await faceCropCacheFile.exists())) {
+        if (await faceCropCacheFile.exists()) {
           try {
             final data = await faceCropCacheFile.readAsBytes();
             if (data.isNotEmpty) {
@@ -215,11 +237,11 @@ Future<Map<String, Uint8List>?> getCachedFaceCrops(
     if (result == null) {
       return (faceIdToCrop.isEmpty) ? null : faceIdToCrop;
     }
-    for (final entry in result.entries) {
-      final Uint8List? computedCrop = result[entry.key];
+    for (final entry in result.crops.entries) {
+      final Uint8List? computedCrop = result.crops[entry.key];
       if (computedCrop != null) {
         faceIdToCrop[entry.key] = computedCrop;
-        if (useFullFile) {
+        if (result.useFullFile) {
           await _putCachedCropForFaceID(
             entry.key,
             computedCrop,
@@ -252,9 +274,7 @@ Future<Map<String, Uint8List>?> getCachedFaceCrops(
         );
         await Future.delayed(backoff);
         _logger.fine(
-          "Error getting face crops for faceIDs: ${faces.map((face) => face.faceID).toList()}, retrying (attempt ${fetchAttempt + 1}) in ${backoff.inMilliseconds} ms",
-          e,
-          s,
+          "Error getting face crops for faceIDs: ${faces.map((face) => face.faceID).toList()}, retrying (attempt ${fetchAttempt + 1}) in ${backoff.inMilliseconds} ms: $e",
         );
         return getCachedFaceCrops(
           enteFile,
@@ -265,57 +285,15 @@ Future<Map<String, Uint8List>?> getCachedFaceCrops(
         );
       }
       _logger.warning(
-        "Error getting face crops for faceIDs: ${faces.map((face) => face.faceID).toList()}",
+        "Error getting face crops for ${enteFile.tag}, faceIDs: ${faces.map((face) => face.faceID).toList()}",
         e,
         s,
       );
     } else {
-      _logger.severe(
-        "Stopped getting face crops for faceIDs: ${faces.map((face) => face.faceID).toList()} due to $e",
+      _logger.info(
+        "Stopped getting face crops for ${enteFile.tag}, faceIDs: ${faces.map((face) => face.faceID).toList()} due to $e",
       );
     }
-    return null;
-  }
-}
-
-Future<Uint8List?> precomputeClusterFaceCrop(
-  EnteFile file,
-  String clusterID, {
-  required bool useFullFile,
-}) async {
-  try {
-    final w = (kDebugMode ? EnteWatch('precomputeClusterFaceCrop') : null)
-      ?..start();
-    final FaceWithoutEmbedding? face = await MLDataDB.instance
-        .getCoverFaceForPerson(
-          recentFileID: file.uploadedFileID!,
-          clusterID: clusterID,
-        );
-    w?.log('getCoverFaceForPerson');
-    if (face == null) {
-      debugPrint(
-        "No cover face for cluster $clusterID and recentFile ${file.uploadedFileID}",
-      );
-      return null;
-    }
-    EnteFile? fileForFaceCrop = file;
-    if (face.fileID != file.uploadedFileID!) {
-      fileForFaceCrop = await FilesDB.instance.getAnyUploadedFile(face.fileID);
-      w?.log('getAnyUploadedFile');
-    }
-    if (fileForFaceCrop == null) {
-      return null;
-    }
-    final cropMap = await getCachedFaceCrops(
-      fileForFaceCrop,
-      [face],
-      useFullFile: useFullFile,
-      useTempCache: true,
-    );
-    w?.logAndReset('getCachedFaceCrops');
-    return cropMap?[face.faceID];
-  } catch (e, s) {
-    _logger.severe("Error getting cover face for cluster $clusterID", e, s);
     return null;
   }
 }
@@ -345,12 +323,12 @@ void checkStopTryingToGenerateFaceThumbnails(
   }
 }
 
-Future<Map<String, Uint8List>?> _getFaceCropsUsingHeapPriorityQueue(
+Future<_FaceCrops?> _getFaceCropsUsingHeapPriorityQueue(
   EnteFile file,
   Map<String, FaceBox> faceBoxeMap, {
   bool useFullFile = true,
 }) async {
-  late final TaskQueue<String, Map<String, Uint8List>?> relevantTaskQueue;
+  late final TaskQueue<String, _FaceCrops?> relevantTaskQueue;
   late final String taskId;
   if (useFullFile) {
     relevantTaskQueue = _queueFullFileFaceGenerations;
@@ -371,7 +349,7 @@ Future<String> _faceCropTaskId(
   Iterable<String> faceIDs, {
   required bool useFullFile,
 }) async {
-  if (isLocalGalleryMode) {
+  {
     final localId = file.localID;
     if (localId != null && localId.isNotEmpty) {
       final localIntId = await OfflineFilesDB.instance.getOrCreateLocalIntId(
@@ -389,68 +367,44 @@ Future<String> _faceCropTaskId(
       useFullFile: useFullFile,
     );
   }
-  final baseId =
-      file.uploadedFileID?.toString() ??
-      file.generatedID?.toString() ??
-      file.localID ??
-      file.hashCode.toString();
-  return _buildFaceCropTaskId(baseId, faceIDs, useFullFile: useFullFile);
 }
 
-Future<Map<String, Uint8List>?> _getFaceCrops(
+Future<_FaceCrops?> _getFaceCrops(
   EnteFile file,
   Map<String, FaceBox> faceBoxeMap, {
   bool useFullFile = true,
 }) async {
-  late String? imagePath;
-  if (useFullFile && file.fileType != FileType.video) {
-    File? ioFile = await getFile(file);
-    if (file.isUploaded &&
-        !file.isRemoteOnlyFile &&
-        (ioFile == null || !await ioFile.exists())) {
-      ioFile = await getFile(EnteFile.from(file)..localID = null);
-    }
-    if (ioFile == null) {
-      _logger.severe("Failed to get file for face crop generation");
-      return null;
-    }
-    imagePath = ioFile.path;
-  } else {
-    File? thumbnail;
-    try {
-      thumbnail = await getThumbnailForUploadedFile(file);
-    } catch (e, s) {
-      if (!file.isUploaded || file.isRemoteOnlyFile) {
-        rethrow;
-      }
-      _logger.warning(
-        "Failed to get local thumbnail for face crop generation",
-        e,
-        s,
-      );
-    }
-    if (thumbnail == null && file.isUploaded && !file.isRemoteOnlyFile) {
-      thumbnail = await getThumbnailForUploadedFile(
-        EnteFile.from(file)..localID = null,
-      );
-    }
-    if (thumbnail == null) {
-      _logger.severe("Failed to get thumbnail for face crop generation");
-      return null;
-    }
-    imagePath = thumbnail.path;
-  }
+  if (file.localID == null) return null;
+  final useOriginal = useFullFile && file.fileType != FileType.video;
+  final image = useOriginal
+      ? await getFile(file)
+      : await getThumbnailFile(file);
+  if (image == null) return null;
   final List<String> faceIds = [];
   final List<FaceBox> faceBoxes = [];
   for (final e in faceBoxeMap.entries) {
     faceIds.add(e.key);
     faceBoxes.add(e.value);
   }
-  final List<Uint8List> faceCrop = await FaceThumbnailGenerator.instance
-      .generateFaceThumbnails(imagePath, faceBoxes);
+  final List<Uint8List> faceCrop;
+  try {
+    faceCrop = await FaceThumbnailGenerator.instance.generateFaceThumbnails(
+      image.path,
+      faceBoxes,
+      fileTag: file.tag,
+    );
+  } on UnsupportedFaceThumbnailException {
+    if (useOriginal) {
+      _logger.info(
+        "Full image unsupported for face crops, falling back to thumbnail for ${file.tag}",
+      );
+      return _getFaceCrops(file, faceBoxeMap, useFullFile: false);
+    }
+    rethrow;
+  }
   final Map<String, Uint8List> result = {};
   for (int i = 0; i < faceCrop.length; i++) {
     result[faceIds[i]] = faceCrop[i];
   }
-  return result;
+  return (crops: result, useFullFile: useFullFile);
 }

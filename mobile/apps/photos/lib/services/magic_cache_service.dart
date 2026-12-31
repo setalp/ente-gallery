@@ -1,6 +1,5 @@
 import "dart:async";
 import "dart:convert";
-import "dart:io";
 
 import "package:ente_pure_utils/ente_pure_utils.dart";
 import "package:ente_strings/ente_strings.dart";
@@ -10,61 +9,39 @@ import "package:flutter/widgets.dart";
 import "package:logging/logging.dart";
 import "package:path_provider/path_provider.dart";
 import "package:photos/core/event_bus.dart";
-import "package:photos/db/offline_files_db.dart";
-import "package:photos/events/file_uploaded_event.dart";
 import "package:photos/events/magic_cache_updated_event.dart";
 import "package:photos/events/tab_changed_event.dart";
-import "package:photos/main.dart" show isIOSBackgroundRefresh;
+import "package:photos/main.dart" show isIOSBackgroundRefresh, isProcessBg;
 import "package:photos/models/file/extensions/file_props.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/home_tab.dart";
 import "package:photos/models/ml/discover/prompt.dart";
 import "package:photos/models/search/generic_search_result.dart";
-import "package:photos/models/search/hierarchical/hierarchical_search_filter.dart";
-import "package:photos/models/search/hierarchical/magic_filter.dart";
 import "package:photos/models/search/search_types.dart";
-import "package:photos/module/upload/service/file_uploader.dart";
 import "package:photos/service_locator.dart";
+import "package:photos/services/machine_learning/ml_process_lock.dart";
 import "package:photos/services/machine_learning/semantic_search/semantic_search_service.dart";
 import "package:photos/services/search_service.dart";
 import "package:photos/ui/viewer/search/result/magic_result_screen.dart";
 import "package:photos/utils/cache_util.dart";
+import "package:photos/utils/file_sort_util.dart";
 import "package:shared_preferences/shared_preferences.dart";
+import "package:synchronized/synchronized.dart";
 
 class MagicCache {
   final String title;
-  final List<int> fileUploadedIDs;
-  final List<int>? fileLocalIntIDs;
-  Map<int, int>? _fileIdToPositionMap;
+  final List<int> fileLocalIntIDs;
 
-  MagicCache(this.title, this.fileUploadedIDs, {this.fileLocalIntIDs});
-
-  Map<int, int> get fileIdToPositionMap {
-    if (_fileIdToPositionMap == null) {
-      _fileIdToPositionMap = {};
-      final ids = fileLocalIntIDs ?? fileUploadedIDs;
-      for (int i = 0; i < ids.length; i++) {
-        _fileIdToPositionMap![ids[i]] = i;
-      }
-    }
-    return _fileIdToPositionMap!;
-  }
+  MagicCache(this.title, this.fileLocalIntIDs);
 
   factory MagicCache.fromJson(Map<String, dynamic> json) {
     return MagicCache(
       json['title'],
-      List<int>.from(json['fileUploadedIDs']),
-      fileLocalIntIDs: json['fileLocalIntIDs'] != null
-          ? List<int>.from(json['fileLocalIntIDs'])
-          : null,
+      List<int>.from(json['fileLocalIntIDs'] ?? const []),
     );
   }
   Map<String, dynamic> toJson() {
-    return {
-      'title': title,
-      'fileUploadedIDs': fileUploadedIDs.toList(),
-      if (fileLocalIntIDs != null) 'fileLocalIntIDs': fileLocalIntIDs!.toList(),
-    };
+    return {'title': title, 'fileLocalIntIDs': fileLocalIntIDs};
   }
 
   static String encodeListToJson(List<MagicCache> magicCaches) {
@@ -121,70 +98,14 @@ String getLocalizedTitleForL10n(StringsLocalizations l10n, String title) {
   }
 }
 
-int? _magicFileId(EnteFile file) {
-  return file.uploadedFileID ?? file.generatedID;
-}
-
-int _compareLocalGalleryMagicFilesByRelevantPosition(
-  EnteFile a,
-  EnteFile b,
-  Map<int, int> fileIdToPositionMap,
-  Map<String, int> localIdToIntId,
-) {
-  final idA = localIdToIntId[a.localID];
-  final idB = localIdToIntId[b.localID];
-  final posA = idA != null ? fileIdToPositionMap[idA] : null;
-  final posB = idB != null ? fileIdToPositionMap[idB] : null;
-  if (posA == null && posB == null) return 0;
-  if (posA == null) return 1;
-  if (posB == null) return -1;
-  return posA.compareTo(posB);
-}
-
-void sortLocalGalleryMagicFilesByCreationTime(
-  List<EnteFile> files,
-  Map<int, int> fileIdToPositionMap,
-  Map<String, int> localIdToIntId,
-) {
-  files.sort((a, b) {
-    final timeCompare = (b.creationTime ?? 0).compareTo(a.creationTime ?? 0);
-    if (timeCompare != 0) {
-      return timeCompare;
-    }
-    return _compareLocalGalleryMagicFilesByRelevantPosition(
-      a,
-      b,
-      fileIdToPositionMap,
-      localIdToIntId,
-    );
-  });
-}
-
 GenericSearchResult? toGenericSearchResult(
   BuildContext context,
   Prompt prompt,
   List<EnteFile> enteFilesInMagicCache,
-  Map<int, int> fileIdToPositionMap, {
-  Map<String, int>? localIdToIntId,
-}) {
+  Map<String, int> fileIdToPositionMap,
+) {
   if (enteFilesInMagicCache.isEmpty) {
     return null;
-  }
-  if (!prompt.recentFirst) {
-    enteFilesInMagicCache.sort((a, b) {
-      final idA = localIdToIntId != null
-          ? localIdToIntId[a.localID]
-          : _magicFileId(a);
-      final idB = localIdToIntId != null
-          ? localIdToIntId[b.localID]
-          : _magicFileId(b);
-      final posA = idA != null ? fileIdToPositionMap[idA] : null;
-      final posB = idB != null ? fileIdToPositionMap[idB] : null;
-      if (posA == null && posB == null) return 0;
-      if (posA == null) return 1;
-      if (posB == null) return -1;
-      return posA.compareTo(posB);
-    });
   }
   final String title = getLocalizedTitle(context, prompt.title);
   return GenericSearchResult(
@@ -207,165 +128,90 @@ GenericSearchResult? toGenericSearchResult(
             ResultType.magic,
             title,
             enteFilesInMagicCache,
-            hierarchicalSearchFilter: MagicFilter(
-              filterName: title,
-              occurrence: kMostRelevantFilter,
-              matchedUploadedIDs: filesToUploadedFileIDs(enteFilesInMagicCache),
-            ),
           ).heroTag(),
-          magicFilter: MagicFilter(
-            filterName: title,
-            occurrence: kMostRelevantFilter,
-            matchedUploadedIDs: filesToUploadedFileIDs(enteFilesInMagicCache),
-          ),
         ),
         useFadeTransition: true,
       );
     },
-    hierarchicalSearchFilter: MagicFilter(
-      filterName: title,
-      occurrence: kMostRelevantFilter,
-      matchedUploadedIDs: filesToUploadedFileIDs(enteFilesInMagicCache),
-    ),
   );
 }
 
 class MagicCacheService {
-  static const _lastMagicCacheUpdateTime = "last_magic_cache_update_time";
+  static const _lastMagicCacheUpdateKey =
+      "last_magic_cache_update_time_offline";
+  static const _lastBackgroundUpdateKey =
+      "last_magic_cache_background_update_time_offline";
   static const _kPromptsAssetPath = "assets/discover.json";
   static const _kBackgroundUpdateDebounce = Duration(minutes: 5);
-
-  // Avoid competing with other startup work.
-  static const _kCacheUpdateDelay = Duration(seconds: 10);
 
   final SharedPreferences _prefs;
   late final Logger _logger = Logger((MagicCacheService).toString());
 
   Future<List<MagicCache>>? _magicCacheFuture;
   Future<List<Prompt>>? _promptFuture;
-  final Set<String> _pendingUpdateReason = {};
-  bool _isUpdateInProgress = false;
+  bool _updatePending = false;
+  final _cacheWriteLock = Lock();
   int _cacheGeneration = 0;
   Timer? _backgroundUpdateTimer;
-  bool _refreshWhenCurrentUpdateCompletes = false;
 
   MagicCacheService(this._prefs) {
     _logger.info("MagicCacheService constructor");
-    Bus.instance.on<FileUploadedEvent>().listen((event) {
-      queueUpdate("File uploaded");
-      _scheduleBackgroundUpdate();
-    });
     Bus.instance.on<TabChangedEvent>().listen((event) {
       if (event.source == TabChangedEventSource.pageView &&
           event.selectedIndex == searchTabIndex) {
-        _runPendingUpdateForSearch();
+        unawaited(_runPendingUpdate());
       }
     });
-    Future.delayed(_kCacheUpdateDelay, () {
-      _updateCacheIfTheTimeHasCome();
-    });
-  }
-
-  String get _lastMagicCacheUpdateKey => isLocalGalleryMode
-      ? "${_lastMagicCacheUpdateTime}_offline"
-      : _lastMagicCacheUpdateTime;
-
-  Future<void> _resetLastMagicCacheUpdateTime() async {
-    await _prefs.setInt(
-      _lastMagicCacheUpdateKey,
-      DateTime.now().millisecondsSinceEpoch,
-    );
   }
 
   int get lastMagicCacheUpdateTime {
     return _prefs.getInt(_lastMagicCacheUpdateKey) ?? 0;
   }
 
-  int get lastMagicCacheUpdateTimeInMicroseconds {
-    return lastMagicCacheUpdateTime * 1000;
-  }
+  bool changedSince(int timeInMicroseconds) =>
+      (_prefs.getInt(_lastBackgroundUpdateKey) ?? 0) > timeInMicroseconds;
 
   bool get enableDiscover => hasGrantedMLConsent;
 
-  void queueUpdate(String reason) {
-    _pendingUpdateReason.add(reason);
-  }
+  void queueUpdate() => _updatePending = true;
 
   void _scheduleBackgroundUpdate() {
     _backgroundUpdateTimer?.cancel();
     _backgroundUpdateTimer = Timer(_kBackgroundUpdateDebounce, () {
       _backgroundUpdateTimer = null;
-      _updateCache().ignore();
+      unawaited(_runPendingUpdate());
     });
   }
 
-  void _runPendingUpdateForSearch() {
+  bool get _needsUpdate =>
+      _updatePending ||
+      lastMagicCacheUpdateTime <
+          DateTime.now()
+              .subtract(const Duration(hours: 12))
+              .millisecondsSinceEpoch;
+
+  // Tab and timer updates run outside the ML loop. They must not publish
+  // stale matches over another engine's edit invalidations.
+  Future<void> _runPendingUpdate() async {
+    if (isIOSBackgroundRefresh || !enableDiscover || !_needsUpdate) return;
+    final attempt = await MlProcessLock.instance.tryRunExclusive(
+      MlOperation.discover,
+      updateCache,
+      background: isProcessBg,
+    );
+    if (attempt != MlLockAttempt.ran) _scheduleBackgroundUpdate();
+  }
+
+  Future<String> _getCachePath() async =>
+      "${(await getApplicationSupportDirectory()).path}/cache/magic_cache_offline";
+
+  // The ML loop already holds the process lock.
+  Future<void> updateCache({bool forced = false}) async {
+    if (isIOSBackgroundRefresh || !enableDiscover) return;
+    if (!forced && !_needsUpdate) return;
     _backgroundUpdateTimer?.cancel();
     _backgroundUpdateTimer = null;
-    if (_isUpdateInProgress) {
-      _refreshWhenCurrentUpdateCompletes = true;
-      return;
-    }
-    _updateCache(interactive: true).ignore();
-  }
-
-  Future<void> _updateCacheIfTheTimeHasCome() async {
-    if (!enableDiscover) {
-      return;
-    }
-    if (lastMagicCacheUpdateTime <
-        DateTime.now()
-            .subtract(const Duration(hours: 12))
-            .millisecondsSinceEpoch) {
-      queueUpdate("Cache is old");
-    }
-  }
-
-  Future<String> _getCachePath() async {
-    final suffix = isLocalGalleryMode ? "_offline" : "";
-    return (await getApplicationSupportDirectory()).path +
-        "/cache/magic_cache$suffix";
-  }
-
-  Future<void> updateCache({bool forced = false}) =>
-      _updateCache(forced: forced);
-
-  Future<void> _updateCache({
-    bool forced = false,
-    bool interactive = false,
-  }) async {
-    if (isIOSBackgroundRefresh) return;
-    if (!enableDiscover) {
-      return;
-    }
-    if (forced) {
-      _pendingUpdateReason.add("Forced update");
-    }
-    await _updateCacheIfTheTimeHasCome();
-    if (FileUploader.instance.hasPendingUploads && !forced && !interactive) {
-      _scheduleBackgroundUpdate();
-      return;
-    }
-    if (_pendingUpdateReason.isEmpty) {
-      _logger.info(
-        "No update needed as ${_pendingUpdateReason.toList()} and isUpdateInProgress $_isUpdateInProgress",
-      );
-      return;
-    }
-    if (_isUpdateInProgress) {
-      if (!forced && !interactive) {
-        _scheduleBackgroundUpdate();
-      }
-      _logger.info("Magic cache update is already in progress");
-      return;
-    }
-    _logger.info("updating magic cache ${_pendingUpdateReason.toList()}");
-    _backgroundUpdateTimer?.cancel();
-    _backgroundUpdateTimer = null;
-    final updateReasons = Set<String>.of(_pendingUpdateReason);
-    _pendingUpdateReason.removeAll(updateReasons);
-    final updateGeneration = _cacheGeneration;
-    _isUpdateInProgress = true;
+    _updatePending = false;
     try {
       final EnteWatch? w = kDebugMode ? EnteWatch("magicCacheWatch") : null;
       w?.start();
@@ -375,73 +221,50 @@ class MagicCacheService {
         magicPromptsData,
       );
       w?.log("resultComputed");
-      if (updateGeneration != _cacheGeneration) {
-        return;
-      }
-      _magicCacheFuture = Future.value(magicCaches);
-      await writeToJsonFile<List<MagicCache>>(
-        await _getCachePath(),
-        magicCaches,
-        MagicCache.encodeListToJson,
-      );
-      if (updateGeneration != _cacheGeneration) {
-        await _deleteCacheFile();
-        return;
-      }
-      w?.log("cacheWritten");
-      await _resetLastMagicCacheUpdateTime();
-      if (updateGeneration != _cacheGeneration) {
-        await _prefs.remove(_lastMagicCacheUpdateKey);
-        return;
-      }
+      await _cacheWriteLock.synchronized(() async {
+        if (!enableDiscover) return;
+        await _write(magicCaches);
+        await _prefs.setInt(
+          _lastMagicCacheUpdateKey,
+          DateTime.now().millisecondsSinceEpoch,
+        );
+        await _publishUpdate(magicCaches);
+      });
       w?.logAndReset('done');
-      Bus.instance.fire(MagicCacheUpdatedEvent());
     } catch (e, s) {
-      if (updateGeneration == _cacheGeneration) {
-        _pendingUpdateReason.addAll(updateReasons);
-        if (!forced) {
-          _scheduleBackgroundUpdate();
-        }
-      }
+      queueUpdate();
+      if (!forced) _scheduleBackgroundUpdate();
       _logger.info("Error updating magic cache", e, s);
-    } finally {
-      _isUpdateInProgress = false;
-      if (_refreshWhenCurrentUpdateCompletes) {
-        _refreshWhenCurrentUpdateCompletes = false;
-        _updateCache(interactive: true).ignore();
-      }
     }
   }
 
-  Future<void> refreshCache() async {
-    if (!enableDiscover) {
-      return;
-    }
-    try {
-      final prompts = await _readPromptsFromAssets();
-      final magicCaches = await _readResultFromDisk();
-      _promptFuture = Future.value(prompts);
-      _magicCacheFuture = Future.value(magicCaches);
-      Bus.instance.fire(MagicCacheUpdatedEvent());
-    } catch (e, s) {
-      _logger.info("Error refreshing magic cache", e, s);
-    }
-  }
+  // Read lazily on the next request, including after Discover is re-enabled.
+  Future<void> refreshCache() => _cacheWriteLock.synchronized(() {
+    _cacheGeneration++;
+    _magicCacheFuture = null;
+    Bus.instance.fire(MagicCacheUpdatedEvent());
+  });
 
   Future<List<Prompt>> getPrompts() async {
-    if (_promptFuture != null) {
-      return _promptFuture!;
+    final load = _promptFuture ??= _readPromptsFromAssets();
+    try {
+      return await load;
+    } catch (_) {
+      if (identical(load, _promptFuture)) _promptFuture = null;
+      rethrow;
     }
-    _promptFuture = _readPromptsFromAssets();
-    return _promptFuture!;
   }
 
   Future<List<MagicCache>> getMagicCache() async {
-    if (_magicCacheFuture != null) {
-      return _magicCacheFuture!;
+    if (!enableDiscover) return [];
+    final load = _magicCacheFuture ??= _readResultFromDisk();
+    try {
+      final result = await load;
+      return enableDiscover && identical(load, _magicCacheFuture) ? result : [];
+    } catch (_) {
+      if (identical(load, _magicCacheFuture)) _magicCacheFuture = null;
+      rethrow;
     }
-    _magicCacheFuture = _readResultFromDisk();
-    return _magicCacheFuture!;
   }
 
   Future<List<Prompt>> _readPromptsFromAssets() async {
@@ -459,160 +282,100 @@ class MagicCacheService {
       await _getCachePath(),
       MagicCache.decodeJsonToList,
     );
+    if (cache == null) queueUpdate();
     return cache ?? [];
   }
 
-  Future<void> clearMagicCache() async {
-    _cacheGeneration++;
-    _magicCacheFuture = null;
-    _pendingUpdateReason.clear();
-    _backgroundUpdateTimer?.cancel();
-    _backgroundUpdateTimer = null;
-    _refreshWhenCurrentUpdateCompletes = false;
-    await _prefs.remove(_lastMagicCacheUpdateKey);
-    await _deleteCacheFile();
+  // Retire cached matches before the ML queue acknowledges the edit. The
+  // indexing run might stop before it can rebuild Discover.
+  Future<void> removeEditedFiles(List<int> ids) =>
+      _cacheWriteLock.synchronized(() async {
+        final edited = ids.toSet();
+        final caches = await _readResultFromDisk();
+        if (caches.any((cache) => cache.fileLocalIntIDs.any(edited.contains))) {
+          for (final cache in caches) {
+            cache.fileLocalIntIDs.removeWhere(edited.contains);
+          }
+          await _write(caches);
+        }
+        // The foreground engine can still have matches even on a disk miss.
+        await _publishUpdate(caches);
+      });
+
+  Future<void> _write(List<MagicCache> caches) async {
+    await writeToJsonFile<List<MagicCache>>(
+      await _getCachePath(),
+      caches,
+      MagicCache.encodeListToJson,
+    );
   }
 
-  Future<void> _deleteCacheFile() async {
-    final file = File(await _getCachePath());
-    if (file.existsSync()) {
-      await file.delete();
+  Future<void> _publishUpdate(List<MagicCache> caches) async {
+    // Only a worker's rebuild or prune needs to be replayed on resume.
+    if (isProcessBg) {
+      await _prefs.setInt(
+        _lastBackgroundUpdateKey,
+        DateTime.now().microsecondsSinceEpoch,
+      );
     }
+    _publish(caches);
+  }
+
+  void _publish(List<MagicCache> caches) {
+    _cacheGeneration++;
+    _magicCacheFuture = Future.value(caches);
+    Bus.instance.fire(MagicCacheUpdatedEvent());
   }
 
   Future<List<GenericSearchResult>> getMagicGenericSearchResult(
-    BuildContext context,
-  ) async {
+    BuildContext context, {
+    int? limit,
+  }) async {
+    if (limit != null && limit <= 0) return [];
     try {
       final EnteWatch? w = kDebugMode
           ? EnteWatch("magicGenericSearchResult")
           : null;
       w?.start();
+      final generation = _cacheGeneration;
       final magicCaches = await getMagicCache();
-      final List<Prompt> prompts = await getPrompts();
-      if (magicCaches.isEmpty) {
-        w?.log("No magic cache found");
-        return [];
-      } else {
-        w?.log("cacheFound");
-      }
+      if (magicCaches.isEmpty) return [];
+      w?.log("cacheFound");
+      final prompts = await getPrompts();
       final List<GenericSearchResult> genericSearchResults = [];
-      final promptByTitle = <String, Prompt>{};
-      for (final prompt in prompts) {
-        promptByTitle[prompt.title] = prompt;
+      final cacheByTitle = {
+        for (final cache in magicCaches) cache.title: cache,
+      };
+      final files = await SearchService.instance.getSemanticMatches(
+        magicCaches.expand((cache) => cache.fileLocalIntIDs),
+      );
+      if (!context.mounted ||
+          !enableDiscover ||
+          files.isEmpty ||
+          generation != _cacheGeneration) {
+        return [];
       }
-      final List<EnteFile> files = await SearchService.instance
-          .getAllFilesForSearch();
-
-      if (!isLocalGalleryMode) {
-        final Map<String, List<EnteFile>> magicIdToFiles = {};
-        final Map<String, Map<int, int>> promptFileOrder = {};
-        final Map<int, List<String>> uploadedIdToMagicTitles = {};
-        for (final cache in magicCaches) {
-          magicIdToFiles[cache.title] = [];
-          promptFileOrder[cache.title] = cache.fileIdToPositionMap;
-          for (final uploadedId in cache.fileIdToPositionMap.keys) {
-            uploadedIdToMagicTitles
-                .putIfAbsent(uploadedId, () => <String>[])
-                .add(cache.title);
-          }
+      for (final p in prompts) {
+        final ids = cacheByTitle[p.title]?.fileLocalIntIDs;
+        if (ids == null || ids.isEmpty) continue;
+        final filesForPrompt = <EnteFile>[];
+        final fileIdToPosMap = <String, int>{};
+        for (final id in ids) {
+          final file = files[id];
+          if (file == null || (file.isVideo && !p.showVideo)) continue;
+          fileIdToPosMap[file.localID!] = filesForPrompt.length;
+          filesForPrompt.add(file);
         }
-        for (EnteFile file in files) {
-          if (!file.isUploaded) continue;
-          final uploadedId = file.uploadedFileID;
-          if (uploadedId == null) {
-            continue;
-          }
-          final magicTitles = uploadedIdToMagicTitles[uploadedId];
-          if (magicTitles == null) {
-            continue;
-          }
-          for (final magicTitle in magicTitles) {
-            if (file.isVideo &&
-                (promptByTitle[magicTitle]?.showVideo ?? true) == false) {
-              continue;
-            }
-            magicIdToFiles[magicTitle]!.add(file);
-          }
-        }
-        for (final p in prompts) {
-          if (!context.mounted) return const [];
-          final genericSearchResult = toGenericSearchResult(
-            context,
-            p,
-            magicIdToFiles[p.title] ?? [],
-            promptFileOrder[p.title] ?? {},
-          );
-          if (genericSearchResult != null) {
-            genericSearchResults.add(genericSearchResult);
-          }
-        }
-      } else {
-        final cacheByTitle = <String, MagicCache>{};
-        final localIntIds = <int>{};
-        for (final cache in magicCaches) {
-          cacheByTitle[cache.title] = cache;
-          if (cache.fileLocalIntIDs != null) {
-            localIntIds.addAll(cache.fileLocalIntIDs!);
-          }
-        }
-        if (localIntIds.isNotEmpty) {
-          final localIdMap = await OfflineFilesDB.instance.getLocalIdsForIntIds(
-            localIntIds,
-          );
-          final localIdToIntId = <String, int>{};
-          for (final entry in localIdMap.entries) {
-            localIdToIntId[entry.value] = entry.key;
-          }
-          final neededLocalIds = localIdMap.values.toSet();
-          final localIdToFile = <String, EnteFile>{};
-          for (final file in files) {
-            final localId = file.localID;
-            if (localId != null && neededLocalIds.contains(localId)) {
-              localIdToFile[localId] = file;
-            }
-          }
-          for (final p in prompts) {
-            final cache = cacheByTitle[p.title];
-            final localIntIdsForPrompt =
-                cache?.fileLocalIntIDs ?? const <int>[];
-            final filesForPrompt = <EnteFile>[];
-            for (final localIntId in localIntIdsForPrompt) {
-              final localId = localIdMap[localIntId];
-              final file = localId != null ? localIdToFile[localId] : null;
-              if (file == null) continue;
-              if (file.isVideo && !p.showVideo) {
-                continue;
-              }
-              filesForPrompt.add(file);
-            }
-            final fileIdToPosMap = <int, int>{};
-            for (int i = 0; i < filesForPrompt.length; i++) {
-              final localId = filesForPrompt[i].localID;
-              final fileId = localId != null ? localIdToIntId[localId] : null;
-              if (fileId != null) {
-                fileIdToPosMap[fileId] = i;
-              }
-            }
-            if (p.recentFirst && filesForPrompt.length > 1) {
-              sortLocalGalleryMagicFilesByCreationTime(
-                filesForPrompt,
-                fileIdToPosMap,
-                localIdToIntId,
-              );
-            }
-            if (!context.mounted) return const [];
-            final genericSearchResult = toGenericSearchResult(
-              context,
-              p,
-              filesForPrompt,
-              fileIdToPosMap,
-              localIdToIntId: localIdToIntId,
-            );
-            if (genericSearchResult != null) {
-              genericSearchResults.add(genericSearchResult);
-            }
-          }
+        if (p.recentFirst) sortFilesByGalleryTime(filesForPrompt);
+        final genericSearchResult = toGenericSearchResult(
+          context,
+          p,
+          filesForPrompt,
+          fileIdToPosMap,
+        );
+        if (genericSearchResult != null) {
+          genericSearchResults.add(genericSearchResult);
+          if (genericSearchResults.length == limit) break;
         }
       }
       w?.logAndReset("done");
@@ -638,13 +401,7 @@ class MagicCacheService {
     for (Prompt prompt in magicPromptsData) {
       final List<int> matchedIds = clipResults[prompt.query] ?? [];
       if (matchedIds.isNotEmpty) {
-        results.add(
-          MagicCache(
-            prompt.title,
-            isLocalGalleryMode ? const <int>[] : matchedIds,
-            fileLocalIntIDs: isLocalGalleryMode ? matchedIds : null,
-          ),
-        );
+        results.add(MagicCache(prompt.title, matchedIds));
       }
       matchCount.add(matchedIds.length);
     }

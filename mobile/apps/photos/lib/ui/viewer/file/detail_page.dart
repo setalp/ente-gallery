@@ -13,30 +13,29 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import "package:flutter_svg/flutter_svg.dart";
 import 'package:logging/logging.dart';
-import 'package:photos/core/configuration.dart';
 import 'package:photos/core/constants.dart';
-import 'package:photos/core/errors.dart';
 import "package:photos/core/event_bus.dart";
-import "package:photos/events/file_caption_updated_event.dart";
+import "package:photos/events/details_sheet_event.dart";
 import "package:photos/events/guest_view_event.dart";
+import "package:photos/events/local_photos_updated_event.dart";
 import "package:photos/events/pause_video_event.dart";
 import "package:photos/models/file/extensions/file_props.dart";
 import 'package:photos/models/file/file.dart';
 import "package:photos/models/file/file_type.dart";
 import "package:photos/models/gallery_type.dart";
+import "package:photos/models/selected_files.dart";
 import 'package:photos/module/download/file.dart';
 import "package:photos/module/download/thumbnail.dart";
 import "package:photos/service_locator.dart";
-import "package:photos/services/collections_service.dart";
 import "package:photos/states/detail_page_state.dart";
 import "package:photos/theme/colors.dart";
 import "package:photos/theme/ente_theme.dart";
 import "package:photos/ui/actions/file/file_actions.dart";
 import "package:photos/ui/common/fast_scroll_physics.dart";
 import 'package:photos/ui/notification/toast.dart';
-import "package:photos/ui/social/widgets/file_social_overlay.dart";
 import "package:photos/ui/tools/editor/image_editor/image_editor_page.dart";
 import "package:photos/ui/tools/editor/video_editor_page.dart";
+import "package:photos/ui/viewer/file/details_sheet_pager.dart";
 import "package:photos/ui/viewer/file/file_app_bar.dart";
 import "package:photos/ui/viewer/file/file_bottom_bar.dart";
 import "package:photos/ui/viewer/file/file_viewer_filmstrip_coordinator.dart";
@@ -50,12 +49,8 @@ import "package:photos/ui/viewer/file/pip/pip_action.dart";
 import "package:photos/ui/viewer/file/qr_code_detection_helper.dart";
 import "package:photos/ui/viewer/file/qr_code_highlight_overlay.dart";
 import "package:photos/ui/viewer/file/video_control/gallery_video_controls.dart";
-import "package:photos/ui/viewer/file/video_stream_change.dart";
-import 'package:photos/ui/viewer/gallery/gallery.dart';
 import 'package:photos/utils/dialog_util.dart';
 
-const _socialRightInset = 24.0;
-const _socialBottomBarClearance = 98.0;
 const _galleryBottomBarHeight = 60.0;
 const _galleryCaptionGap = 12.0;
 const _galleryCaptionLineHeight = 16.0;
@@ -67,8 +62,8 @@ class DetailPageConfiguration {
   final List<EnteFile> files;
   final int selectedIndex;
   final String tagPrefix;
+  final SelectionIdentities? guestIdentities;
   final DetailPageMode mode;
-  final bool isLocalOnlyContext;
   final bool showEditAction;
   final bool showGalleryFilmstrip;
   final int? selectionLimit;
@@ -83,8 +78,8 @@ class DetailPageConfiguration {
     this.files,
     this.selectedIndex,
     this.tagPrefix, {
+    this.guestIdentities,
     this.mode = DetailPageMode.full,
-    this.isLocalOnlyContext = false,
     this.showEditAction = true,
     this.showGalleryFilmstrip = false,
     this.selectionLimit = maxPickAssetLimit,
@@ -97,11 +92,9 @@ class DetailPageConfiguration {
 
   DetailPageConfiguration copyWith({
     List<EnteFile>? files,
-    GalleryLoader? asyncLoader,
     int? selectedIndex,
     String? tagPrefix,
     DetailPageMode? mode,
-    bool? isLocalOnlyContext,
     bool? showEditAction,
     bool? showGalleryFilmstrip,
     int? selectionLimit,
@@ -115,8 +108,8 @@ class DetailPageConfiguration {
       files ?? this.files,
       selectedIndex ?? this.selectedIndex,
       tagPrefix ?? this.tagPrefix,
+      guestIdentities: guestIdentities,
       mode: mode ?? this.mode,
-      isLocalOnlyContext: isLocalOnlyContext ?? this.isLocalOnlyContext,
       showEditAction: showEditAction ?? this.showEditAction,
       showGalleryFilmstrip: showGalleryFilmstrip ?? this.showGalleryFilmstrip,
       selectionLimit: selectionLimit ?? this.selectionLimit,
@@ -141,7 +134,6 @@ class DetailPage extends StatefulWidget {
 
 class _DetailPageState extends State<DetailPage> {
   final _enableFullScreenNotifier = ValueNotifier(false);
-  final _isInSharedCollectionNotifier = ValueNotifier(false);
   final _showingThumbnailFallbackNotifier = ValueNotifier<String?>(null);
   final _isZoomedNotifier = ValueNotifier(false);
   final _zoomTransformNotifier = ValueNotifier(ZoomTransform.identity);
@@ -154,7 +146,7 @@ class _DetailPageState extends State<DetailPage> {
         shouldShowGalleryFileViewerFilmstrip(
           isEnabled: widget.config.showGalleryFilmstrip,
           isMinimalistic: widget.config.mode == DetailPageMode.minimalistic,
-          isGuestView: false,
+          isGuestView: localSettings.isOnGuestView(),
           itemCount: widget.config.files.length,
         )
         ? GalleryFileViewerFilmstripLayout.compact.additionalBottomInset
@@ -164,7 +156,6 @@ class _DetailPageState extends State<DetailPage> {
   @override
   void dispose() {
     _enableFullScreenNotifier.dispose();
-    _isInSharedCollectionNotifier.dispose();
     _showingThumbnailFallbackNotifier.dispose();
     _isZoomedNotifier.dispose();
     _zoomTransformNotifier.dispose();
@@ -178,7 +169,6 @@ class _DetailPageState extends State<DetailPage> {
     // survives body rebuilds.
     return InheritedDetailPageState(
       enableFullScreenNotifier: _enableFullScreenNotifier,
-      isInSharedCollectionNotifier: _isInSharedCollectionNotifier,
       showingThumbnailFallbackNotifier: _showingThumbnailFallbackNotifier,
       isZoomedNotifier: _isZoomedNotifier,
       zoomTransformNotifier: _zoomTransformNotifier,
@@ -205,16 +195,19 @@ class _BodyState extends State<_Body> {
   List<EnteFile>? _files;
   late PageController _pageController;
   final _selectedIndexNotifier = ValueNotifier(0);
+  late final _identities =
+      widget.config.guestIdentities ??
+      (widget.config.mode == DetailPageMode.selection
+          ? null
+          : SelectionIdentities.capture(const []));
   late final FileViewerFilmstripCoordinator _filmstripCoordinator;
   late final FileViewerImagePageReadinessRegistration
   _imagePageReadinessRegistration;
   final _inlineTextDetectionController = InlineTextDetectionController();
-  bool _isFirstOpened = true;
-  bool isGuestView = false;
+  bool isGuestView = localSettings.isOnGuestView();
   bool swipeLocked = false;
   late final StreamSubscription<GuestViewEvent> _guestViewEventSubscription;
-  late final StreamSubscription<FileCaptionUpdatedEvent>
-  _captionUpdatedSubscription;
+  late final StreamSubscription<DetailsSheetEvent> _detailsSheetSubscription;
   QrCodeDetectionHelper? _qrHelper;
   final Map<String, File> _renderedFiles = {};
   Size _jpegViewport = Size.zero;
@@ -222,8 +215,6 @@ class _BodyState extends State<_Body> {
   int _swipeDirection = 1;
   final _playbackSpeed = ValueNotifier<double>(1.0);
   final Map<EnteFile, int> _fileIndexByIdentity = Map.identity();
-  final Map<EnteFile, VideoStreamChangeController>
-  _videoStreamChangeControllers = Map.identity();
   final Map<EnteFile, VideoPipController> _videoPipControllers = Map.identity();
   ValueNotifier<double>? _bottomControlsAdditionalInsetNotifier;
   GalleryFileViewerFilmstripLayout _filmstripLayout =
@@ -240,6 +231,15 @@ class _BodyState extends State<_Body> {
         ? -1
         : configuredIndex;
     _selectedIndexNotifier.value = selectedIndex;
+    if (_identities != null) {
+      // Only the owner may add identities, including newly saved edits.
+      void captureDisplayedFile() {
+        if (!isGuestView) _identities.add([?_selectedFile]);
+      }
+
+      captureDisplayedFile();
+      _selectedIndexNotifier.addListener(captureDisplayedFile);
+    }
     _pageController = PageController(initialPage: max(0, selectedIndex));
     _filmstripCoordinator = FileViewerFilmstripCoordinator(
       currentIndex: () => _selectedIndexNotifier.value,
@@ -268,21 +268,29 @@ class _BodyState extends State<_Body> {
           swipeLocked == event.swipeLocked) {
         return;
       }
+      if (isGuestView != event.isGuestView && _identities != null) {
+        _clearZoomStateForSelectedFileChange();
+      }
       setState(() {
         isGuestView = event.isGuestView;
         swipeLocked = event.swipeLocked;
       });
       _syncBottomControlsInset();
     });
-    _captionUpdatedSubscription = Bus.instance
-        .on<FileCaptionUpdatedEvent>()
-        .listen((event) {
-          if (event.fileGeneratedID == _selectedFile?.generatedID) {
-            setState(() {});
-          }
-        });
-    if (flagService.qrFeatureEnabled &&
-        widget.config.mode == DetailPageMode.full) {
+    _detailsSheetSubscription = Bus.instance.on<DetailsSheetEvent>().listen((
+      event,
+    ) {
+      if (!mounted ||
+          !event.moved ||
+          ModalRoute.of(context)?.isCurrent != true) {
+        return;
+      }
+      final file = _selectedFile;
+      if (file != null && file.localID == event.localID) {
+        unawaited(_onFileRemoved(file));
+      }
+    });
+    if (widget.config.mode == DetailPageMode.full) {
       _qrHelper = QrCodeDetectionHelper();
     }
 
@@ -293,7 +301,6 @@ class _BodyState extends State<_Body> {
         Navigator.maybePop(context).ignore();
         return;
       }
-      _updateSharedCollectionState(selectedFile);
       _evaluateQrIfEligible(selectedFile);
       widget.config.onPageReady?.call(context);
     });
@@ -314,11 +321,8 @@ class _BodyState extends State<_Body> {
   @override
   void dispose() {
     _guestViewEventSubscription.cancel();
-    _captionUpdatedSubscription.cancel();
+    _detailsSheetSubscription.cancel();
     _filmstripCoordinator.dispose();
-    for (final controller in _videoStreamChangeControllers.values) {
-      controller.dispose();
-    }
     for (final controller in _videoPipControllers.values) {
       controller.dispose();
     }
@@ -356,7 +360,7 @@ class _BodyState extends State<_Body> {
           _files!.length.toString() +
           " files .",
     );
-    return PopScope(
+    final page = PopScope(
       canPop: !isGuestView,
       onPopInvokedWithResult: (didPop, _) async {
         if (didPop) {
@@ -429,17 +433,16 @@ class _BodyState extends State<_Body> {
                   _files![selectedIndex],
                   _onFileRemoved,
                   _onEditFileRequested,
+                  isCurrentFile: _isCurrentFile,
                   enableFullScreenNotifier: InheritedDetailPageState.of(
                     context,
                   ).enableFullScreenNotifier,
                   galleryType: widget.config.galleryType,
                   mode: widget.config.mode,
+                  isGuestView: isGuestView,
                   showEditAction: widget.config.showEditAction,
                   onBackPressed: widget.config.onBackPressed,
                   playbackSpeed: _playbackSpeed,
-                  streamChangeController: _videoStreamChangeControllerFor(
-                    _files![selectedIndex],
-                  ),
                   pipController: _videoPipControllerFor(_files![selectedIndex]),
                 );
               },
@@ -508,14 +511,14 @@ class _BodyState extends State<_Body> {
                   if (widget.config.mode != DetailPageMode.full) {
                     return const SizedBox.shrink();
                   }
-                  if (flagService.ocrOverlayEnabled) {
+                  if (hasGrantedMLConsent) {
                     final file = _files![selectedIndex];
                     return InlineTextDetection(
                       file: file,
                       controller: _inlineTextDetectionController,
                       isGuestView: isGuestView,
                       getFinalStill: () => identical(_selectedFile, file)
-                          ? _renderedFiles[file.tag]
+                          ? _renderedFiles[file.cacheKey()]
                           : null,
                       onLongPressSelection: _enterFullScreenForSelectedText,
                     );
@@ -539,18 +542,6 @@ class _BodyState extends State<_Body> {
                   );
                 },
                 valueListenable: _selectedIndexNotifier,
-              ),
-              ValueListenableBuilder(
-                valueListenable: _selectedIndexNotifier,
-                builder: (BuildContext context, int selectedIndex, _) {
-                  return _GallerySocialOverlay(
-                    file: _files![selectedIndex],
-                    mode: widget.config.mode,
-                    isGuestView: isGuestView,
-                    hasFilmstrip: _shouldShowFilmstrip,
-                    filmstripLayout: _filmstripLayout,
-                  );
-                },
               ),
               if (_qrHelper != null)
                 ValueListenableBuilder(
@@ -641,11 +632,9 @@ class _BodyState extends State<_Body> {
                       return FileBottomBar(
                         _files![selectedIndex],
                         onFileRemoved: _onFileRemoved,
-                        userID: Configuration.instance.getUserID(),
                         enableFullScreenNotifier: InheritedDetailPageState.of(
                           context,
                         ).enableFullScreenNotifier,
-                        isLocalOnlyContext: widget.config.isLocalOnlyContext,
                       );
                     },
                   ),
@@ -674,6 +663,24 @@ class _BodyState extends State<_Body> {
         ),
       ),
     );
+    return DetailsSheetPager(
+      files: swipeLocked ? [selectedFile] : _files!,
+      identities: _identities,
+      onFileChanged: _showFileFromDetailsSheet,
+      child: page,
+    );
+  }
+
+  void _showFileFromDetailsSheet(EnteFile file) {
+    final index = _indexOfFile(file);
+    if (index < 0 || !_pageController.hasClients) return;
+    unawaited(
+      _pageController.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeInOut,
+      ),
+    );
   }
 
   void _enterFullScreenForSelectedText() {
@@ -688,6 +695,11 @@ class _BodyState extends State<_Body> {
   }
 
   Future<void> openPanoramaViewerPage(EnteFile file) async {
+    if (isGuestView &&
+        _identities != null &&
+        !await _identities.canView(file)) {
+      return;
+    }
     final fetchedFile = await getFile(file);
     if (fetchedFile == null) {
       return;
@@ -713,14 +725,13 @@ class _BodyState extends State<_Body> {
       clipBehavior: Clip.none,
       itemBuilder: (context, index) {
         final file = _files![index];
-        if (!_filmstripCoordinator.isUserScrollSessionActive) {
+        if (!isGuestView && !_filmstripCoordinator.isUserScrollSessionActive) {
           _preloadFiles(index);
         }
-        final autoPlay = shouldAutoPlay();
         Widget buildPage(bool? isSelectedViewerPage) {
           final fileContent = FileWidget(
             file,
-            autoPlay: autoPlay,
+            isGuestView: isGuestView,
             isSelectedViewerPage: isSelectedViewerPage,
             tagPrefix: widget.config.tagPrefix,
             shouldDisableScroll: (value) {
@@ -744,7 +755,7 @@ class _BodyState extends State<_Body> {
             backgroundDecoration: const BoxDecoration(color: Colors.black),
             onFinalImageLoaded: (localFile) {
               if (!mounted) return;
-              _renderedFiles[file.tag] = localFile;
+              _renderedFiles[file.cacheKey()] = localFile;
               final selectedFile = _selectedFile;
               if (identical(selectedFile, file)) {
                 _inlineTextDetectionController.onFinalStillLoaded(file);
@@ -759,10 +770,9 @@ class _BodyState extends State<_Body> {
                 : null,
             qrDetectionsNotifier: _qrHelper?.qrDetectionsNotifier,
             playbackSpeed: _playbackSpeed,
-            streamChangeController: _videoStreamChangeControllerFor(file),
             pipController: _videoPipControllerFor(file),
             onTextSelectionStart:
-                flagService.ocrOverlayEnabled &&
+                hasGrantedMLConsent &&
                     widget.config.mode == DetailPageMode.full &&
                     !file.isLiveOrMotionPhoto
                 ? (details) => _inlineTextDetectionController
@@ -780,19 +790,26 @@ class _BodyState extends State<_Body> {
           );
         }
 
+        final page = ValueListenableBuilder(
+          valueListenable: _selectedIndexNotifier,
+          child: isViewerJpeg(file) ? null : buildPage(null),
+          builder: (context, selectedIndex, child) {
+            final selected = index == selectedIndex;
+            return HeroMode(
+              enabled: selected,
+              child: child ?? buildPage(selected),
+            );
+          },
+        );
         return KeyedSubtree(
           key: ObjectKey(file),
-          child: ValueListenableBuilder(
-            valueListenable: _selectedIndexNotifier,
-            child: isViewerJpeg(file) ? null : buildPage(null),
-            builder: (context, selectedIndex, child) {
-              final selected = index == selectedIndex;
-              return HeroMode(
-                enabled: selected,
-                child: child ?? buildPage(selected),
-              );
-            },
-          ),
+          child: isGuestView && _identities != null
+              ? _GuestPage(file, _identities, page, () {
+                  if (identical(file, _selectedFile)) {
+                    _clearZoomStateForSelectedFileChange();
+                  }
+                })
+              : page,
         );
       },
       findChildIndexCallback: _findChildIndex,
@@ -818,7 +835,7 @@ class _BodyState extends State<_Body> {
         }
         _filmstripCoordinator.handlePageChanged(index, file);
         if (!_filmstripCoordinator.isUserScrollSessionActive) {
-          _runSelectedFileSideEffects(file);
+          _evaluateQrIfEligible(file);
         }
       },
       physics: _shouldDisableScroll || swipeLocked
@@ -844,16 +861,8 @@ class _BodyState extends State<_Body> {
   void _evaluateQrIfEligible(EnteFile file) {
     _qrHelper?.evaluateFile(
       file,
-      isGuestView || file.isTrash ? null : _renderedFiles[file.tag],
+      isGuestView || file.isTrash ? null : _renderedFiles[file.cacheKey()],
     );
-  }
-
-  bool shouldAutoPlay() {
-    if (_isFirstOpened) {
-      _isFirstOpened = false;
-      return true;
-    }
-    return false;
   }
 
   void _preloadFiles(int index) {
@@ -867,25 +876,28 @@ class _BodyState extends State<_Body> {
     }
   }
 
+  bool _isCurrentFile(EnteFile file) =>
+      mounted &&
+      !isGuestView &&
+      identical(file, _selectedFile) &&
+      _pageController.hasClients &&
+      !_pageController.position.isScrollingNotifier.value &&
+      !_filmstripCoordinator.isUserScrollSessionActive;
+
   Future<void> _warmAdjacentJpegs() async {
-    if (!mounted || !_pageController.hasClients) return;
+    if (!mounted || isGuestView || !_pageController.hasClients) return;
     final current = _selectedFile;
     if (current == null) return;
-    final currentFile = _renderedFiles[current.tag];
+    final currentFile = _renderedFiles[current.cacheKey()];
     if (current.fileType != FileType.video && currentFile == null) return;
 
     final generation = ++_jpegPreloadGeneration;
     final viewport = _jpegViewport;
     bool stillCurrent() =>
-        mounted &&
-        generation == _jpegPreloadGeneration &&
-        identical(current, _selectedFile) &&
-        _pageController.hasClients &&
-        !_pageController.position.isScrollingNotifier.value &&
-        !_filmstripCoordinator.isUserScrollSessionActive;
+        generation == _jpegPreloadGeneration && _isCurrentFile(current);
     if (!stillCurrent() || viewport.isEmpty) return;
-    Future<void> warm(File file) => precacheImage(
-      ViewerJpegImage.fit(file, viewport),
+    Future<void> warm(EnteFile photo, File file) => precacheImage(
+      ViewerJpegImage.fit(file, viewport, cacheKey: photo.cacheKey()),
       context,
       onError: (error, _) =>
           _logger.fine("JPEG preview prefetch failed: $error"),
@@ -898,21 +910,15 @@ class _BodyState extends State<_Body> {
     ];
     if (currentFile != null && isViewerJpeg(current)) {
       // A resize can leave the selected photo's old preview in the cache.
-      await warm(currentFile);
+      await warm(current, currentFile);
     }
     for (final neighbor in neighbors) {
       if (!stillCurrent()) return;
       if (neighbor == null || !isViewerJpeg(neighbor)) continue;
       final file = await getFile(neighbor);
       if (!mounted || !stillCurrent()) return;
-      if (file != null) await warm(file);
+      if (file != null) await warm(neighbor, file);
     }
-  }
-
-  void _runSelectedFileSideEffects(EnteFile file) {
-    Bus.instance.fire(GuestViewEvent(isGuestView, swipeLocked));
-    _updateSharedCollectionState(file);
-    _evaluateQrIfEligible(file);
   }
 
   Future<void> _onFileRemoved(EnteFile file) async {
@@ -939,15 +945,11 @@ class _BodyState extends State<_Body> {
     setState(() {
       _shouldDisableScroll = false;
       final removedFile = files.removeAt(removedIndex);
-      final removedController = _videoStreamChangeControllers.remove(
-        removedFile,
-      );
       final removedPipController = _videoPipControllers.remove(removedFile);
-      if (removedController != null || removedPipController != null) {
+      if (removedPipController != null) {
         // The outgoing widgets detach their listeners during the removal frame.
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          removedController?.dispose();
-          removedPipController?.dispose();
+          removedPipController.dispose();
         });
       }
       _rebuildFileIndex();
@@ -963,7 +965,6 @@ class _BodyState extends State<_Body> {
     _syncBottomControlsInset();
     final selectedFile = _selectedFile;
     if (selectedFile != null) {
-      unawaited(_updateSharedCollectionState(selectedFile));
       _evaluateQrIfEligible(selectedFile);
     }
 
@@ -998,27 +999,13 @@ class _BodyState extends State<_Body> {
   }
 
   Future<void> _onEditFileRequested(EnteFile file) async {
-    if (file.uploadedFileID != null &&
-        file.ownerID != Configuration.instance.getUserID()) {
-      _logger.severe(
-        "Attempt to edit unowned file",
-        UnauthorizedEditError(),
-        StackTrace.current,
-      );
-      // ignore: unawaited_futures
-      showErrorDialog(
-        context,
-        context.strings.sorry,
-        context.strings.weDontSupportEditingPhotosAndAlbumsThatYouDont,
-      );
-      return;
-    }
     final dialog = createProgressDialog(context, context.strings.pleaseWait);
     await dialog.show();
 
     try {
-      final ioFile = await getFileForEditing(file);
-      if (ioFile == null) {
+      await _identities?.verify([file]);
+      final ioFile = await getFile(file);
+      if (ioFile == null || !await ioFile.exists()) {
         if (!mounted) return;
         showShortToast(context, context.strings.failedToFetchOriginalForEdit);
         await dialog.hide();
@@ -1045,7 +1032,23 @@ class _BodyState extends State<_Body> {
         await dialog.hide();
         return;
       }
-      await precacheImage(MemoryImage(imageBytes), context);
+      final imageProvider = MemoryImage(imageBytes);
+      await precacheImage(imageProvider, context);
+      Size? imageSize;
+      if (PaintingBinding.instance.imageCache
+          .statusForKey(imageProvider)
+          .live) {
+        final listener = ImageStreamListener((info, _) {
+          imageSize = Size(
+            info.image.width.toDouble(),
+            info.image.height.toDouble(),
+          );
+          info.dispose();
+        });
+        imageProvider.resolve(ImageConfiguration.empty)
+          ..addListener(listener)
+          ..removeListener(listener);
+      }
       await dialog.hide();
       if (!mounted) return;
       replacePage(
@@ -1053,6 +1056,7 @@ class _BodyState extends State<_Body> {
         ImageEditorPage(
           originalFile: file,
           imageBytes: imageBytes,
+          imageSize: imageSize,
           detailPageConfig: widget.config.copyWith(
             files: _files,
             selectedIndex: _selectedIndexNotifier.value,
@@ -1062,6 +1066,9 @@ class _BodyState extends State<_Body> {
     } catch (e) {
       await dialog.hide();
       _logger.warning("Failed to initiate edit", e);
+      if (mounted) {
+        showShortToast(context, context.strings.failedToFetchOriginalForEdit);
+      }
     }
   }
 
@@ -1069,30 +1076,8 @@ class _BodyState extends State<_Body> {
     return await LocalAuthenticationService.instance.requestLocalAuthentication(
       context,
       "Please authenticate to view more photos and videos.",
+      useDebugAuthCache: false,
     );
-  }
-
-  Future<void> _updateSharedCollectionState(EnteFile file) async {
-    final fileID = file.uploadedFileID;
-    final notifier = InheritedDetailPageState.maybeOf(
-      context,
-    )?.isInSharedCollectionNotifier;
-
-    if (notifier == null) return;
-
-    if (fileID == null) {
-      notifier.value = false;
-      return;
-    }
-
-    final isShared = await CollectionsService.instance.isFileInSharedCollection(
-      fileID,
-    );
-
-    // Ignore results for a file the user swiped away from while awaiting.
-    if (_selectedFile?.uploadedFileID == fileID) {
-      notifier.value = isShared;
-    }
   }
 
   EnteFile? get _selectedFile => _fileAt(_selectedIndexNotifier.value);
@@ -1148,14 +1133,6 @@ class _BodyState extends State<_Body> {
     return _videoPipControllers.putIfAbsent(file, VideoPipController.new);
   }
 
-  VideoStreamChangeController? _videoStreamChangeControllerFor(EnteFile file) {
-    if (file.fileType != FileType.video) return null;
-    return _videoStreamChangeControllers.putIfAbsent(
-      file,
-      VideoStreamChangeController.new,
-    );
-  }
-
   void _rebuildFileIndex() {
     _fileIndexByIdentity.clear();
     final files = _files;
@@ -1164,6 +1141,67 @@ class _BodyState extends State<_Body> {
       _fileIndexByIdentity[files[index]] = index;
     }
   }
+}
+
+// Mount no media (including video) until this page matches the original
+// selection. Keep the viewer and its authentication barrier in place on error.
+class _GuestPage extends StatefulWidget {
+  const _GuestPage(this.file, this.identities, this.child, this.onRecheck);
+  final EnteFile file;
+  final SelectionIdentities identities;
+  final Widget child;
+  final VoidCallback onRecheck;
+
+  @override
+  State<_GuestPage> createState() => _GuestPageState();
+}
+
+class _GuestPageState extends State<_GuestPage> {
+  late final AppLifecycleListener _lifecycle;
+  late final StreamSubscription<LocalPhotosUpdatedEvent> _updates;
+  late Future<bool> _verified = widget.identities.canView(widget.file);
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle = AppLifecycleListener(onResume: _verify);
+    _updates = Bus.instance.on<LocalPhotosUpdatedEvent>().listen((event) {
+      if (!event.isMetadataUpdate &&
+          (event.updatedFiles.isEmpty ||
+              event.updatedFiles.any(
+                (f) => f.localID == widget.file.localID,
+              ))) {
+        _verify();
+      }
+    });
+  }
+
+  void _verify() {
+    widget.onRecheck();
+    setState(() {
+      _verified = widget.identities.canView(widget.file);
+    });
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    _updates.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder(
+    future: _verified,
+    builder: (context, snapshot) {
+      if (snapshot.connectionState != ConnectionState.done) {
+        return const SizedBox.shrink();
+      }
+      return snapshot.data == true
+          ? widget.child
+          : const Center(child: Icon(Icons.broken_image_outlined));
+    },
+  );
 }
 
 class _GalleryFileViewerBottomOverlay extends StatelessWidget {
@@ -1278,59 +1316,6 @@ class _GalleryFileViewerBottomOverlay extends StatelessWidget {
           ),
         );
       },
-    );
-  }
-}
-
-// This widget returns Positioned, so its parent must be a Stack.
-class _GallerySocialOverlay extends StatelessWidget {
-  final EnteFile file;
-  final DetailPageMode mode;
-  final bool isGuestView;
-  final bool hasFilmstrip;
-  final GalleryFileViewerFilmstripLayout filmstripLayout;
-
-  const _GallerySocialOverlay({
-    required this.file,
-    required this.mode,
-    required this.isGuestView,
-    required this.hasFilmstrip,
-    required this.filmstripLayout,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    if (mode != DetailPageMode.full || isGuestView || file.isTrash) {
-      return const SizedBox.shrink();
-    }
-
-    final padding = MediaQuery.paddingOf(context);
-    final fullScreenNotifier = InheritedDetailPageState.of(
-      context,
-    ).enableFullScreenNotifier;
-    return Positioned(
-      right: padding.right + _socialRightInset,
-      bottom:
-          padding.bottom +
-          _socialBottomBarClearance +
-          (hasFilmstrip ? filmstripLayout.additionalBottomInset : 0),
-      child: ValueListenableBuilder<bool>(
-        valueListenable: fullScreenNotifier,
-        builder: (context, isFullScreen, child) => IgnorePointer(
-          ignoring: isFullScreen,
-          child: AnimatedOpacity(
-            opacity: isFullScreen ? 0 : 1,
-            duration: const Duration(milliseconds: 250),
-            curve: Curves.easeInOut,
-            child: child,
-          ),
-        ),
-        child: FileSocialOverlay(
-          file: file,
-          currentUserID: Configuration.instance.getUserID(),
-          openingCollectionID: file.collectionID,
-        ),
-      ),
     );
   }
 }

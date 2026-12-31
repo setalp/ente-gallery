@@ -185,8 +185,6 @@ class _GalleryFilmstripThumbnail extends StatelessWidget {
       rawThumbnail: true,
       placeholderColor: fillDarkDark,
       diskLoadDeferDuration: galleryThumbnailDiskLoadDeferDuration,
-      serverLoadDeferDuration: galleryThumbnailServerLoadDeferDuration,
-      shouldShowSyncStatus: false,
       shouldShowFavoriteIcon: false,
       shouldShowVideoOverlayIcon: false,
       shouldShowLivePhotoOverlay: false,

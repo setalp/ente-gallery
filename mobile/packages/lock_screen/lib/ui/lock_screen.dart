@@ -1,7 +1,5 @@
 import 'dart:async';
-import 'dart:io';
 
-import 'package:ente_accounts/ente_accounts.dart';
 import 'package:ente_components/ente_components.dart';
 import 'package:ente_lock_screen/auth_util.dart';
 import 'package:ente_lock_screen/lock_screen_host.dart';
@@ -20,14 +18,7 @@ class LockScreen extends StatefulWidget {
 
   final String Function(BuildContext context)? authReasonBuilder;
 
-  final Future<void> Function(BuildContext context)? onLogout;
-
-  const LockScreen(
-    this.config, {
-    this.authReasonBuilder,
-    this.onLogout,
-    super.key,
-  });
+  const LockScreen(this.config, {this.authReasonBuilder, super.key});
 
   @override
   State<LockScreen> createState() => _LockScreenState();
@@ -64,18 +55,7 @@ class _LockScreenState extends State<LockScreen> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final colorTheme = context.componentColors;
     return Scaffold(
-      appBar: AppBar(
-        elevation: 0,
-        leading: widget.config.isLoggedIn()
-            ? IconButton(
-                icon: const Icon(Icons.logout_outlined),
-                color: colorTheme.textBase,
-                onPressed: () {
-                  _onLogoutTapped(context);
-                },
-              )
-            : const SizedBox.shrink(),
-      ),
+      appBar: AppBar(elevation: 0, automaticallyImplyLeading: false),
       body: GestureDetector(
         onTap: _showLockScreen,
         child: Center(
@@ -171,34 +151,6 @@ class _LockScreenState extends State<LockScreen> with WidgetsBindingObserver {
               const Padding(padding: EdgeInsets.only(bottom: 24)),
             ],
           ),
-        ),
-      ),
-    );
-  }
-
-  void _onLogoutTapped(BuildContext context) {
-    unawaited(
-      showBottomSheetComponent(
-        context: context,
-        builder: (_) => BottomSheetComponent(
-          title: context.strings.warning,
-          message: context.strings.areYouSureYouWantToLogout,
-          illustration: Image.asset("assets/warning-grey.png"),
-          actions: [
-            ButtonComponent(
-              label: context.strings.yes,
-              variant: ButtonComponentVariant.critical,
-              onTap: () async {
-                if (widget.onLogout != null) {
-                  await widget.onLogout!(context);
-                } else {
-                  await UserService.instance.logout(context);
-                }
-                // Restart from a clean process after logout.
-                Process.killPid(pid, ProcessSignal.sigkill);
-              },
-            ),
-          ],
         ),
       ),
     );

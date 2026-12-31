@@ -61,7 +61,7 @@ Future<Uint8List> _transformFileLossless(
     }
     return out;
   } finally {
-    if (f != null && !src.isRemoteOnlyFile && Platform.isIOS) {
+    if (f != null && Platform.isIOS) {
       f.delete().ignore();
     }
   }

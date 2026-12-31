@@ -2,13 +2,23 @@ import 'dart:io';
 
 import "package:device_info_plus/device_info_plus.dart";
 import 'package:logging/logging.dart';
+import 'package:photos/core/constants.dart';
 
 DeviceInfoPlugin deviceInfoPlugin = DeviceInfoPlugin();
 
 bool isIPad = false;
+bool supportsDeviceFolders = false;
 
-Future<void> initIsIPad() async {
-  if (Platform.isIOS) {
+Future<void> initDeviceInfo() async {
+  if (Platform.isAndroid) {
+    try {
+      supportsDeviceFolders = !await isAndroidSDKVersionLowerThan(
+        android11SDKINT,
+      );
+    } catch (e) {
+      Logger("device_info").warning("Android SDK check failed", e);
+    }
+  } else if (Platform.isIOS) {
     try {
       final IosDeviceInfo iosInfo = await deviceInfoPlugin.iosInfo;
       isIPad = iosInfo.model.toLowerCase().contains('ipad');

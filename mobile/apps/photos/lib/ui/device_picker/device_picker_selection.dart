@@ -6,7 +6,10 @@ import "package:photos/models/file/file.dart";
 import "package:photos/models/selected_files.dart";
 
 class DevicePickerSelectedFiles extends SelectedFiles {
-  DevicePickerSelectedFiles({this.selectionLimit = maxPickAssetLimit});
+  DevicePickerSelectedFiles({
+    this.selectionLimit = maxPickAssetLimit,
+    super.identities,
+  }) : super.forPicker();
 
   final int? selectionLimit;
   final _assetIDs = Expando<String>();

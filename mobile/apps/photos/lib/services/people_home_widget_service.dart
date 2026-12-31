@@ -1,8 +1,6 @@
 import "dart:math";
 
 import "package:collection/collection.dart";
-import 'package:flutter/material.dart';
-import 'package:fluttertoast/fluttertoast.dart';
 import 'package:logging/logging.dart';
 import 'package:photos/db/files_db.dart';
 import 'package:photos/models/file/file.dart';
@@ -11,13 +9,15 @@ import 'package:photos/services/app_navigation_service.dart';
 import 'package:photos/services/home_widget_service.dart';
 import 'package:photos/services/machine_learning/face_ml/person/person_service.dart';
 import 'package:photos/services/search_service.dart';
-import 'package:photos/services/sync/local_sync_service.dart';
 import "package:photos/ui/viewer/file/detail_page.dart";
 import "package:photos/ui/viewer/people/people_page.dart";
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:synchronized/synchronized.dart';
 
 class PeopleHomeWidgetService {
+  // The People widget is not registered in the Gallery launcher.
+  static const _enabled = false;
+
   static const String SELECTED_PEOPLE_KEY = "selectedPeopleHW";
   static const String PEOPLE_LAST_HASH_KEY = "peopleLastHash";
   static const String ANDROID_CLASS_NAME = "EntePeopleWidgetProvider";
@@ -56,7 +56,7 @@ class PeopleHomeWidgetService {
 
   Future<void> initPeopleHomeWidget() async {
     await HomeWidgetService.instance.computeLock.synchronized(() async {
-      if (await _hasAnyBlockers()) {
+      if (!_enabled) {
         await clearWidget();
         return;
       }
@@ -109,7 +109,7 @@ class PeopleHomeWidgetService {
   }
 
   Future<void> checkPendingPeopleSync() async {
-    if (await _hasAnyBlockers()) {
+    if (!_enabled) {
       await clearWidget();
       return;
     }
@@ -170,8 +170,8 @@ class PeopleHomeWidgetService {
         )
         .ignore();
 
-    final files = await SearchService.instance.getFilesForPersonID(
-      personId,
+    final files = await SearchService.instance.getFilesForPerson(
+      person,
       sortOnTime: false,
     );
 
@@ -206,33 +206,6 @@ class PeopleHomeWidgetService {
     return await entityService.getHashForIds(peopleIds);
   }
 
-  Future<bool> _hasAnyBlockers() async {
-    if (await countHomeWidgets() == 0) {
-      return true;
-    }
-
-    final hasCompletedFirstImport = LocalSyncService.instance
-        .hasCompletedFirstImportOrBypassed();
-    if (!hasCompletedFirstImport) {
-      return true;
-    }
-
-    if (isLocalGalleryMode || !hasGrantedMLConsent) {
-      return true;
-    }
-
-    final peopleIds = await _getEffectiveSelections();
-    final hash = await _calculateHash(peopleIds);
-
-    final noSelectionOrHashEmpty = peopleIds.isEmpty || hash.isEmpty;
-    if (noSelectionOrHashEmpty) {
-      _logger.info("No selected people or hash empty, cannot update widget");
-      return true;
-    }
-
-    return false;
-  }
-
   Future<void> _refreshPeopleWidget() async {
     if (await countHomeWidgets() == 0) return;
     await _refreshWidget(message: "Refreshing from existing people set");
@@ -259,8 +232,8 @@ class PeopleHomeWidgetService {
         _logger.info("Skipping ignored person: ${person.data.name}");
         continue;
       }
-      final files = await SearchService.instance.getFilesForPersonID(
-        person.remoteID,
+      final files = await SearchService.instance.getFilesForPerson(
+        person,
         sortOnTime: false,
       );
       if (files.isEmpty) {
@@ -278,18 +251,6 @@ class PeopleHomeWidgetService {
       androidClass: ANDROID_CLASS_NAME,
       iOSClass: IOS_CLASS_NAME,
     );
-
-    if (flagService.internalUser) {
-      await Fluttertoast.showToast(
-        msg: "[i][ppl] ${message ?? "PeopleHomeWidget updated"}",
-        toastLength: Toast.LENGTH_SHORT,
-        gravity: ToastGravity.BOTTOM,
-        timeInSecForIosWeb: 1,
-        backgroundColor: Colors.black,
-        textColor: Colors.white,
-        fontSize: 16.0,
-      );
-    }
 
     _logger.info("Home Widget updated: ${message ?? "standard update"}");
   }
@@ -348,7 +309,7 @@ class PeopleHomeWidgetService {
           });
 
       if (renderResult != null) {
-        if (await _hasAnyBlockers()) {
+        if (!_enabled) {
           return;
         }
 

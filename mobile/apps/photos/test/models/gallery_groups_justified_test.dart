@@ -1,8 +1,6 @@
-import "package:dio/dio.dart";
 import "package:flutter/material.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:logging/logging.dart";
-import "package:package_info_plus/package_info_plus.dart";
 import "package:photos/core/configuration.dart";
 import "package:photos/core/constants.dart";
 import "package:photos/models/file/dummy_file.dart";
@@ -25,18 +23,7 @@ void main() {
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({});
     final preferences = await SharedPreferences.getInstance();
-    ServiceLocator.instance.init(
-      preferences,
-      Dio(),
-      Dio(),
-      Dio(),
-      PackageInfo(
-        appName: "Photos",
-        packageName: "photos",
-        version: "1.0.0",
-        buildNumber: "1",
-      ),
-    );
+    ServiceLocator.instance.init(preferences);
 
     // GalleryGroups only reads Configuration's preferences-backed user ID.
     // The remaining plugin initialization is unavailable in unit tests.

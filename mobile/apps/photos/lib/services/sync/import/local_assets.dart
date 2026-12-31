@@ -1,5 +1,4 @@
-import 'dart:io';
-
+import 'package:collection/collection.dart';
 import 'package:computer/computer.dart';
 import 'package:logging/logging.dart';
 import 'package:photo_manager/photo_manager.dart';
@@ -25,9 +24,8 @@ Future<Tuple2<List<LocalPathAsset>, List<EnteFile>>> getLocalPathAssetsAndFiles(
   );
   final List<LocalPathAsset> localPathAssets = [];
 
-  // iOS assets can belong to multiple albums; emit each local ID once.
-  final Set<String> alreadySeenLocalIDs = {};
-  final List<EnteFile> uniqueFiles = [];
+  // A move can expose the same ID twice. Keep the latest folder and title.
+  final files = <String, EnteFile>{};
   for (AssetPathEntity pathEntity in pathEntities) {
     final List<AssetEntity> assetsInPath = await _getAllAssetLists(pathEntity);
     late Tuple2<Set<String>, List<EnteFile>> result;
@@ -38,22 +36,22 @@ Future<Tuple2<List<LocalPathAsset>, List<EnteFile>>> getLocalPathAssetsAndFiles(
         result = await Computer.shared().compute(
           _getLocalIDsAndFilesFromAssets,
           param: <String, dynamic>{
-            "pathEntity": pathEntity,
+            "pathName": pathEntity.name,
             "fromTime": fromTime,
-            "alreadySeenLocalIDs": alreadySeenLocalIDs,
             "assetList": assetsInPath,
           },
           taskName:
               "getLocalPathAssetsAndFiles-${pathEntity.name}-count-${assetsInPath.length}",
         );
-      } catch (e) {
-        _logger.severe("_getLocalIDsAndFilesFromAssets failed", e);
+      } catch (e, s) {
+        _logger.severe("_getLocalIDsAndFilesFromAssets failed", e, s);
         _logger.info("Failed for pathEntity: ${pathEntity.name}");
         rethrow;
       }
 
-      alreadySeenLocalIDs.addAll(result.item1);
-      uniqueFiles.addAll(result.item2);
+      for (final file in result.item2) {
+        files[file.localID!] = file;
+      }
     }
     localPathAssets.add(
       LocalPathAsset(
@@ -63,20 +61,13 @@ Future<Tuple2<List<LocalPathAsset>, List<EnteFile>>> getLocalPathAssetsAndFiles(
       ),
     );
   }
-  return Tuple2(localPathAssets, uniqueFiles);
+  return Tuple2(localPathAssets, files.values.toList());
 }
 
 Future<List<Tuple2<AssetPathEntity, String>>>
 getDeviceFolderWithCountAndCoverID() async {
   final List<Tuple2<AssetPathEntity, String>> result = [];
-  final pathEntities = await _getGalleryList(
-    needsTitle: false,
-    containsModifiedPath: true,
-    orderOption: const OrderOption(
-      type: OrderOptionType.createDate,
-      asc: false,
-    ),
-  );
+  final pathEntities = await _getGalleryList(forCover: true);
   for (AssetPathEntity pathEntity in pathEntities) {
     final latestEntity = await pathEntity.getAssetListPaged(page: 0, size: 1);
     final String localCoverID = latestEntity.isEmpty
@@ -87,33 +78,51 @@ getDeviceFolderWithCountAndCoverID() async {
   return result;
 }
 
-Future<List<LocalPathAsset>> getAllLocalAssets({bool? needsTitle}) async {
-  final filterOptionGroup = FilterOptionGroup();
-  final FilterOption imageFilterOption = needsTitle == null
-      ? const FilterOption(sizeConstraint: ignoreSizeConstraint)
-      : FilterOption(
-          needTitle: needsTitle,
-          sizeConstraint: ignoreSizeConstraint,
-        );
-  final FilterOption videoFilterOption = needsTitle == null
-      ? const FilterOption(sizeConstraint: ignoreSizeConstraint)
-      : FilterOption(
-          needTitle: needsTitle,
-          sizeConstraint: ignoreSizeConstraint,
-        );
-  filterOptionGroup.setOption(AssetType.image, imageFilterOption);
-  filterOptionGroup.setOption(AssetType.video, videoFilterOption);
-  filterOptionGroup.createTimeCond = DateTimeCond.def().copyWith(ignore: true);
-  final assetPaths = await PhotoManager.getAssetPathList(
-    hasAll: !Platform.isAndroid,
-    type: RequestType.common,
-    filterOption: filterOptionGroup,
-  );
+Future<(List<LocalPathAsset>, List<EnteFile>, Map<String, EnteFile>)>
+getAllLocalAssets(
+  Map<String, int?> existing,
+  Map<String, Set<String>> pathToLocalIDs, {
+  required Set<String> ambiguousIDs,
+  required Map<String, int> revisions,
+  required Future<Set<String>> Function(Iterable<String>) verifyIdentities,
+}) async {
+  final assetPaths = await _getGalleryList();
   final List<LocalPathAsset> localPathAssets = [];
+  final changed = <String, EnteFile>{};
+  final added = <String, EnteFile>{};
   for (final assetPath in assetPaths) {
-    final Set<String> localIDs = <String>{};
-    for (final asset in await _getAllAssetLists(assetPath)) {
-      localIDs.add(asset.id);
+    final indexed = pathToLocalIDs[assetPath.id];
+    bool indexedHere(String id) =>
+        (indexed?.contains(id) ?? false) && !ambiguousIDs.contains(id);
+    final assets = await _getAllAssetLists(assetPath);
+    final localIDs = {for (final asset in assets) asset.id};
+    // Reuse an incremental check only while the file is in the same folder.
+    final replaced = await verifyIdentities(
+      localIDs.where((id) => !revisions.containsKey(id) || !indexedHere(id)),
+    );
+    for (final id in replaced) {
+      changed.remove(id);
+    }
+    for (final asset in assets) {
+      // Copies and moves can preserve timestamps and miss the incremental scan.
+      final id = asset.id;
+      final revision = revisions[id];
+      final isNew =
+          !existing.containsKey(id) ||
+          replaced.contains(id) ||
+          added.containsKey(id);
+      if (isNew ||
+          !indexedHere(id) ||
+          (revision != null && revision != existing[id]) ||
+          changed.containsKey(id)) {
+        (isNew ? added : changed)[id] = fileFromAsset(assetPath.name, asset)
+          ..mediaRevision = revision;
+      }
+    }
+    // Consume incremental checks once. Seeing an ID in another folder means
+    // it may have moved during this scan and needs a fresh generation.
+    for (final id in localIDs) {
+      revisions.remove(id);
     }
     localPathAssets.add(
       LocalPathAsset(
@@ -123,71 +132,54 @@ Future<List<LocalPathAsset>> getAllLocalAssets({bool? needsTitle}) async {
       ),
     );
   }
-  return localPathAssets;
+  return (localPathAssets, changed.values.toList(), added);
 }
 
 Future<List<AssetPathEntity>> _getGalleryList({
   final int? updateFromTime,
   final int? updateToTime,
-  // Fetching asset titles or modified-path data is expensive on iOS.
-  final bool containsModifiedPath = false,
-  final bool needsTitle = true,
-  final OrderOption? orderOption,
-}) async {
-  final filterOptionGroup = FilterOptionGroup();
-  filterOptionGroup.setOption(
-    AssetType.image,
-    FilterOption(needTitle: needsTitle, sizeConstraint: ignoreSizeConstraint),
+  bool forCover = false,
+}) {
+  final option = FilterOption(
+    needTitle: !forCover,
+    sizeConstraint: ignoreSizeConstraint,
   );
-  filterOptionGroup.setOption(
-    AssetType.video,
-    FilterOption(needTitle: needsTitle, sizeConstraint: ignoreSizeConstraint),
+  final filterOptionGroup = FilterOptionGroup(
+    imageOption: option,
+    videoOption: option,
+    createTimeCond: DateTimeCond.def().copyWith(ignore: true),
+    containsPathModified: forCover,
+    orders: [
+      if (forCover)
+        const OrderOption(type: OrderOptionType.createDate, asc: false),
+    ],
   );
-
-  if (orderOption != null) {
-    filterOptionGroup.addOrderOption(orderOption);
-  }
-
   if (updateFromTime != null && updateToTime != null) {
     filterOptionGroup.updateTimeCond = DateTimeCond(
       min: DateTime.fromMillisecondsSinceEpoch(updateFromTime ~/ 1000),
       max: DateTime.fromMillisecondsSinceEpoch(updateToTime ~/ 1000),
     );
   }
-  filterOptionGroup.containsPathModified = containsModifiedPath;
-  final galleryList = await PhotoManager.getAssetPathList(
-    hasAll: !Platform.isAndroid,
+  return PhotoManager.getAssetPathList(
+    hasAll: false,
     type: RequestType.common,
     filterOption: filterOptionGroup,
   );
-  galleryList.sort((s1, s2) {
-    if (s1.isAll) {
-      return 1;
-    }
-    return 0;
-  });
-
-  return galleryList;
 }
 
+// PhotoManager omits unreadable rows. A short page need not be the last.
 Future<List<AssetEntity>> _getAllAssetLists(AssetPathEntity pathEntity) async {
-  final List<AssetEntity> result = [];
-  int currentPage = 0;
-  List<AssetEntity> currentPageResult = [];
-  do {
-    currentPageResult = await pathEntity.getAssetListPaged(
-      page: currentPage,
-      size: assetFetchPageSize,
-    );
-    Bus.instance.fire(
-      LocalImportProgressEvent(
-        pathEntity.name,
-        currentPage * assetFetchPageSize + currentPageResult.length,
+  final count = await pathEntity.assetCountAsync;
+  final result = <AssetEntity>[];
+  for (var offset = 0; offset < count; offset += assetFetchPageSize) {
+    result.addAll(
+      await pathEntity.getAssetListPaged(
+        page: offset ~/ assetFetchPageSize,
+        size: assetFetchPageSize,
       ),
     );
-    result.addAll(currentPageResult);
-    currentPage = currentPage + 1;
-  } while (currentPageResult.length >= assetFetchPageSize);
+    Bus.instance.fire(LocalImportProgressEvent(pathEntity.name, result.length));
+  }
   return result;
 }
 
@@ -197,23 +189,47 @@ Future<List<AssetEntity>> _getAllAssetLists(AssetPathEntity pathEntity) async {
 Tuple2<Set<String>, List<EnteFile>> _getLocalIDsAndFilesFromAssets(
   Map<String, dynamic> args,
 ) {
-  final pathEntity = args["pathEntity"] as AssetPathEntity;
-  final assetList = args["assetList"];
+  final pathName = args["pathName"] as String;
+  final assetList = args["assetList"] as List<AssetEntity>;
   final fromTime = args["fromTime"] as int;
-  final alreadySeenLocalIDs = args["alreadySeenLocalIDs"] as Set<String>;
   final List<EnteFile> files = [];
   final Set<String> localIDs = {};
-  for (AssetEntity entity in assetList) {
+  for (final entity in assetList) {
     localIDs.add(entity.id);
-    final bool assetCreatedOrUpdatedAfterGivenTime = isAssetAtOrAfterSyncCutoff(
-      entity,
-      fromTime,
-    );
-    if (!alreadySeenLocalIDs.contains(entity.id) &&
-        assetCreatedOrUpdatedAfterGivenTime) {
-      final file = fileFromAsset(pathEntity.name, entity);
-      files.add(file);
+    if (isAssetAtOrAfterSyncCutoff(entity, fromTime)) {
+      files.add(fileFromAsset(pathName, entity));
     }
   }
   return Tuple2(localIDs, files);
+}
+
+Future<Map<String, AssetEntity>> loadLocalAssetsById(
+  Iterable<String> ids, {
+  RequestType type = RequestType.common,
+  Future<List<AssetEntity>> Function(CustomFilter, int)? read,
+  bool Function()? isCurrent,
+}) async {
+  final matches = <String, AssetEntity>{};
+  for (final chunk in ids.map(int.tryParse).nonNulls.slices(256)) {
+    final filter = CustomFilter.sql(
+      where: "${CustomColumns.android.id} IN (${chunk.join(",")})",
+      orderBy: [OrderByItem.asc(CustomColumns.android.id)],
+    );
+    final assets =
+        await (read?.call(filter, chunk.length) ??
+            PhotoManager.getAssetListRange(
+              start: 0,
+              end: chunk.length,
+              filterOption: filter,
+              type: type,
+            ));
+    if (isCurrent?.call() == false) return {};
+    for (final asset in assets) {
+      if ((asset.type == AssetType.image && type.containsImage()) ||
+          (asset.type == AssetType.video && type.containsVideo())) {
+        matches[asset.id] = asset;
+      }
+    }
+  }
+  return matches;
 }

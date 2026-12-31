@@ -3,10 +3,10 @@ import "dart:math" show Random;
 import "package:collection/collection.dart";
 import "package:flutter_rust_bridge/flutter_rust_bridge.dart" show Int64List;
 import "package:logging/logging.dart";
-import "package:photos/core/configuration.dart";
-import "package:photos/db/ml/rust_db.dart";
+import "package:photos/db/ml/db.dart";
 import "package:photos/models/base_location.dart";
 import "package:photos/models/file/file.dart";
+import "package:photos/models/file/file_type.dart";
 import "package:photos/models/location/location.dart";
 import "package:photos/models/memories/clip_memory.dart";
 import "package:photos/models/memories/filler_memory.dart";
@@ -30,13 +30,11 @@ class RustMemoriesComputer implements MemoriesComputer {
 
   static const _minimumClipIndexedFiles = 5;
 
-  RustMLDataDB get _mlDataDB => isLocalGalleryMode
-      ? RustMLDataDB.localGalleryInstance
-      : RustMLDataDB.instance;
+  MLDataDB get _mlDataDB => MLDataDB.localGalleryInstance;
 
   @override
   Future<bool> isMlReady() async {
-    if (!hasGrantedMLConsent || !localSettings.isMLLocalIndexingEnabled) {
+    if (!hasGrantedMLConsent) {
       return false;
     }
     try {
@@ -46,21 +44,6 @@ class RustMemoriesComputer implements MemoriesComputer {
       _logger.warning("Failed to determine ML readiness", e, s);
       return false;
     }
-  }
-
-  @override
-  Future<MemoriesResult> computeAll(
-    DateTime now,
-    MemoriesCache oldCache, {
-    required bool mlEnabled,
-  }) async {
-    final results = await _compute(
-      [now],
-      oldCache,
-      mlEnabled: mlEnabled,
-      surfaceAll: true,
-    );
-    return results?.single ?? MemoriesResult.failed();
   }
 
   @override
@@ -74,7 +57,6 @@ class RustMemoriesComputer implements MemoriesComputer {
       [current, next],
       oldCache,
       mlEnabled: mlEnabled,
-      surfaceAll: false,
     );
     if (results == null) {
       return (current: MemoriesResult.failed(), next: MemoriesResult.failed());
@@ -84,7 +66,7 @@ class RustMemoriesComputer implements MemoriesComputer {
 
   @override
   Future<List<SmartMemory>> computeSimple() async {
-    final inputs = await _loadInputs(mlEnabled: false, surfaceAll: false);
+    final inputs = await _loadInputs(mlEnabled: false);
     _logger.info(
       "Computing simple memories over ${inputs.files.length} files (seed: "
       "${inputs.request.seed})",
@@ -96,40 +78,12 @@ class RustMemoriesComputer implements MemoriesComputer {
     return memories.map(inputs.smartMemory).toList();
   }
 
-  Future<List<SmartMemory>> computeAllTrips(
-    DateTime now, {
-    required bool improved,
-  }) async {
-    final inputs = await _loadInputs(mlEnabled: false, surfaceAll: true);
-    final detection = improved
-        ? rust.TripDetection.improved
-        : rust.TripDetection.legacy;
-    _logger.info(
-      "Computing all ${detection.name} trip memories over "
-      "${inputs.files.length} files",
-    );
-    final memories = await rust.computeAllTripMemories(
-      request: inputs.request,
-      period: _period(now),
-      cities: await locationService.getLocationIndex(),
-      detection: detection,
-    );
-    return memories
-        .map((memory) => inputs.smartMemory(memory, capMemories: false))
-        .toList();
-  }
-
   Future<List<MemoriesResult>?> _compute(
     List<DateTime> periods,
     MemoriesCache oldCache, {
     required bool mlEnabled,
-    required bool surfaceAll,
   }) async {
-    final inputs = await _loadInputs(
-      oldCache: oldCache,
-      mlEnabled: mlEnabled,
-      surfaceAll: surfaceAll,
-    );
+    final inputs = await _loadInputs(oldCache: oldCache, mlEnabled: mlEnabled);
     _logger.info(
       "Computing memories for ${periods.join(", ")} over "
       "${inputs.files.length} files (mlEnabled: $mlEnabled, seed: "
@@ -160,46 +114,28 @@ class RustMemoriesComputer implements MemoriesComputer {
   Future<_Inputs> _loadInputs({
     MemoriesCache? oldCache,
     required bool mlEnabled,
-    required bool surfaceAll,
   }) async {
-    final files = await getFilesAndMapForMemories(
-      useLocalIntIds: isLocalGalleryMode,
-      requireLocalId: isLocalGalleryMode,
-    );
-    final collectionIDsToExclude = await getCollectionIDsToExclude();
+    final files = await getFilesAndMapForMemories();
     final seenTimes = await memoriesDB.getSeenTimes();
-    final allPersons = (!mlEnabled || isLocalGalleryMode)
-        ? const <PersonEntity>[]
-        : await PersonService.instance.getPersons();
+    final allPersons = mlEnabled
+        ? await PersonService.instance.getPersons()
+        : const <PersonEntity>[];
     final persons = allPersons
         .where((person) => !person.data.hideFromMemories)
         .toList();
-    final currentUserEmail = isLocalGalleryMode
-        ? null
-        : Configuration.instance.getEmail();
-    final me = currentUserEmail == null
-        ? null
-        : persons.firstWhereOrNull(
-            (person) => person.data.email == currentUserEmail,
-          );
-    final currentUserID = isLocalGalleryMode
-        ? null
-        : Configuration.instance.getUserID();
+    final me = persons.firstWhereOrNull((person) => person.data.isMe);
     final request = rust.MemoriesRequest(
       files: [
-        for (final entry in files.entries)
-          _memoryFile(entry.key, entry.value, currentUserID),
+        for (final entry in files.entries) _memoryFile(entry.key, entry.value),
       ],
-      excludedCollectionIds: Int64List.fromList(
-        collectionIDsToExclude.toList(),
-      ),
+      excludedCollectionIds: Int64List(0),
       people: persons.map(_memoryPerson).toList(),
       peopleHiddenFromMemories: [
         for (final person in allPersons)
           if (person.data.hideFromMemories) person.remoteID,
       ],
       mePersonId: me?.remoteID,
-      showsUnnamedPeople: mlEnabled && localSettings.showLocalGalleryModeOption,
+      showsUnnamedPeople: mlEnabled,
       shownPeople: [
         for (final log in oldCache?.peopleShownLogs ?? <PeopleShownLog>[])
           rust.ShownPerson(
@@ -238,9 +174,9 @@ class RustMemoriesComputer implements MemoriesComputer {
         for (final log in oldCache?.specialShownLogs ?? <SpecialShownLog>[])
           rust.ShownSpecial(key: log.key, lastTimeShown: log.lastTimeShown),
       ],
-      showsSpecials: flagService.newMemories,
-      surfaceAll: surfaceAll,
-      localGalleryMode: isLocalGalleryMode,
+      showsSpecials: true,
+      surfaceAll: false,
+      localGalleryMode: true,
       seed: _seed(),
     );
     return _Inputs(
@@ -251,25 +187,17 @@ class RustMemoriesComputer implements MemoriesComputer {
     );
   }
 
-  static rust.MemoryFile _memoryFile(
-    int id,
-    EnteFile file,
-    int? currentUserID,
-  ) {
-    final creationTime = file.creationTime!;
+  static rust.MemoryFile _memoryFile(int id, EnteFile file) {
     return rust.MemoryFile(
       id: id,
-      creationTime: creationTime,
+      name: file.displayName,
+      creationTime: file.creationTime!,
       localDateTime: file.pubMagicMetadata?.dateTime,
-      utcOffsetSeconds: DateTime.fromMicrosecondsSinceEpoch(
-        creationTime,
-      ).timeZoneOffset.inSeconds,
+      localTime: file.captureWallClock,
       collectionId: file.collectionID,
       location: file.hasLocation ? _coordinate(file.location!) : null,
-      shared:
-          currentUserID != null &&
-          file.ownerID != null &&
-          file.ownerID != currentUserID,
+      shared: false,
+      isVideo: file.fileType == FileType.video,
     );
   }
 
@@ -330,7 +258,8 @@ class _Inputs {
   SmartMemory smartMemory(rust.Memory memory, {bool capMemories = true}) {
     final memories = [
       for (final fileID in memory.fileIds.inner)
-        if (files[fileID] case final file?) Memory.fromFile(file, seenTimes),
+        if (files[fileID] case final file?)
+          Memory.fromFile(file, seenTimes, seenTimeKey: fileID),
     ];
     final first = _resolveBoundary(memory.firstDateToShow);
     final last = _resolveBoundary(memory.lastDateToShow);

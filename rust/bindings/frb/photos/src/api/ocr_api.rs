@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use super::ml_indexing_api::ModelDownloadCancellation;
 use ente_assets::AssetStore;
 use ente_ml::error::MlError;
 use ente_ml::ocr;
@@ -63,10 +64,16 @@ impl OcrEngine {
     pub async fn create(
         assets_dir: String,
         include_recognizer: bool,
+        cancellation: &ModelDownloadCancellation,
     ) -> Result<OcrEngine, RustOcrError> {
         let store = AssetStore::new(assets_dir);
         let result = async {
-            let paths = ocr::assets::ensure_models(&store, include_recognizer).await?;
+            let paths = ocr::assets::ensure_models_with_cancellation(
+                &store,
+                include_recognizer,
+                cancellation.token.clone(),
+            )
+            .await?;
             ocr::OcrEngine::new(paths)
         }
         .await;
@@ -146,9 +153,12 @@ impl From<ocr::OcrError> for RustOcrError {
             error @ ocr::OcrError::ImageNotFound(_) => Self::ImageNotFound {
                 message: error.to_string(),
             },
-            ocr::OcrError::Ml(MlError::Decode(message) | MlError::Image(message)) => {
-                Self::InvalidImage { message }
-            }
+            ocr::OcrError::Ml(
+                MlError::Decode(message)
+                | MlError::Image(message)
+                | MlError::UnsupportedImage(message)
+                | MlError::ImageTooLarge(message),
+            ) => Self::InvalidImage { message },
             ocr::OcrError::Ml(MlError::CorruptModel(message)) => Self::CorruptModel { message },
             ocr::OcrError::Ml(
                 error @ (MlError::InvalidRequest(_)

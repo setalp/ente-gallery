@@ -16,6 +16,26 @@ void main() {
   });
   tearDown(() => model.dispose());
 
+  test('filtered rows do not truncate later pages or shift offsets', () async {
+    library.items = List.generate(200, (i) => media('$i'));
+    final offsets = <int>[];
+    library.readOverride = (_, start, end) async {
+      offsets.add(start);
+      if (start == 96) return [library.items.first];
+      return library.items
+          .sublist(start, end)
+          .where((asset) => asset.id == "0" || int.parse(asset.id) >= 192)
+          .toList();
+    };
+    await model.refresh();
+    expect(model.hasMore, isTrue);
+    await model.loadMore();
+    expect(offsets, [0, 96, 192]);
+    expect(model.media, hasLength(9));
+    expect(model.media.last.id, "199");
+    expect(model.hasMore, isFalse);
+  });
+
   test('an initial album opens once and missing albums fall back', () async {
     for (final initialID in ['camera', 'unavailable']) {
       final source = FakeDeviceLibrary();
@@ -93,23 +113,34 @@ void main() {
     },
   );
 
-  test('late page from the old album cannot replace the new album', () async {
-    library.items = List.generate(100, (index) => media('$index'));
-    await model.refresh();
-    model.replaceSelection([library.items.first]);
-    final pending = Completer<List<AssetEntity>>();
-    library.readOverride = (album, start, end) {
-      if (album.id == 'recent' && start > 0) return pending.future;
-      return Future.value([media('new-album')]);
-    };
-    final oldPage = model.loadMore();
-    await model.openAlbum(library.folders.last);
-    pending.complete([media('old-album')]);
-    await oldPage;
-    expect(model.media.single.id, 'new-album');
-    expect(model.loadingMore, isFalse);
-    expect(model.selection, [library.items.first]);
-  });
+  for (final overlap in [true, false]) {
+    test(
+      'switching albums stops the previous load (overlap: $overlap)',
+      () async {
+        library.items = List.generate(200, (index) => media('$index'));
+        await model.refresh();
+        model.replaceSelection([library.items.first]);
+        final started = Completer<void>();
+        final pending = Completer<List<AssetEntity>>();
+        final offsets = <int>[];
+        library.readOverride = (album, start, end) {
+          if (!album.isAll) return Future.value([media('new-album')]);
+          offsets.add(start);
+          if (!started.isCompleted) started.complete();
+          return pending.future;
+        };
+        final oldPage = model.loadMore();
+        await started.future;
+        await model.openAlbum(library.folders.last);
+        pending.complete([media(overlap ? 'new-album' : 'old-album')]);
+        await oldPage;
+        expect(model.media.single.id, 'new-album');
+        expect(model.loadingMore, isFalse);
+        expect(model.selection, [library.items.first]);
+        expect(offsets, [96]);
+      },
+    );
+  }
 
   test('a failed page can be retried without losing selection', () async {
     library.items = List.generate(100, (index) => media('$index'));

@@ -1,8 +1,6 @@
-import "package:dio/dio.dart";
 import "package:ente_strings/ente_strings.dart";
 import "package:flutter/material.dart";
 import "package:flutter_test/flutter_test.dart";
-import "package:package_info_plus/package_info_plus.dart";
 import "package:photos/ente_theme_data.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/file/file_type.dart";
@@ -16,18 +14,7 @@ void main() {
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
-    ServiceLocator.instance.init(
-      prefs,
-      Dio(),
-      Dio(),
-      Dio(),
-      PackageInfo(
-        appName: "Photos",
-        packageName: "photos",
-        version: "1.0.0",
-        buildNumber: "1",
-      ),
-    );
+    ServiceLocator.instance.init(prefs);
   });
 
   testWidgets("does not show trash expiry on unloaded filmstrip thumbnails", (
@@ -69,19 +56,15 @@ void main() {
   });
 }
 
-EnteTrashFile _trashFile(int id) {
+TrashFile _trashFile(int id) {
   final file = EnteFile()
     ..generatedID = id
-    ..uploadedFileID = id
-    ..ownerID = 1
-    ..collectionID = 1
+    ..localID = '$id'
     ..fileType = FileType.image;
-  return EnteTrashFile.from(
+  return TrashFile.from(
     file,
     deleteBy: DateTime.now()
         .add(const Duration(days: 7))
         .microsecondsSinceEpoch,
-    createdAt: 0,
-    updateAt: 0,
   );
 }

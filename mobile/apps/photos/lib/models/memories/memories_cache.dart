@@ -77,8 +77,7 @@ class MemoriesCache {
 
 class ToShowMemory {
   final String title;
-  final List<int> fileUploadedIDs;
-  final List<int>? fileLocalIntIDs;
+  final List<int> fileLocalIntIDs;
   final MemoryType type;
   final int firstTimeToShow;
   final int lastTimeToShow;
@@ -117,13 +116,12 @@ class ToShowMemory {
 
   ToShowMemory(
     this.title,
-    this.fileUploadedIDs,
+    this.fileLocalIntIDs,
     this.type,
     this.firstTimeToShow,
     this.lastTimeToShow,
     this.id,
     this.calculationTime, {
-    this.fileLocalIntIDs,
     this.personID,
     this.personName,
     this.isUnnamedCluster,
@@ -148,7 +146,7 @@ class ToShowMemory {
   factory ToShowMemory.fromSmartMemory(
     SmartMemory memory,
     DateTime calcTime, {
-    List<int>? fileLocalIntIDs,
+    List<int> fileLocalIntIDs = const [],
   }) {
     String? personID;
     String? personName;
@@ -169,19 +167,14 @@ class ToShowMemory {
       clipMemoryType = memory.clipMemoryType;
     }
     final spec = MemorySpec.fromSmartMemory(memory);
-    final fileUploadedIDs = memory.memories
-        .where((m) => m.file.uploadedFileID != null)
-        .map((m) => m.file.uploadedFileID!)
-        .toList();
     return ToShowMemory(
       memory.title,
-      fileUploadedIDs,
+      fileLocalIntIDs,
       memory.type,
       memory.firstDateToShow,
       memory.lastDateToShow,
       memory.id,
       calcTime.microsecondsSinceEpoch,
-      fileLocalIntIDs: fileLocalIntIDs,
       personID: personID,
       personName: personName,
       isUnnamedCluster: isUnnamedCluster,
@@ -199,15 +192,12 @@ class ToShowMemory {
     );
     return ToShowMemory(
       json['title'],
-      List<int>.from(json['fileUploadedIDs']),
+      List<int>.from(json['fileLocalIntIDs'] ?? const []),
       memoryTypeFromString(json['type']),
       json['firstTimeToShow'],
       json['lastTimeToShow'],
       json['id'] ?? newID(json['type'] as String),
       json['calculationTime'],
-      fileLocalIntIDs: json['fileLocalIntIDs'] != null
-          ? List<int>.from(json['fileLocalIntIDs'])
-          : null,
       personID: json['personID'],
       isBirthday: json['isBirthday'],
       personName: json['personName'],
@@ -231,8 +221,7 @@ class ToShowMemory {
   Map<String, dynamic> toJson() {
     return {
       'title': title,
-      'fileUploadedIDs': fileUploadedIDs.toList(),
-      if (fileLocalIntIDs != null) 'fileLocalIntIDs': fileLocalIntIDs!.toList(),
+      'fileLocalIntIDs': fileLocalIntIDs,
       'type': type.toString().split('.').last,
       'firstTimeToShow': firstTimeToShow,
       'lastTimeToShow': lastTimeToShow,

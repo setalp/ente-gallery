@@ -1,13 +1,1 @@
-pub mod account_deletion;
-pub mod accounts;
-pub mod active_sessions;
-#[cfg(feature = "contacts")]
-pub mod contacts;
-#[cfg(feature = "legacy")]
-pub mod legacy;
 pub mod lock;
-#[cfg(feature = "locker")]
-pub mod locker;
-pub mod recovery;
-pub mod security;
-pub mod session;

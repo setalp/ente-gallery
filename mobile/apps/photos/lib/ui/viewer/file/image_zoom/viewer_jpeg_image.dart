@@ -15,15 +15,35 @@ bool isViewerJpeg(EnteFile file) {
   return name.endsWith(".jpg") || name.endsWith(".jpeg");
 }
 
+// Edits in other apps can replace the bytes without changing the path.
+class ViewerFileImage extends FileImage {
+  final String? cacheKey;
+
+  const ViewerFileImage(super.file, this.cacheKey);
+
+  @override
+  bool operator ==(Object other) =>
+      other is ViewerFileImage && super == other && cacheKey == other.cacheKey;
+
+  @override
+  int get hashCode => Object.hash(super.hashCode, cacheKey);
+}
+
 @immutable
 class ViewerJpegImage extends ImageProvider<ViewerJpegImage> {
   final File file;
   final int width;
   final int height;
+  final int? maxSide;
+  final String? cacheKey;
 
-  ViewerJpegImage.fit(this.file, Size physicalViewport)
-    : width = physicalViewport.width.ceil(),
-      height = physicalViewport.height.ceil();
+  ViewerJpegImage.fit(
+    this.file,
+    Size physicalViewport, {
+    this.maxSide,
+    this.cacheKey,
+  }) : width = physicalViewport.width.ceil(),
+       height = physicalViewport.height.ceil();
 
   @override
   Future<ViewerJpegImage> obtainKey(ImageConfiguration configuration) =>
@@ -63,8 +83,10 @@ class ViewerJpegImage extends ImageProvider<ViewerJpegImage> {
       source,
       Size(width.toDouble(), height.toDouble()),
     ).destination;
+    final longest = source.longestSide;
+    final limit = (maxSide ?? longest).clamp(1, longest);
     // Skia decodes JPEGs in eighths. Rounding down can soften the fitted image.
-    for (var eighths = 1; eighths < 8; eighths++) {
+    for (var eighths = 1; eighths * longest < 8 * limit; eighths++) {
       final decodeWidth = (source.width * eighths / 8).ceil();
       final decodeHeight = (source.height * eighths / 8).ceil();
       if (decodeWidth >= fitted.width && decodeHeight >= fitted.height) {
@@ -72,8 +94,8 @@ class ViewerJpegImage extends ImageProvider<ViewerJpegImage> {
       }
     }
     return ui.TargetImageSize(
-      width: source.width.toInt(),
-      height: source.height.toInt(),
+      width: (source.width * limit / longest).ceil(),
+      height: (source.height * limit / longest).ceil(),
     );
   }
 
@@ -108,13 +130,14 @@ class ViewerJpegImage extends ImageProvider<ViewerJpegImage> {
       other is ViewerJpegImage &&
       file.path == other.file.path &&
       width == other.width &&
-      height == other.height;
+      height == other.height &&
+      maxSide == other.maxSide &&
+      cacheKey == other.cacheKey;
 
   @override
-  int get hashCode => Object.hash(file.path, width, height);
+  int get hashCode => Object.hash(file.path, width, height, maxSide, cacheKey);
 }
 
-// A cache hit reuses the stream without reading the original's header again.
 class _ViewerJpegStream extends MultiFrameImageStreamCompleter {
   late Size sourceSize;
 

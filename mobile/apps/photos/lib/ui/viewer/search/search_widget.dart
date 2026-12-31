@@ -7,6 +7,9 @@ import "package:ente_strings/ente_strings.dart";
 import "package:flutter/material.dart";
 import "package:photos/core/event_bus.dart";
 import "package:photos/events/clear_and_unfocus_search_bar_event.dart";
+import "package:photos/events/local_photos_updated_event.dart";
+import "package:photos/events/location_tag_updated_event.dart";
+import "package:photos/events/people_changed_event.dart";
 import "package:photos/events/tab_changed_event.dart";
 import "package:photos/models/home_tab.dart";
 import "package:photos/models/search/index_of_indexed_stack.dart";
@@ -18,10 +21,12 @@ import "package:photos/ui/viewer/search/search_suffix_icon_widget.dart";
 class SearchWidget extends StatefulWidget {
   const SearchWidget({
     super.key,
+    this.isActive = true,
     this.shouldConsumeBackNotifier,
     this.onSearchInputActiveChanged,
   });
 
+  final bool isActive;
   final ValueNotifier<bool>? shouldConsumeBackNotifier;
   final ValueChanged<bool>? onSearchInputActiveChanged;
 
@@ -42,6 +47,7 @@ class SearchWidgetState extends State<SearchWidget> {
   StreamSubscription<TabChangedEvent>? _tabChangedEvent;
   StreamSubscription<TabDoubleTapEvent>? _tabDoubleTapEvent;
   TextEditingController textController = TextEditingController();
+  final _subscriptions = <StreamSubscription>[];
   String? _lastRequestedQuery;
   bool? _lastReportedSearchInputActive;
   late final StreamSubscription<ClearAndUnfocusSearchBar>
@@ -76,6 +82,29 @@ class SearchWidgetState extends State<SearchWidget> {
       }
     });
 
+    for (final stream in [
+      Bus.instance.on<LocationTagUpdatedEvent>(),
+      Bus.instance.on<PeopleChangedEvent>(),
+      Bus.instance.on<LocalPhotosUpdatedEvent>().where(
+        (event) => event.affectsSemanticResults || event.affectsLocations,
+      ),
+    ]) {
+      _subscriptions.add(
+        stream.listen((event) {
+          // Retire deleted hits even while typing or on a different tab.
+          if (query.isNotEmpty &&
+              event is LocalPhotosUpdatedEvent &&
+              event.mayIncludeRemovals) {
+            searchResultsStreamNotifier.value = null;
+          }
+          if (_debouncer.isActive() || textController.text.trim().isEmpty) {
+            return;
+          }
+          _lastRequestedQuery = null;
+          if (widget.isActive) textControllerListener();
+        }),
+      );
+    }
     textController.addListener(textControllerListener);
 
     textController.text = query;
@@ -97,6 +126,9 @@ class SearchWidgetState extends State<SearchWidget> {
   @override
   void didUpdateWidget(covariant SearchWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.isActive && !oldWidget.isActive && _lastRequestedQuery == null) {
+      textControllerListener();
+    }
     if (oldWidget.shouldConsumeBackNotifier !=
         widget.shouldConsumeBackNotifier) {
       _syncSearchBackNotifier(false, oldWidget.shouldConsumeBackNotifier);
@@ -114,6 +146,9 @@ class SearchWidgetState extends State<SearchWidget> {
     textController.removeListener(textControllerListener);
     textController.dispose();
     _clearAndUnfocusSearchBar.cancel();
+    for (final subscription in _subscriptions) {
+      subscription.cancel();
+    }
     super.dispose();
   }
 
@@ -142,6 +177,10 @@ class SearchWidgetState extends State<SearchWidget> {
     isLoading.value = true;
     _debouncer.run(() async {
       if (mounted) {
+        if (!widget.isActive && nextQuery.isNotEmpty) {
+          _lastRequestedQuery = null;
+          return;
+        }
         query = nextQuery;
         IndexOfStackNotifier().isSearchQueryEmpty = query.isEmpty;
         searchResultsStreamNotifier.value = _searchQueryService.search(

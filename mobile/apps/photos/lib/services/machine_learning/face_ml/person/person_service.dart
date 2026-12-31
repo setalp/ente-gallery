@@ -1,18 +1,17 @@
 import "dart:async";
 import "dart:convert";
-import "dart:developer";
 
 import "package:computer/computer.dart";
-import "package:ente_contacts/contacts.dart" as contacts;
-import "package:ente_pure_utils/ente_pure_utils.dart";
-import "package:flutter/foundation.dart";
 import "package:logging/logging.dart";
-import "package:photos/core/configuration.dart";
 import "package:photos/core/event_bus.dart";
-import "package:photos/db/ml/base.dart";
-import "package:photos/events/diff_sync_complete_event.dart";
+import "package:photos/db/entities_db.dart";
+import "package:photos/db/files_db.dart";
+import "package:photos/db/ml/db.dart";
+import "package:photos/db/offline_files_db.dart";
 import "package:photos/events/people_changed_event.dart";
 import "package:photos/gateways/entity/models/type.dart";
+import "package:photos/main.dart" show isProcessBg;
+import "package:photos/models/base/id.dart";
 import "package:photos/models/file/file.dart";
 import "package:photos/models/local_entity_data.dart";
 import "package:photos/models/ml/face/detection.dart";
@@ -21,66 +20,26 @@ import "package:photos/models/ml/face/person.dart";
 import "package:photos/service_locator.dart";
 import "package:photos/services/entity_service.dart";
 import "package:photos/services/machine_learning/ml_result.dart";
-import "package:photos/services/photos_contacts_service.dart";
-import "package:photos/settings/local_settings.dart";
-import "package:photos/utils/contact_photo_util.dart";
-import "package:photos/utils/contact_string_util.dart";
 import "package:photos/utils/face/face_thumbnail_cache.dart";
 import "package:photos/utils/face_crop_util.dart";
-import "package:shared_preferences/shared_preferences.dart";
+import "package:sqlite_async/sqlite_async.dart";
 
 typedef ManualPersonAssignmentResult = ({
   PersonEntity person,
   List<int> addedFileIds,
   List<int> alreadyAssignedFileIds,
 });
-typedef PersonAvatarUpdateResult = ({
-  PersonEntity person,
-  bool contactPictureUpdateFailed,
-});
 
 class PersonService {
-  static const Object _attributeNotProvided = Object();
-  static const String _appliedCGroupSyncTimeKeyPrefix =
-      "person_feedback_applied_cgroup_sync_time";
   final EntityService entityService;
-  final IMLDataDB<int> faceMLDataDB;
-  final SharedPreferences prefs;
-  final PhotosContactsService _contactsService;
-  final Future<Uint8List?> Function(PersonEntity) _contactPhotoBuilder;
-  final int? Function() _currentUserIDProvider;
-  final _personsByEmail = <String, PersonEntity>{};
-  final _personsByUserId = <int, PersonEntity>{};
-  final _autoContactCreationsByUserId =
-      <int, Future<contacts.ContactRecord?>>{};
-
-  PersonService(
-    this.entityService,
-    this.faceMLDataDB,
-    this.prefs, {
-    PhotosContactsService? contactsService,
-    Future<Uint8List?> Function(PersonEntity)? contactPhotoBuilder,
-    int? Function()? currentUserIDProvider,
-  }) : _contactsService = contactsService ?? PhotosContactsService.instance,
-       _contactPhotoBuilder =
-           contactPhotoBuilder ?? buildContactPhotoAttachmentBytesFromPerson,
-       _currentUserIDProvider =
-           currentUserIDProvider ?? Configuration.instance.getUserID;
+  final MLDataDB faceMLDataDB;
+  PersonService(this.entityService, this.faceMLDataDB);
 
   static PersonService? _instance;
-  static const double kDefaultAutoMergeThreshold = 0.24;
-  static double autoMergeThreshold = kDefaultAutoMergeThreshold;
 
   Future<List<PersonEntity>>? _cachedPersonsFuture;
   Map<String, PersonEntity>? _cachedPersonsById;
   int _personCacheGeneration = 0;
-  int _cachedRemoteSyncTime = 0;
-
-  // Static so the feedback-sync state machine survives init() re-creating the
-  // instance; an in-flight sync must keep serializing new requests.
-  static bool _shouldReconcilePeople = false;
-  static bool _syncRequested = false;
-  static Future<void>? _syncFuture;
 
   static PersonService get instance {
     if (_instance == null) {
@@ -93,90 +52,11 @@ class PersonService {
 
   late Logger logger = Logger("PersonService");
 
-  static void init(
-    EntityService entityService,
-    IMLDataDB<int> faceMLDataDB,
-    SharedPreferences prefs,
-  ) {
-    final bool isFirstInit = _instance == null;
-    _instance = PersonService(entityService, faceMLDataDB, prefs);
-    if (isFirstInit) {
-      Bus.instance.on<DiffSyncCompleteEvent>().listen((event) {
-        unawaited(instance.sync());
-      });
-      Bus.instance.on<PeopleChangedEvent>().listen((event) {
-        if (event.type != PeopleEventType.syncDone) {
-          _shouldReconcilePeople = true;
-        }
-      });
-    }
-    final settings = LocalSettings(prefs);
-    final savedAutoMerge = settings.autoMergeThresholdOverride;
-    if (savedAutoMerge != null) {
-      autoMergeThreshold = savedAutoMerge.clamp(0.0, 1.0);
-    }
+  static void init(EntityService entityService, MLDataDB faceMLDataDB) {
+    _instance = PersonService(entityService, faceMLDataDB);
   }
 
-  Iterable<String> get cachedLinkedPersonEmails => _personsByEmail.values
-      .map((person) => person.data.email)
-      .whereType<String>();
-
-  PersonEntity? getCachedPersonForUser(int? userID, String email) {
-    final requestedUserID = userID != null && userID > 0 ? userID : null;
-    final userIdMatch = requestedUserID == null
-        ? null
-        : _personsByUserId[requestedUserID];
-    if (userIdMatch != null) return userIdMatch;
-
-    final normalizedEmail = normalizeContactLinkEmail(email);
-    if (normalizedEmail == null) return null;
-    final emailMatch = _personsByEmail[normalizedEmail];
-    return emailMatch != null &&
-            _canUseEmailFallback(emailMatch, requestedUserID)
-        ? emailMatch
-        : null;
-  }
-
-  static PersonEntity? findPersonForUser(
-    Iterable<PersonEntity> persons, {
-    required int? userID,
-    required String? email,
-    String? excludedPersonID,
-  }) {
-    bool include(PersonEntity person) => person.remoteID != excludedPersonID;
-    final requestedUserID = userID != null && userID > 0 ? userID : null;
-    if (requestedUserID != null) {
-      for (final person in persons) {
-        if (include(person) && person.data.userID == requestedUserID) {
-          return person;
-        }
-      }
-    }
-
-    final normalizedEmail = normalizeContactLinkEmail(email);
-    if (normalizedEmail == null) return null;
-    for (final person in persons) {
-      if (include(person) &&
-          _canUseEmailFallback(person, requestedUserID) &&
-          normalizeContactLinkEmail(person.data.email) == normalizedEmail) {
-        return person;
-      }
-    }
-    return null;
-  }
-
-  // When an account ID was requested, email fallback is limited to legacy
-  // persons without one.
-  static bool _canUseEmailFallback(PersonEntity person, int? requestedUserID) {
-    return requestedUserID == null || (person.data.userID ?? 0) <= 0;
-  }
-
-  void clearCache() {
-    _personsByEmail.clear();
-    _personsByUserId.clear();
-    _invalidatePersonCache();
-    _cachedRemoteSyncTime = 0;
-  }
+  void clearCache() => _invalidatePersonCache();
 
   void _invalidatePersonCache() {
     _cachedPersonsFuture = null;
@@ -184,44 +64,15 @@ class PersonService {
     _personCacheGeneration++;
   }
 
-  Future<void> refreshPersonCache({
-    bool notifyListeners = false,
-    String source = "",
-  }) async {
-    _invalidatePersonCache();
-    await getPersons();
-    if (notifyListeners) {
-      Bus.instance.fire(
-        PeopleChangedEvent(type: PeopleEventType.syncDone, source: source),
-      );
-    }
-  }
-
   Future<List<PersonEntity>> getCertainPersons(List<String> ids) async {
     final entities = await entityService.getCertainEntities(
       EntityType.cgroup,
       ids,
     );
-    return entities
-        .map(
-          (e) => PersonEntity(e.id, PersonData.fromJson(json.decode(e.data))),
-        )
-        .toList();
+    return _recoverEdits(_decodePersonEntities({"entity": entities}));
   }
-
-  int lastRemoteSyncTime() {
-    return entityService.lastSyncTime(EntityType.cgroup);
-  }
-
-  String get _appliedCGroupSyncTimeKey =>
-      "${_appliedCGroupSyncTimeKeyPrefix}_${_currentUserIDProvider() ?? 0}";
 
   Future<List<PersonEntity>> getPersons() async {
-    final remoteSyncTime = lastRemoteSyncTime();
-    if (_cachedRemoteSyncTime != remoteSyncTime) {
-      _cachedRemoteSyncTime = remoteSyncTime;
-      _invalidatePersonCache();
-    }
     final cached = _cachedPersonsFuture;
     if (cached != null) return cached;
 
@@ -240,30 +91,18 @@ class PersonService {
   Future<List<PersonEntity>> _fetchAndCachePersons(int generation) async {
     logger.finest("reading all persons from local db");
     final entities = await entityService.getEntities(EntityType.cgroup);
-    final persons = await Computer.shared().compute(
+    final decoded = await Computer.shared().compute(
       _decodePersonEntities,
       param: {"entity": entities},
       taskName: "decode_person_entities",
     );
+    final persons = await _recoverEdits(decoded);
     if (generation != _personCacheGeneration) {
-      return persons;
+      return getPersons();
     }
     _cachedPersonsById = {
       for (final person in persons) person.remoteID: person,
     };
-    _personsByEmail.clear();
-    _personsByUserId.clear();
-    for (PersonEntity person in persons) {
-      final email = normalizeContactLinkEmail(person.data.email);
-      if (email != null) {
-        _personsByEmail[email] = person;
-      }
-      final userID = person.data.userID;
-      if (userID != null && userID > 0) {
-        _personsByUserId[userID] = person;
-      }
-    }
-
     return persons;
   }
 
@@ -276,20 +115,36 @@ class PersonService {
         .toList();
   }
 
-  Future<PersonEntity?> getPerson(String id) {
-    return entityService.getEntity(EntityType.cgroup, id).then((e) {
-      if (e == null) {
-        return null;
+  Future<List<PersonEntity>> _recoverEdits(List<PersonEntity> persons) async {
+    for (int i = persons.length - 1; i >= 0; i--) {
+      if (persons[i].data.pendingEdit == null) continue;
+      final updated = await _finishEdit(persons[i].remoteID, recovering: true);
+      if (updated == null) {
+        persons.removeAt(i);
+      } else {
+        persons[i] = updated;
       }
-      return PersonEntity(e.id, PersonData.fromJson(json.decode(e.data)));
-    });
+    }
+    return persons;
   }
 
-  PersonEntity? getCachedPerson(String id) {
-    if (_cachedRemoteSyncTime != lastRemoteSyncTime()) {
-      return null;
-    }
-    return _cachedPersonsById?[id];
+  Future<PersonEntity?> getPerson(String id) async {
+    final row = await entityService.getEntity(EntityType.cgroup, id);
+    if (row == null) return null;
+    final data = PersonData.fromJson(json.decode(row.data));
+    if (data.pendingEdit != null) return _finishEdit(id, recovering: true);
+    return PersonEntity(id, data);
+  }
+
+  Future<Map<String, List<String>>> getRejectedFaceIDsByPerson() async {
+    // A foreground rejection can advance the Rust epoch during a worker run.
+    if (isProcessBg) clearCache();
+    final persons = await getPersons();
+    return {
+      for (final person in persons)
+        if (person.data.rejectedFaceIDs.isNotEmpty)
+          person.remoteID: person.data.rejectedFaceIDs,
+    };
   }
 
   Future<Map<String, PersonEntity>> getPersonsMap() async {
@@ -298,455 +153,215 @@ class PersonService {
         {for (final person in persons) person.remoteID: person};
   }
 
-  Future<void> sync() {
-    _syncRequested = true;
-    return _syncFuture ??= _runPendingSyncs();
-  }
-
-  Future<void> _runPendingSyncs() async {
-    try {
-      do {
-        _syncRequested = false;
-        await _syncOnce();
-      } while (_syncRequested);
-    } finally {
-      _syncFuture = null;
-    }
-  }
-
-  Future<void> _syncOnce() async {
-    if (isLocalGalleryMode) {
-      logger.finest("Skipping person feedback sync in local gallery mode");
-      return;
-    }
-
-    if (_shouldReconcilePeople) {
-      _shouldReconcilePeople = false;
-      try {
-        await _reconcileClusters();
-      } catch (_) {
-        _shouldReconcilePeople = true;
-        rethrow;
-      }
-      Bus.instance.fire(PeopleChangedEvent(type: PeopleEventType.syncDone));
-    } else {
-      final didChange = await _pullAndApplyRemotePersons();
-      if (didChange) {
-        logger.info("people: got remote data update");
-        Bus.instance.fire(PeopleChangedEvent(type: PeopleEventType.syncDone));
-      }
-    }
-  }
-
-  Future<void> _reconcileClusters() async {
-    final EnteWatch? w = kDebugMode ? EnteWatch("reconcileClusters") : null;
-    w?.start();
-    await _pullAndApplyRemotePersons(skipClusterUpdateIfNoChange: false);
-    w?.log("Stored remote feedback");
-    final dbPersonClusterInfo = await faceMLDataDB
-        .getPersonToClusterIdToFaceIds();
-    w?.log("Got DB person cluster info");
-    final persons = await getPersonsMap();
-    w?.log("Got persons");
-    int orphanMappingsRemoved = 0;
-    final entityUpdates = <Future<LocalEntityData>>[];
-    for (var personID in dbPersonClusterInfo.keys) {
-      final person = persons[personID];
-      if (person == null) {
-        logger.severe("Person $personID not found");
-        await _removeOrphanedLocalPerson(personID);
-        orphanMappingsRemoved++;
-        continue;
-      }
-      final Map<String, Set<String>> dbPersonCluster =
-          dbPersonClusterInfo[personID]!;
-      final personData = person.data;
-      final bool shouldUpdateAssigned = _shouldUpdateRemotePerson(
-        personData,
-        dbPersonCluster,
-      );
-
-      bool shouldUpdateManualAssignments = false;
-      List<int>? updatedManualAssignments;
-      if (personData.manuallyAssigned.isNotEmpty) {
-        final manualFileIDs = personData.manuallyAssigned;
-        final manualFileIDSet = manualFileIDs.toSet();
-        final coveredManualFileIDs = <int>{};
-
-        outerLoop:
-        for (final faceIDs in dbPersonCluster.values) {
-          for (final faceID in faceIDs) {
-            final fileID = tryGetFileIdFromFaceId(faceID);
-            if (fileID == null || !manualFileIDSet.contains(fileID)) {
-              continue;
-            }
-            coveredManualFileIDs.add(fileID);
-            if (coveredManualFileIDs.length == manualFileIDSet.length) {
-              break outerLoop;
-            }
-          }
-        }
-
-        shouldUpdateManualAssignments = coveredManualFileIDs.isNotEmpty;
-        if (shouldUpdateManualAssignments) {
-          updatedManualAssignments = manualFileIDs
-              .where((fileID) => !coveredManualFileIDs.contains(fileID))
-              .toList();
-        }
-      }
-
-      if (!shouldUpdateAssigned && !shouldUpdateManualAssignments) {
-        continue;
-      }
-
-      var updatedPersonData = personData;
-      if (shouldUpdateAssigned) {
-        updatedPersonData = updatedPersonData.copyWith(
-          assigned: dbPersonCluster.entries
-              .map((e) => ClusterInfo(id: e.key, faces: e.value))
-              .toList(),
-        );
-      }
-
-      if (shouldUpdateManualAssignments) {
-        updatedPersonData = updatedPersonData.copyWith(
-          manuallyAssigned: updatedManualAssignments ?? <int>[],
-        );
-      }
-
-      entityUpdates.add(
-        _addOrUpdateEntity(
-          EntityType.cgroup,
-          updatedPersonData.toJson(),
-          id: personID,
-        ),
-      );
-      updatedPersonData.logStats();
-    }
-    await Future.wait(entityUpdates);
-    if (orphanMappingsRemoved > 0) {
-      logger.warning(
-        "Removed $orphanMappingsRemoved orphaned local person mappings during reconcile",
-      );
-    }
-    w?.log("Reconciled clusters for ${persons.length} persons");
-  }
-
-  bool _shouldUpdateRemotePerson(
-    PersonData personData,
-    Map<String, Set<String>> dbPersonCluster,
-  ) {
-    if (personData.assigned.length != dbPersonCluster.length) {
-      log(
-        "Person ${personData.name} has ${personData.assigned.length} clusters, but ${dbPersonCluster.length} clusters found in DB",
-        name: "PersonService",
-      );
-      return true;
-    } else {
-      for (ClusterInfo info in personData.assigned) {
-        final dbCluster = dbPersonCluster[info.id];
-        if (dbCluster == null) {
-          log(
-            "Cluster ${info.id} not found in DB for person ${personData.name}",
-            name: "PersonService",
-          );
-          return true;
-        }
-        if (info.faces.length != dbCluster.length) {
-          log(
-            "Cluster ${info.id} has ${info.faces.length} faces, but ${dbCluster.length} faces found in DB",
-            name: "PersonService",
-          );
-          return true;
-        }
-        for (var faceId in info.faces) {
-          if (!dbCluster.contains(faceId)) {
-            log(
-              "Face $faceId not found in cluster ${info.id} for person ${personData.name}",
-              name: "PersonService",
-            );
-            return true;
-          }
-        }
-      }
-    }
-    return false;
-  }
+  PendingPersonEdit _assignment(String clusterID, String? faceID) => (
+    source: clusterID,
+    faceID: faceID,
+    destination: faceID == null ? clusterID : newClusterID(),
+  );
 
   Future<PersonEntity> addPerson({
     required String name,
     required String clusterID,
+    String? faceID,
     bool isHidden = false,
     bool isPinned = false,
     bool hideFromMemories = false,
     String? birthdate,
-    String? email,
-    int? userID,
+    bool isMe = false,
   }) async {
-    final faceIds = await faceMLDataDB.getFaceIDsForCluster(clusterID);
     final data = PersonData(
       name: name,
-      assigned: <ClusterInfo>[
-        ClusterInfo(id: clusterID, faces: faceIds.toSet()),
-      ],
+      pendingEdit: _assignment(clusterID, faceID),
       isHidden: isHidden,
       isPinned: isPinned,
       hideFromMemories: hideFromMemories,
       birthDate: birthdate,
-      email: email,
-      userID: userID,
+      isMe: isMe,
     );
-    final result = await _addOrUpdateEntity(EntityType.cgroup, data.toJson());
-    await faceMLDataDB.assignClusterToPerson(
-      personID: result.id,
-      clusterID: clusterID,
+    final result = await entityService.addOrUpdate(
+      EntityType.cgroup,
+      data.toJson(),
     );
-    if (data.email != null) {
-      await refreshPersonCache();
-    }
-    memoriesCacheService.queueUpdateCache();
-    return PersonEntity(result.id, data);
+    _invalidatePersonCache();
+    final person = await _finishEdit(result.id);
+    if (person == null) throw StateError('Face group has changed');
+    return person;
   }
+
+  Future<void> addClusterToExistingPerson({
+    required String personID,
+    required String clusterID,
+    String? faceID,
+  }) async {
+    // Verify the destination and record the edit before splitting any faces.
+    String? destination;
+    final current = await _edit(personID, (data, _) async {
+      // Opening the picker can finish a pending merge before the retry.
+      if (data.pendingEdit == null) {
+        final cluster = faceID == null
+            ? clusterID
+            : await faceMLDataDB.getClusterIDForFaceID(faceID);
+        if (cluster != null &&
+            data.assigned.contains(cluster) &&
+            (await faceMLDataDB.getPersonClusterIDs(
+              personID,
+            )).contains(cluster)) {
+          destination = cluster;
+          return null;
+        }
+      }
+      final edit = data.pendingEdit ??= _assignment(clusterID, faceID);
+      if (edit.source != clusterID ||
+          edit.faceID != faceID ||
+          edit.destination == null) {
+        throw StateError('Person edit in progress');
+      }
+      destination = edit.destination;
+      return data;
+    }, allowPending: true);
+    if (current == null || !current.data.assigned.contains(destination)) {
+      throw StateError('Person or face group has changed');
+    }
+  }
+
+  Future<void> removeFaceFromPerson(String faceID, String personID) =>
+      _reject(personID, faceID: faceID);
 
   Future<void> removeClusterToPerson({
     required String personID,
     required String clusterID,
+  }) => _reject(personID, clusterID: clusterID);
+
+  Future<void> _reject(
+    String personID, {
+    String? clusterID,
+    String? faceID,
   }) async {
-    final person = (await getPerson(personID))!;
-    final personData = person.data;
-    final clusterInfo = personData.assigned.firstWhere(
-      (element) => element.id == clusterID,
-      orElse: () => ClusterInfo(id: "noSuchClusterInRemotePerson", faces: {}),
-    );
-    if (clusterInfo.id == "noSuchClusterInRemotePerson") {
-      await faceMLDataDB.removeClusterToPerson(
-        personID: personID,
-        clusterID: clusterID,
-      );
-      return;
-    }
-    personData.rejectedFaceIDs.addAll(clusterInfo.faces);
-    personData.assigned.removeWhere((element) => element.id == clusterID);
-    await _addOrUpdateEntity(
-      EntityType.cgroup,
-      personData.toJson(),
-      id: personID,
-    );
-    await faceMLDataDB.removeClusterToPerson(
-      personID: personID,
-      clusterID: clusterID,
-    );
-    personData.logStats();
-  }
-
-  Future<void> removeFacesFromPerson({
-    required PersonEntity person,
-    required Set<String> faceIDs,
-  }) async {
-    final personData = person.data;
-
-    final List<String> emptiedClusters = [];
-    for (final cluster in personData.assigned) {
-      cluster.faces.removeWhere((faceID) => faceIDs.contains(faceID));
-      if (cluster.faces.isEmpty) {
-        emptiedClusters.add(cluster.id);
-      }
-    }
-
-    for (final emptyClusterID in emptiedClusters) {
-      personData.assigned.removeWhere(
-        (element) => element.id == emptyClusterID,
-      );
-      await faceMLDataDB.removeClusterToPerson(
-        personID: person.remoteID,
-        clusterID: emptyClusterID,
-      );
-    }
-
-    personData.rejectedFaceIDs.addAll(faceIDs);
-
-    await _addOrUpdateEntity(
-      EntityType.cgroup,
-      personData.toJson(),
-      id: person.remoteID,
-    );
-    personData.logStats();
-  }
-
-  Future<void> deletePerson(String personID, {bool onlyMapping = false}) async {
-    final entity = await getPerson(personID);
-    if (onlyMapping) {
-      if (entity == null) {
-        return;
-      }
-      final PersonEntity justName = PersonEntity(
-        personID,
-        PersonData(name: entity.data.name),
-      );
-      await _addOrUpdateEntity(
-        EntityType.cgroup,
-        justName.data.toJson(),
-        id: personID,
-      );
-      await faceMLDataDB.removePerson(personID);
-      justName.data.logStats();
-
-      if (entity.data.email != null) {
-        await refreshPersonCache();
-      }
-    } else {
-      await entityService.deleteEntry(personID);
-      await faceMLDataDB.removePerson(personID);
-      _invalidatePersonCache();
-
-      if (entity != null) {
-        if (entity.data.email != null) {
-          await refreshPersonCache();
+    await _edit(personID, (data, _) async {
+      if (data.pendingEdit case final pending?) {
+        if (pending.destination != null ||
+            pending.faceID != faceID ||
+            (faceID == null && pending.source != clusterID)) {
+          throw StateError('Person edit in progress');
         }
+        return data;
       }
-    }
-
-    Bus.instance.fire(PeopleChangedEvent());
+      final source =
+          clusterID ?? await faceMLDataDB.getClusterIDForFaceID(faceID!);
+      if (source == null ||
+          !(await faceMLDataDB.getPersonClusterIDs(
+            personID,
+          )).contains(source)) {
+        return null;
+      }
+      final rejected = faceID == null
+          ? await faceMLDataDB.getFaceIDsForCluster(source)
+          : [faceID];
+      data.rejectedFaceIDs.addAll(rejected);
+      if (rejected.contains(data.avatarFaceID)) data.avatarFaceID = null;
+      data.pendingEdit = (source: source, faceID: faceID, destination: null);
+      return data;
+    }, allowPending: true);
   }
 
-  Future<bool> _pullAndApplyRemotePersons({
-    bool skipClusterUpdateIfNoChange = true,
+  Future<PersonEntity?> _finishEdit(
+    String personID, {
+    bool recovering = false,
   }) async {
-    if (isLocalGalleryMode) {
-      logger.finest("Skip fetching remote clusters in local gallery mode");
-      return false;
-    }
-    final int changedEntities = await entityService.syncEntity(
-      EntityType.cgroup,
-    );
-    final bool changed = changedEntities > 0;
-    final downloadedSyncTime = lastRemoteSyncTime();
-    final appliedSyncTime = prefs.getInt(_appliedCGroupSyncTimeKey) ?? 0;
-    final hasUnappliedChanges = downloadedSyncTime != appliedSyncTime;
-    if (!changed && !hasUnappliedChanges && skipClusterUpdateIfNoChange) {
-      return false;
-    }
-
-    final entities = await entityService.getEntities(EntityType.cgroup);
-    final remotePersonIDs = entities.map((e) => e.id).toSet();
-    final localPersonMappings = await faceMLDataDB.getPersonToClusterIDs();
-    int removedOrphans = 0;
-    for (final localPersonID in localPersonMappings.keys) {
-      if (!remotePersonIDs.contains(localPersonID)) {
-        removedOrphans++;
-        await _removeOrphanedLocalPerson(localPersonID);
+    PendingPersonEdit? applied;
+    bool created = false;
+    final person = await _edit(personID, (data, tx) async {
+      final pending = data.pendingEdit;
+      if (pending == null) return null;
+      final (:source, :faceID, :destination) = pending;
+      data.pendingEdit = null;
+      if (source == null) {
+        return data.copyWith(assigned: [], manuallyAssigned: []);
       }
-    }
-    if (removedOrphans > 0) {
-      logger.info(
-        "Removed $removedOrphans orphaned local person mappings during sync",
-      );
-    }
-    // todo: (neerajg) perf change, this can be expensive to do on every sync
-    // especially when we have a lot of people. We should only do this when the
-    // last sync time is updated for cgroup entity type. To avoid partial update,
-    // we need to maintain a lastSyncTime value whenever this data is processed
-    // and stored in the db.
-    entities.sort((a, b) => a.updatedAt.compareTo(b.updatedAt));
-    final Map<String, String> faceIdToClusterID = {};
-    final Map<String, String> clusterToPersonID = {};
-    bool shouldCheckRejectedFaces = false;
-    for (var e in entities) {
-      final personData = PersonData.fromJson(json.decode(e.data));
-      if (personData.rejectedFaceIDs.isNotEmpty) {
-        shouldCheckRejectedFaces = true;
-      }
-      int faceCount = 0;
-
-      for (var cluster in personData.assigned) {
-        faceCount += cluster.faces.length;
-        for (var faceId in cluster.faces) {
-          if (faceIdToClusterID.containsKey(faceId)) {
-            if (flagService.internalUser) {
-              final otherPersonID =
-                  clusterToPersonID[faceIdToClusterID[faceId]!];
-              if (otherPersonID != e.id) {
-                final otherPerson = await getPerson(otherPersonID!);
-                logger.warning(
-                  "Face $faceId is already assigned to person $otherPersonID (${otherPerson!.data.name}) and person ${e.id} (${personData.name})",
-                );
-              }
-            }
-          } else {
-            faceIdToClusterID[faceId] = cluster.id;
-          }
-        }
-        clusterToPersonID[cluster.id] = e.id;
-      }
-      if (kDebugMode) {
-        logger.info(
-          "Person ${e.id} ${personData.name} has ${personData.assigned.length} clusters with $faceCount faces",
+      if (destination != null) {
+        created = data.assigned.isEmpty && data.manuallyAssigned.isEmpty;
+        final faces = await faceMLDataDB.assignClusterToPerson(
+          personID: personID,
+          clusterID: destination,
+          sourceClusterID: source,
+          faceID: faceID,
         );
-      }
-    }
-    logger.info("Storing feedback for ${faceIdToClusterID.length} faces");
-    await faceMLDataDB.updateFaceIdToClusterId(faceIdToClusterID);
-    await faceMLDataDB.bulkAssignClusterToPersonID(clusterToPersonID);
-
-    if (shouldCheckRejectedFaces) {
-      final dbPeopleClusterInfo = await faceMLDataDB
-          .getPersonToClusterIdToFaceIds();
-      for (var e in entities) {
-        final personData = PersonData.fromJson(json.decode(e.data));
-        if (personData.rejectedFaceIDs.isNotEmpty) {
-          final personClustersToFaceIDs = dbPeopleClusterInfo[e.id];
-          if (personClustersToFaceIDs == null) {
-            logger.warning(
-              "Person ${e.id} ${personData.name} has rejected faces but no clusters found in local DB",
-            );
-            continue;
-          }
-          final personFaceIDs = personClustersToFaceIDs.values
-              .expand((e) => e)
-              .toSet();
-          final rejectedFaceIDsSet = personData.rejectedFaceIDs.toSet();
-          final assignedAndRejectedFaceIDs = rejectedFaceIDsSet.intersection(
-            personFaceIDs,
-          );
-
-          if (assignedAndRejectedFaceIDs.isNotEmpty) {
-            final dbPersonClusterInfo = dbPeopleClusterInfo[e.id]!;
-            final faceToClusterToRemove = <String, String>{};
-            for (final clusterIdToFaceIDs in dbPersonClusterInfo.entries) {
-              final clusterID = clusterIdToFaceIDs.key;
-              final faceIDs = clusterIdToFaceIDs.value;
-              final foundRejectedFacesToCluster = <String, String>{};
-              final removeFaceIDs = <String>{};
-              for (final faceID in faceIDs) {
-                if (assignedAndRejectedFaceIDs.contains(faceID)) {
-                  removeFaceIDs.add(faceID);
-                  foundRejectedFacesToCluster[faceID] = clusterID;
-                }
-              }
-              if (faceIDs.length == removeFaceIDs.length) {
-                logger.info(
-                  "Cluster $clusterID for person ${e.id} ${personData.name} is empty due to rejected faces from remote, removing the cluster from person",
-                );
-                await faceMLDataDB.removeClusterToPerson(
-                  personID: e.id,
-                  clusterID: clusterID,
-                );
-                await faceMLDataDB.captureNotPersonFeedback(
-                  personID: e.id,
-                  clusterID: clusterID,
-                );
-              } else {
-                faceToClusterToRemove.addAll(foundRejectedFacesToCluster);
-              }
-            }
-            await faceMLDataDB.removeFaceIdToClusterId(faceToClusterToRemove);
+        if (faces != null) {
+          await _removeCoveredManualAssignments(data, faces, tx);
+          if (data.rejectedFaceIDs.isNotEmpty) {
+            data.rejectedFaceIDs.removeWhere(faces.toSet().contains);
           }
         }
+      } else {
+        if (faceID != null) {
+          if (await faceMLDataDB.getClusterIDForFaceID(faceID) == source) {
+            await faceMLDataDB.moveFaceToCluster(faceID, newClusterID());
+          }
+          await checkRemoveCachedFaceIDForPersonOrClusterId(source);
+        }
+        if (faceID == null ||
+            (await faceMLDataDB.getFaceIDsForCluster(source)).isEmpty) {
+          await faceMLDataDB.removeClusterToPerson(
+            personID: personID,
+            clusterID: source,
+          );
+        }
+        await checkRemoveCachedFaceIDForPersonOrClusterId(personID);
       }
+      // A committed claim can lose its final detection before a retry.
+      // Rust still owns the assignment even when the replay finds no faces.
+      final clusters = await faceMLDataDB.getPersonClusterIDs(personID);
+      // Keep the old assignments for the purge if the last group was removed.
+      final updated = data.copyWith(assigned: clusters.toList());
+      if (destination != null) {
+        if (!clusters.contains(destination)) return updated;
+        if (faceID != null) {
+          await checkRemoveCachedFaceIDForPersonOrClusterId(source);
+        }
+      }
+      applied = pending;
+      return updated;
+    }, allowPending: true);
+    final edit = applied;
+    if (edit == null || person == null) return person;
+    final source = edit.source!;
+    if (edit.destination == null || edit.faceID != null) {
+      Bus.instance.fire(
+        PeopleChangedEvent(
+          type: PeopleEventType.removedFaceFromCluster,
+          source: source,
+          person: edit.destination == null ? person : null,
+        ),
+      );
     }
+    // Retire the source of a split even if its new owner is still visible.
+    final purgePerson =
+        edit.destination == null || !person.data.canShowInMemories;
+    if (purgePerson || edit.faceID != null) {
+      await _purge(purgePerson ? personID : null, person.data, [
+        source,
+      ], defer: recovering);
+    }
+    if (edit.destination != null) {
+      Bus.instance.fire(
+        PeopleChangedEvent(
+          type: created
+              ? PeopleEventType.saveOrEditPerson
+              : PeopleEventType.addedClusterToPerson,
+          source: source,
+          person: person,
+        ),
+      );
+    }
+    return person;
+  }
 
-    await prefs.setInt(_appliedCGroupSyncTimeKey, downloadedSyncTime);
-    return changed || hasUnappliedChanges;
+  Future<void> deletePerson(String personID) async {
+    await _edit(
+      personID,
+      (data, _) =>
+          data..pendingEdit = (source: null, faceID: null, destination: null),
+    );
   }
 
   Future<FaceWithoutEmbedding?> getCoverFace({
@@ -802,61 +417,20 @@ class PersonService {
     return null;
   }
 
-  Future<PersonAvatarUpdateResult> updateAvatar(
-    PersonEntity p,
-    EnteFile file,
-  ) async {
+  Future<PersonEntity> updateAvatar(PersonEntity p, EnteFile file) async {
     final FaceWithoutEmbedding? face = await getCoverFace(
-      fileID: file.uploadedFileID!,
+      fileID: await OfflineFilesDB.instance.getOrCreateLocalIntId(
+        file.localID!,
+      ),
       personID: p.remoteID,
     );
     if (face == null) {
       throw Exception(
-        "No face found for person ${p.remoteID} in file ${file.uploadedFileID}",
+        "No face found for person ${p.remoteID} in file ${file.localID}",
       );
     }
 
-    final person = (await getPerson(p.remoteID))!;
-    var contactPictureUpdateFailed = false;
-    try {
-      await _updateLinkedContactAvatarBeforePerson(person, file, face);
-    } catch (e, s) {
-      contactPictureUpdateFailed = true;
-      logger.warning("Failed to update linked contact picture", e, s);
-    }
-    final updatedPerson = person.copyWith(
-      data: person.data.copyWith(avatarFaceId: face.faceID),
-    );
-    await updatePerson(updatedPerson);
-    await putFaceIdCachedForPersonOrCluster(p.remoteID, face.faceID);
-    return (
-      person: updatedPerson,
-      contactPictureUpdateFailed: contactPictureUpdateFailed,
-    );
-  }
-
-  Future<void> _updateLinkedContactAvatarBeforePerson(
-    PersonEntity person,
-    EnteFile file,
-    FaceWithoutEmbedding face,
-  ) async {
-    final contact = await _getLinkedContact(person);
-    if (contact == null) {
-      return;
-    }
-    final Uint8List? bytes = await buildContactPhotoAttachmentBytesFromFace(
-      file: file,
-      face: face,
-    );
-    if (bytes == null) {
-      throw StateError(
-        "Failed to prepare contact avatar for linked person ${person.remoteID}",
-      );
-    }
-    await _contactsService.setProfilePicture(
-      contactId: contact.id,
-      bytes: bytes,
-    );
+    return updateAttributes(p.remoteID, avatarFaceId: face.faceID);
   }
 
   Future<PersonEntity> updateAttributes(
@@ -866,212 +440,191 @@ class PersonService {
     bool? isHidden,
     bool? isPinned,
     bool? hideFromMemories,
-    Object? birthDate = _attributeNotProvided,
-    Object? email = _attributeNotProvided,
-    Object? userID = _attributeNotProvided,
-    bool syncLinkedContactName = true,
+    Object? birthDate = PersonData.unchanged,
+    bool? isMe,
   }) async {
-    final person = (await getPerson(id))!;
-    final trimmedName = name?.trim();
-    var updatedData = person.data.copyWith(
-      name: name,
-      avatarFaceId: avatarFaceId,
-      isHidden: isHidden,
-      isPinned: isPinned,
-      hideFromMemories: hideFromMemories,
-    );
-    if (!identical(birthDate, _attributeNotProvided)) {
-      updatedData = updatedData.copyWith(birthDate: birthDate as String?);
-    }
-    if (!identical(email, _attributeNotProvided)) {
-      updatedData = updatedData.copyWith(email: email as String?);
-    }
-    if (!identical(userID, _attributeNotProvided)) {
-      updatedData = updatedData.copyWith(userID: userID as int?);
-    }
-    final updatedPerson = person.copyWith(data: updatedData);
-    if (syncLinkedContactName &&
-        trimmedName != null &&
-        trimmedName.isNotEmpty &&
-        trimmedName != person.data.name.trim()) {
-      await _updateLinkedContactNameBeforePerson(updatedPerson, trimmedName);
-    }
-    await updatePerson(updatedPerson);
-    await refreshPersonCache();
-    if (hideFromMemories == true && !person.data.hideFromMemories) {
-      final currentUserEmail = Configuration.instance.getEmail();
-      unawaited(
-        memoriesCacheService.purgePersonFromMemoriesCache(
-          id,
-          isCurrentUser:
-              currentUserEmail != null && person.data.email == currentUserEmail,
-        ),
+    bool purge = false;
+    bool removedCurrentUser = false;
+    final updatedPerson = (await _edit(id, (data, _) {
+      purge = hideFromMemories == true && !data.hideFromMemories;
+      removedCurrentUser = data.isMe && isMe == false;
+      return data.copyWith(
+        name: name,
+        birthDate: birthDate,
+        isMe: isMe,
+        avatarFaceId: avatarFaceId,
+        isHidden: isHidden,
+        isPinned: isPinned,
+        hideFromMemories: hideFromMemories,
       );
+    }))!;
+    final data = updatedPerson.data;
+    if (removedCurrentUser) {
+      // Keep the person's own Spotlights unless this edit also hides them.
+      await memoriesCacheService.purgePersonFromMemoriesCache(
+        data.canShowInMemories ? null : id,
+        isCurrentUser: true,
+        clusterIDs: data.canShowInMemories ? const [] : data.assigned,
+      );
+    } else if (purge) {
+      await _purge(id, data, data.assigned, defer: true);
     }
+    if (avatarFaceId != null) {
+      await putFaceIdCachedForPersonOrCluster(id, avatarFaceId);
+    }
+    Bus.instance.fire(
+      PeopleChangedEvent(
+        type: PeopleEventType.saveOrEditPerson,
+        person: updatedPerson,
+        removedCurrentUser: removedCurrentUser,
+      ),
+    );
     return updatedPerson;
   }
 
-  Future<void> _updateLinkedContactNameBeforePerson(
-    PersonEntity person,
-    String name,
+  static Future<bool> _removeCoveredManualAssignments(
+    PersonData data,
+    Iterable<String> faces,
+    SqliteWriteContext tx,
   ) async {
-    final contact = await _getLinkedContact(person);
-    if (contact == null) {
-      return;
-    }
-    await _contactsService.createOrUpdateContact(
-      contactUserId: contact.contactUserId,
-      name: name,
+    if (data.manuallyAssigned.isEmpty) return false;
+    final covered = faces.map(tryGetFileIdFromFaceId).toSet();
+    covered.removeAll(
+      await FilesDB.instance.pendingEditIds(data.manuallyAssigned, tx),
     );
+    final before = data.manuallyAssigned.length;
+    data.manuallyAssigned.removeWhere(covered.contains);
+    return before != data.manuallyAssigned.length;
   }
 
-  Future<contacts.ContactRecord?> tryAutoCreateContactForLinkedPerson({
-    required PersonEntity person,
-    required int contactUserId,
-    required String email,
-  }) {
-    return _autoContactCreationsByUserId.putIfAbsent(contactUserId, () {
-      final creation = _tryAutoCreateContactForLinkedPerson(
-        person: person,
-        contactUserId: contactUserId,
-        email: email,
+  Future<void> reconcilePersonJoins(List<String> joinedClusters) async {
+    if (joinedClusters.isNotEmpty) {
+      await memoriesCacheService.purgePersonFromMemoriesCache(
+        null,
+        isCurrentUser: false,
+        clusterIDs: joinedClusters,
       );
-      return creation.whenComplete(() {
-        _autoContactCreationsByUserId.remove(contactUserId);
-      });
-    });
-  }
-
-  Future<contacts.ContactRecord?> _tryAutoCreateContactForLinkedPerson({
-    required PersonEntity person,
-    required int contactUserId,
-    required String email,
-  }) async {
-    final ownerUserID = _currentUserIDProvider();
-    if (ownerUserID == null ||
-        contactUserId <= 0 ||
-        contactUserId == ownerUserID) {
-      return null;
     }
-
-    final personUserID = person.data.userID;
-    final personEmail = normalizeContactLinkEmail(person.data.email);
-    final matchesContact = personUserID != null
-        ? personUserID == contactUserId
-        : personEmail != null &&
-              personEmail == normalizeContactLinkEmail(email);
-    final name = person.data.name.trim();
-    if (!matchesContact ||
-        person.data.isIgnored ||
-        !person.data.hasAvatar() ||
-        name.isEmpty) {
-      return null;
-    }
-
-    try {
-      final bytes = await _contactPhotoBuilder(person);
-      if (bytes == null || _currentUserIDProvider() != ownerUserID) {
-        return null;
-      }
-      return await _contactsService.createContactWithProfilePictureIfAbsent(
-        contactUserId: contactUserId,
-        name: name,
-        bytes: bytes,
-      );
-    } catch (e, s) {
-      logger.warning(
-        "Failed to auto-create contact for linked person ${person.remoteID}",
-        e,
-        s,
-      );
-      return null;
+    memoriesCacheService.queueUpdateCache();
+    for (final person in await getPersons()) {
+      if (person.data.manuallyAssigned.isEmpty) continue;
+      await _edit(person.remoteID, (data, tx) async {
+        if (data.pendingEdit != null) return null;
+        final faces = await faceMLDataDB.getFaceIDsForPerson(person.remoteID);
+        return await _removeCoveredManualAssignments(data, faces, tx)
+            ? data
+            : null;
+      }, allowPending: true);
     }
   }
-
-  Future<contacts.ContactRecord?> _getLinkedContact(PersonEntity person) =>
-      _contactsService.getContact(
-        contactUserId: person.data.userID,
-        email: person.data.email,
-      );
 
   Future<ManualPersonAssignmentResult> addManualFileAssignments({
     required String personID,
     required Set<int> fileIDs,
   }) async {
-    final person = await getPerson(personID);
-    if (person == null) {
-      throw Exception("Person $personID not found");
-    }
-    if (fileIDs.isEmpty) {
-      return (
-        person: person,
-        addedFileIds: const <int>[],
-        alreadyAssignedFileIds: const <int>[],
-      );
-    }
-    final existingClusterFileIds = await faceMLDataDB.getFileIdToClusterIDSet(
-      personID,
-    );
-    final manualFileIDs = person.data.manuallyAssigned.toSet();
-    final addedFileIDs = <int>[];
+    final added = <int>[];
     final alreadyAssigned = <int>[];
-    for (final id in fileIDs) {
-      if (existingClusterFileIds.containsKey(id) ||
-          manualFileIDs.contains(id)) {
-        alreadyAssigned.add(id);
-        continue;
+    final person = (await _edit(personID, (data, tx) async {
+      final pending = await FilesDB.instance.pendingEditIds(fileIDs, tx);
+      final existing = pending.length == fileIDs.length
+          ? const <int, Set<String>>{}
+          : await faceMLDataDB.getFileIdToClusterIDSet(personID);
+      final manual = data.manuallyAssigned.toSet();
+      for (final id in fileIDs) {
+        if (manual.contains(id) ||
+            (existing.containsKey(id) && !pending.contains(id))) {
+          alreadyAssigned.add(id);
+        } else {
+          added.add(id);
+        }
       }
-      addedFileIDs.add(id);
-    }
-    if (addedFileIDs.isEmpty) {
-      return (
-        person: person,
-        addedFileIds: const <int>[],
-        alreadyAssignedFileIds: alreadyAssigned,
-      );
-    }
-    final updatedPerson = person.copyWith(
-      data: person.data.copyWith(
-        manuallyAssigned: [...manualFileIDs, ...addedFileIDs],
-      ),
-    );
-    await updatePerson(updatedPerson);
-    await refreshPersonCache();
+      if (added.isEmpty) return null;
+      data.manuallyAssigned.addAll(added);
+      return data;
+    }))!;
+    if (added.isNotEmpty) Bus.instance.fire(PeopleChangedEvent(person: person));
     return (
-      person: updatedPerson,
-      addedFileIds: addedFileIDs,
+      person: person,
+      addedFileIds: added,
       alreadyAssignedFileIds: alreadyAssigned,
     );
   }
 
-  Future<void> updatePerson(PersonEntity updatePerson) async {
-    try {
-      await _addOrUpdateEntity(
-        EntityType.cgroup,
-        updatePerson.data.toJson(),
-        id: updatePerson.remoteID,
-      );
-      updatePerson.data.logStats();
-    } catch (e, s) {
-      logger.severe("Failed to update person", e, s);
-      rethrow;
-    }
+  Future<void> removeManualFileAssignment(
+    String personID,
+    String localID,
+  ) async {
+    final id = await OfflineFilesDB.instance.getOrCreateLocalIntId(localID);
+    final person = await _edit(
+      personID,
+      (data, _) => data.manuallyAssigned.remove(id) ? data : null,
+    );
+    if (person != null) Bus.instance.fire(PeopleChangedEvent(person: person));
   }
 
-  Future<LocalEntityData> _addOrUpdateEntity(
-    EntityType type,
-    Map<String, dynamic> jsonMap, {
-    String? id,
+  // Always edit the latest row under SQLite's write lock. The background
+  // engine can reconcile an automatic join during a foreground edit.
+  Future<PersonEntity?> _edit(
+    String id,
+    FutureOr<PersonData?> Function(PersonData, SqliteWriteContext) change, {
+    bool allowPending = false,
   }) async {
-    final result = await entityService.addOrUpdate(type, jsonMap, id: id);
-    _invalidatePersonCache();
+    PersonData? removed;
+    var changed = false;
+    final result = await entityService.write((tx) async {
+      final row = await tx.getEntity(EntityType.cgroup, id);
+      if (row == null) return null;
+      final current = PersonData.fromJson(json.decode(row.data));
+      if (current.pendingEdit != null && !allowPending) {
+        throw StateError('Person edit in progress');
+      }
+      final data = await change(current, tx);
+      if (data == null) return PersonEntity(id, current);
+      changed = true;
+      if (data.pendingEdit == null &&
+          data.assigned.isEmpty &&
+          data.manuallyAssigned.isEmpty) {
+        await faceMLDataDB.ungroupPerson(id);
+        await checkRemoveCachedFaceIDForPersonOrClusterId(id);
+        await tx.deleteEntity(id);
+        removed = current;
+        return null;
+      }
+      await tx.saveEntity(EntityType.cgroup, data.toJson(), id: id);
+      return PersonEntity(id, data);
+    });
+    if (changed) {
+      _invalidatePersonCache();
+      if (result?.data.pendingEdit != null) return _finishEdit(id);
+      memoriesCacheService.queueUpdateCache();
+    }
+    if (removed case final data?) {
+      await _purge(id, data, data.assigned, defer: allowPending);
+      Bus.instance.fire(
+        PeopleChangedEvent(source: id, removedCurrentUser: data.isMe),
+      );
+    }
     return result;
   }
 
-  Future<void> _removeOrphanedLocalPerson(String personID) async {
-    logger.warning(
-      "Removing local ML mappings for person $personID because entity no longer exists",
+  Future<void> _purge(
+    String? id,
+    PersonData data,
+    List<String> clusters, {
+    required bool defer,
+  }) async {
+    final purge = memoriesCacheService.purgePersonFromMemoriesCache(
+      id,
+      isCurrentUser: id != null && data.isMe,
+      clusterIDs: clusters,
     );
-    await faceMLDataDB.removePerson(personID);
+    // A Memories refresh can itself load People and finish a pending edit.
+    // Let its cache lock go before running the queued purge.
+    if (!defer) return purge;
+    unawaited(
+      purge.catchError((Object e, StackTrace s) {
+        logger.warning("Could not purge person from memories", e, s);
+      }),
+    );
   }
 }

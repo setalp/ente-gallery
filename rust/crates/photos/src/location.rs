@@ -36,6 +36,20 @@ impl LocationIndex {
         store
             .download(&[asset], |_| {}, CancellationToken::new())
             .await?;
+        Self::from_directory(&directory)
+    }
+
+    /// Open a published index without starting a download on a cache miss.
+    pub fn open_cached(asset_root: impl AsRef<Path>) -> Result<Option<Self>, Error> {
+        let store = AssetStore::new(asset_root.as_ref());
+        let asset = asset()?;
+        if !store.is_downloaded(&asset) {
+            return Ok(None);
+        }
+        Self::from_directory(&store.asset_dir(&asset)).map(Some)
+    }
+
+    fn from_directory(directory: &Path) -> Result<Self, Error> {
         Ok(Self {
             cities: CityIndex::from_path(directory.join(CITY_FILE))?,
             urban_centers: UrbanCenterIndex::from_path(directory.join(URBAN_CENTER_FILE))?,
@@ -141,5 +155,23 @@ fn file(name: &str, size: u64, sha256: &str) -> AssetFile {
         url: format!("{ASSET_URL}/{name}"),
         size,
         sha256: sha256.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_lookup_leaves_missing_and_partial_indexes_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = AssetStore::new(root.path()).asset_dir(&asset().unwrap());
+        assert!(LocationIndex::open_cached(root.path()).unwrap().is_none());
+        assert!(!dir.exists());
+
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(CITY_FILE), b"partial").unwrap();
+        assert!(LocationIndex::open_cached(root.path()).unwrap().is_none());
+        assert_eq!(std::fs::read(dir.join(CITY_FILE)).unwrap(), b"partial");
     }
 }
